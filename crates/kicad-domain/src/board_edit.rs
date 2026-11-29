@@ -178,6 +178,21 @@ pub enum BoardOp {
         pads: Vec<crate::footprint_update::LibraryPad>,
         changes: crate::footprint_update::PadChanges,
     },
+    /// Board text added (Phase 15.4), centred on `at`; mirrored on the back.
+    AddText {
+        text: String,
+        layer: String,
+        at: Point,
+        height: Nm,
+        thickness: Nm,
+        angle_deg: f64,
+        mirrored: bool,
+        knockout: bool,
+        /// Its ink as KiCad measured it.
+        ink: Rect,
+    },
+    /// Board text removed.
+    RemoveText { id: String, text: String, layer: String },
     /// A footprint moved, turned, or flipped, and its lock set.
     MoveFootprint {
         reference: String,
@@ -1053,6 +1068,8 @@ pub fn verify_edit(plan: &BoardEditPlan, after: &Board) -> Vec<String> {
             BoardOp::EditPad { .. } | BoardOp::EditText { .. } => {}
             // Compared by `footprint_update::verify`, which knows the old board.
             BoardOp::UpdateFootprint { .. } => {}
+            // Read back on the board's full geometry (`silkscreen::verify_text`).
+            BoardOp::AddText { .. } | BoardOp::RemoveText { .. } => {}
             BoardOp::SetAttributes { reference, to, .. } => match by_ref.get(reference.as_str()) {
                 Some(f) if FootprintFlags::of(f) == *to => {}
                 Some(f) => problems.push(format!(

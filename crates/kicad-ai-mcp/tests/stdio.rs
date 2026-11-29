@@ -145,6 +145,8 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_rules_plan",
             "pcb_run_drc",
             "pcb_save",
+            "pcb_silk_plan",
+            "pcb_silk_tidy_plan",
             "pcb_track_edit_plan",
             "pcb_update_from_schematic_plan",
             "pcb_zone_plan",
@@ -5297,6 +5299,166 @@ async fn live_footprints_are_updated_from_the_library() {
         assert_eq!(full_pad(&now, "1")["net"], net1);
         assert!((full_pad(&now, "1")["size"]["x"].as_f64().unwrap() - 0.8).abs() < 0.01);
     }
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// Phase 15.4: the silkscreen tidy moves references off pads, parts, and other text, measured as
+/// KiCad draws them; board text is added on silkscreen (front and back) and removed; copper text
+/// on a pad is refused; a file session is refused.
+#[tokio::test]
+async fn live_silkscreen_is_tidied_and_board_text_added() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("silk", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-silk-{n}-{}", std::process::id());
+
+    let file = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let refused = mcp
+        .call(
+            "pcb_silk_tidy_plan",
+            json!({ "session_id": file["result"]["session_id"] }),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "a file session only reads: {refused}");
+    mcp.call("pcb_close", json!({ "session_id": file["result"]["session_id"] }))
+        .await;
+
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let drc_before = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "summary_only": true }))
+        .await;
+    let silk_count = |drc: &Value| {
+        let t = &drc["result"]["by_type"];
+        t["silk_overlap"].as_u64().unwrap_or(0) + t["silk_over_copper"].as_u64().unwrap_or(0)
+    };
+    println!("SILK DRC before {}", drc_before["result"]["by_type"]);
+
+    // The tidy.
+    let missing = mcp
+        .call("pcb_silk_tidy_plan", json!({ "session_id": id, "references": ["Z9"] }))
+        .await;
+    assert_eq!(missing["ok"], false, "{missing}");
+    let plan = mcp.call("pcb_silk_tidy_plan", json!({ "session_id": id })).await;
+    println!(
+        "SILK tidy plan: findings before {} moved {} unplaced {} after {}",
+        plan["result"]["findings_before"],
+        plan["result"]["moved"],
+        plan["result"]["unplaced"],
+        plan["result"]["findings_after"]
+    );
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["result"]["kind"], "silk_tidy");
+    let before_n = plan["result"]["findings_before"].as_array().unwrap().len();
+    assert!(before_n > 0, "the fixture's references run into things: {plan}");
+    assert!(!plan["result"]["moved"].as_array().unwrap().is_empty());
+    let applied = apply_board(&mut mcp, &id, &plan, &key("tidy")).await;
+    println!(
+        "SILK tidy applied: verified {} problems {} silkscreen_after {}",
+        applied["result"]["verified"], applied["result"]["problems"], applied["result"]["silkscreen_after"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let left = applied["result"]["silkscreen_after"]["problems"].as_u64().unwrap();
+    assert!(
+        (left as usize) < before_n,
+        "fewer silkscreen problems: {left} after, {before_n} before"
+    );
+    let drc_after = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "summary_only": true }))
+        .await;
+    println!("SILK DRC after {}", drc_after["result"]["by_type"]);
+    assert!(
+        silk_count(&drc_after) < silk_count(&drc_before),
+        "KiCad's DRC agrees: {} silkscreen warnings before, {} after",
+        silk_count(&drc_before),
+        silk_count(&drc_after)
+    );
+
+    // Board text: refusals first.
+    for bad in [
+        json!({ "session_id": id }),
+        json!({ "session_id": id, "add": [{ "text": "", "x_mm": 8, "y_mm": 20 }] }),
+        json!({ "session_id": id, "add": [{ "text": "X", "x_mm": 8, "y_mm": 20, "layer": "Edge.Cuts" }] }),
+        json!({ "session_id": id, "add": [{ "text": "X", "x_mm": 8, "y_mm": 20, "knockout": true }] }),
+        json!({ "session_id": id, "remove": ["no-such-id"] }),
+    ] {
+        let r = mcp.call("pcb_silk_plan", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    // Copper text on J1's pad 1 is a short.
+    let j1 = footprint(
+        &mcp.call(
+            "pcb_list_footprints",
+            json!({ "session_id": id, "include_pads": true, "references": ["J1"] }),
+        )
+        .await,
+        "J1",
+    )
+    .clone();
+    let pad = &j1["pads"][0]["at"];
+    let short = mcp
+        .call(
+            "pcb_silk_plan",
+            json!({ "session_id": id, "add": [{ "text": "CU", "x_mm": pad["x"], "y_mm": pad["y"], "layer": "F.Cu" }] }),
+        )
+        .await;
+    assert_eq!(short["ok"], false, "{short}");
+    assert!(short["error"]["message"].as_str().unwrap().contains("short"), "{short}");
+
+    // A version on the front, a revision on the back (mirrored), away from the parts.
+    let plan = mcp
+        .call(
+            "pcb_silk_plan",
+            json!({ "session_id": id, "add": [
+                { "text": "V1.0", "x_mm": 8.0, "y_mm": 20.0 },
+                { "text": "REV A", "x_mm": 8.0, "y_mm": 20.0, "layer": "B.SilkS", "height_mm": 1.2 }
+            ] }),
+        )
+        .await;
+    println!("SILK text plan {}", plan["result"]["operations"]);
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["result"]["kind"], "silk_text");
+    assert_eq!(plan["result"]["operations"][1]["mirrored"], true, "{plan}");
+    let ink = &plan["result"]["operations"][0]["ink"];
+    assert!(
+        ink["height"].as_f64().unwrap() > 1.0 && ink["height"].as_f64().unwrap() < 1.4,
+        "1 mm text measures its ink (about 1.15 mm), not its box (1.7 mm): {ink}"
+    );
+    let applied = apply_board(&mut mcp, &id, &plan, &key("text")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["report"]["texts_added"], 2);
+    let drawings = mcp
+        .call("pcb_list_drawings", json!({ "session_id": id, "kinds": ["text"] }))
+        .await;
+    let texts = drawings["result"]["texts"].as_array().unwrap().clone();
+    let v = texts
+        .iter()
+        .find(|t| t["text"] == "V1.0")
+        .unwrap_or_else(|| panic!("V1.0 is on the board: {drawings}"));
+    assert_eq!(v["layer"], "F.SilkS");
+    let back = texts.iter().find(|t| t["text"] == "REV A").unwrap();
+    assert_eq!(back["layer"], "B.SilkS");
+
+    // And removed again.
+    let plan = mcp
+        .call("pcb_silk_plan", json!({ "session_id": id, "remove": [v["id"]] }))
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("remove")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let drawings = mcp
+        .call("pcb_list_drawings", json!({ "session_id": id, "kinds": ["text"] }))
+        .await;
+    assert!(!drawings.to_string().contains("V1.0"), "{drawings}");
+    assert!(drawings.to_string().contains("REV A"), "{drawings}");
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }

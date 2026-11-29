@@ -49,6 +49,19 @@ impl PadConnection {
     }
 }
 
+/// What a refill does with pieces of a pour that connect to nothing (Phase 15.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Islands {
+    /// Removed (KiCad's default, and the only mode before 15.5).
+    #[default]
+    Remove,
+    /// Kept: isolated copper stays on the board.
+    Keep,
+    /// Removed when smaller than this area, in mm².
+    BelowArea(f64),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZoneRequest {
     pub net: String,
@@ -63,6 +76,7 @@ pub struct ZoneRequest {
     pub name: Option<String>,
     /// Delete the zones this net already has on these layers.
     pub replace: bool,
+    pub islands: Islands,
 }
 
 /// The settings a zone is created with.
@@ -78,6 +92,7 @@ pub struct ZoneSpec {
     pub thermal_gap: Nm,
     pub spoke_width: Nm,
     pub priority: u32,
+    pub islands: Islands,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -264,7 +279,20 @@ pub fn plan_zones(
             thermal_gap: positive(req.thermal_gap, Nm(DEFAULT_THERMAL_GAP_NM), "thermal_gap_mm")?,
             spoke_width: positive(req.spoke_width, Nm(DEFAULT_SPOKE_WIDTH_NM), "spoke_width_mm")?,
             priority: req.priority.unwrap_or(0),
+            islands: req.islands,
         };
+        if let Islands::BelowArea(a) = spec.islands {
+            if !(a > 0.0 && a <= 10_000.0) {
+                return Err(bad(format!(
+                    "{label}: islands below_area_mm2 is above 0 and at most 10000"
+                )));
+            }
+        }
+        if spec.islands == Islands::Keep {
+            warnings.push(format!(
+                "{label}: islands are kept, so copper that connects to nothing stays on the board (DRC: isolated_copper)"
+            ));
+        }
         // Other nets' zones that overlap on a shared layer with the same priority fill unpredictably.
         let bounds = Rect::from_points(outline.iter().copied()).expect("three corners");
         let clash_existing = expected.zones.iter().any(|z| {
@@ -399,6 +427,7 @@ mod tests {
             priority: None,
             name: None,
             replace: false,
+            islands: Islands::Remove,
         }
     }
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 use kicad_domain::board::{place_rect, Board};
 use kicad_domain::board_edit::{self, BoardEditPlan, BoardOp, HolePlacement, MoveRequest, OutlineRequest};
 use kicad_domain::placement::{self, NearHint, PinnedPlace, PlaceHints, PlaceOptions};
-use kicad_domain::{footprint_edit, footprint_update, routing, rules, track_edit, zones};
+use kicad_domain::{footprint_edit, footprint_update, routing, rules, silkscreen, track_edit, zones};
 use kicad_domain::{ErrorCode, Origin, Point, Provenance, Rect, ToolError};
 use kicad_session::{BoardSession, Provider};
 use rmcp::handler::server::wrapper::Parameters;
@@ -353,13 +353,33 @@ pub struct ZoneArg {
     /// Replace the zones this net already has on these layers.
     #[serde(default)]
     pub replace: bool,
+    /// What a refill does with pieces of the pour that connect to nothing: "remove" (default),
+    /// "keep", or remove those below `islands_below_mm2`.
+    #[serde(default)]
+    pub islands: Option<String>,
+    #[serde(default)]
+    pub islands_below_mm2: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbZoneArgs {
     pub session_id: String,
+    #[serde(default)]
     pub zones: Vec<ZoneArg>,
+    /// How pours connect to single pads, overriding the pour's own setting: inherited (the pour's),
+    /// none, thermal, full, or pth_thermal (thermal only for through-hole pads). Applied with the
+    /// pours, as pcb_footprint_edit_plan's zone_connection.
+    #[serde(default)]
+    pub pad_connections: Vec<PadConnectionArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PadConnectionArg {
+    /// The pad as REF.PAD, e.g. U1.2 (every pad with that number).
+    pub pad: String,
+    pub connection: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -625,6 +645,64 @@ pub struct PcbFootprintUpdateArgs {
     /// is lost).
     #[serde(default)]
     pub allow_removed_pads: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SilkTextArg {
+    /// One line of text, e.g. "V1.0" or "GND".
+    pub text: String,
+    /// The text's centre on the board, mm.
+    pub x_mm: f64,
+    pub y_mm: f64,
+    /// F.SilkS (default), B.SilkS, F.Cu, B.Cu, F.Fab, or B.Fab. Back-side text is mirrored.
+    #[serde(default)]
+    pub layer: Option<String>,
+    /// Character height, mm (default 1.0).
+    #[serde(default)]
+    pub height_mm: Option<f64>,
+    /// Stroke width, mm (default 0.15).
+    #[serde(default)]
+    pub thickness_mm: Option<f64>,
+    /// Turn, degrees counter-clockwise on screen (default 0).
+    #[serde(default)]
+    pub angle_deg: Option<f64>,
+    /// Copper text only: cut the text out of a filled box.
+    #[serde(default)]
+    pub knockout: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbSilkArgs {
+    pub session_id: String,
+    /// Text to add.
+    #[serde(default)]
+    pub add: Vec<SilkTextArg>,
+    /// Board text to remove, by id (pcb_list_drawings with kinds: ["text"]).
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbSilkTidyArgs {
+    pub session_id: String,
+    /// Only these footprints' text (default: every footprint).
+    #[serde(default)]
+    pub references: Vec<String>,
+    /// Place every reference again, not only those with a problem.
+    #[serde(default)]
+    pub all: bool,
+    /// Space kept to pads, other text, and the board edge, mm (default 0.2).
+    #[serde(default)]
+    pub gap_mm: Option<f64>,
+    /// Also move values that are on the silkscreen (default true).
+    #[serde(default)]
+    pub values: Option<bool>,
+    /// Move text of locked footprints too.
+    #[serde(default)]
+    pub allow_locked: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1738,6 +1816,108 @@ Apply with pcb_apply_plan; the attributes are read back."
                     Some(serde_json::json!({ "library_check": library_check })),
                 )
                 .await
+            }
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_silk_plan",
+        description = "Plan adding board text (a version, header pin labels, a logo word) on silkscreen (F.SilkS, B.SilkS, \nmirrored on the back), fabrication, or copper (F.Cu, B.Cu, with knockout for text cut out of copper), and \nremoving board text by id (pcb_list_drawings with kinds: [\"text\"]). Each text is centred on x_mm, y_mm and \nmeasured as KiCad draws it; the plan warns about text past the board edge, on pads, over other text, or too \nsmall to print, and refuses copper text that touches a pad, track, or via (it has no net, so that is a short). \nFootprint references are moved with pcb_silk_tidy_plan or pcb_footprint_edit_plan, not here. Needs a live KiCad \n11 session. Apply with pcb_apply_plan: one change (one undo step in the editor), read back, DRC before and \nafter."
+    )]
+    pub async fn pcb_silk_plan(&self, Parameters(args): Parameters<PcbSilkArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            refuse_unless_live(&board)?;
+            let data = board.read().await?;
+            let detail = board.read_detail().await?;
+            let mut requests = Vec::new();
+            for a in &args.add {
+                let r = silkscreen::TextRequest {
+                    text: a.text.clone(),
+                    layer: a.layer.clone().unwrap_or_else(|| "F.SilkS".to_owned()),
+                    at: point_arg(a.x_mm, a.y_mm)?,
+                    height: nm_arg("height_mm", a.height_mm.unwrap_or(1.0))?,
+                    thickness: nm_arg("thickness_mm", a.thickness_mm.unwrap_or(0.15))?,
+                    angle_deg: a.angle_deg.unwrap_or(0.0),
+                    knockout: a.knockout,
+                };
+                if !r.angle_deg.is_finite() {
+                    return Err(bad_arg("angle_deg must be a number"));
+                }
+                let mirrored = silkscreen::check_text_request(&r)?;
+                requests.push((r, mirrored));
+            }
+            let new: Vec<kicad_session::board::silk::NewText> = requests
+                .iter()
+                .map(|(r, mirrored)| kicad_session::board::silk::NewText {
+                    text: r.text.trim().to_owned(),
+                    at: r.at,
+                    height: r.height,
+                    thickness: r.thickness,
+                    angle_deg: r.angle_deg,
+                    mirrored: *mirrored,
+                })
+                .collect();
+            let inks = board.measure_new_texts(&new).await?;
+            let existing = board.measure_texts().await?;
+            let add: Vec<_> = requests.into_iter().map(|(r, _)| r).zip(inks).collect();
+            let plan = silkscreen::plan_board_text(&data, &detail, &existing, &add, &args.remove)?;
+            Ok::<_, ToolError>((plan, fingerprint(&data)))
+        }
+        .await;
+        match result {
+            Ok((plan, fp)) => self.store_edit_plan(&cid, &board, plan, fp).await,
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_silk_tidy_plan",
+        description = "Plan tidying the silkscreen: finds every visible silkscreen text that is off the board, on pads, over \nanother part's courtyard, or touching other text (measured as KiCad draws it, not estimated), and moves the \nfootprint references (and values on silkscreen) with a problem to the nearest free place around their part \n(above, below, beside, at a corner), keeping gap_mm (default 0.2) to pads, text, and the edge. all: true places \nevery reference again; references limits it to some parts. Text that cannot be placed stays and is listed with \nwhat to do instead. The plan shows the findings before and after. Text size, layer, and turn are not changed \n(pcb_footprint_edit_plan does that). Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change (one \nundo step in the editor), every text read back, DRC before and after (silk_overlap and silk_over_copper are \nits silkscreen warnings)."
+    )]
+    pub async fn pcb_silk_tidy_plan(&self, Parameters(args): Parameters<PcbSilkTidyArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            refuse_unless_live(&board)?;
+            let mut data = board.read().await?;
+            let libs = self.footprint_libraries_in(board.document_path().parent()).await;
+            fill_courtyards(&mut data, &libs);
+            let detail = board.read_detail().await?;
+            let ink = board.measure_texts().await?;
+            let options = silkscreen::TidyOptions {
+                references: args.references.clone(),
+                all: args.all,
+                gap: nm_arg("gap_mm", args.gap_mm.unwrap_or(silkscreen::DEFAULT_GAP_MM))?,
+                allow_locked: args.allow_locked,
+                values: args.values.unwrap_or(true),
+            };
+            let (plan, report) = silkscreen::plan_tidy(&data, &detail, &ink, &options)?;
+            Ok::<_, ToolError>((plan, fingerprint(&data), report))
+        }
+        .await;
+        match result {
+            Ok((plan, fp, report)) => {
+                let extras = serde_json::json!({
+                    "findings_before": report.findings_before,
+                    "moved": report.moved.iter().map(|m| serde_json::json!({
+                        "reference": m.owner, "field": m.field.to_lowercase(), "was": m.was, "place": m.place,
+                        "to": m.to.map(pt),
+                    })).collect::<Vec<_>>(),
+                    "unplaced": report.unplaced.iter().map(|m| serde_json::json!({
+                        "reference": m.owner, "field": m.field.to_lowercase(), "was": m.was, "why": m.place,
+                    })).collect::<Vec<_>>(),
+                    "findings_after": report.findings_after,
+                });
+                self.store_edit_plan_extras(&cid, &board, plan, fp, Some(extras)).await
             }
             Err(e) => envelope::error(&cid, &e),
         }
@@ -3194,6 +3374,21 @@ fn zone_request(i: usize, z: &ZoneArg, copper: &[String]) -> Result<zones::ZoneR
         priority: z.priority,
         name: z.name.clone(),
         replace: z.replace,
+        islands: match (z.islands.as_deref(), z.islands_below_mm2) {
+            (None | Some("remove"), None) => zones::Islands::Remove,
+            (Some("keep"), None) => zones::Islands::Keep,
+            (None | Some("below_area"), Some(a)) => zones::Islands::BelowArea(a),
+            (Some(other), Some(_)) if other != "below_area" => {
+                return Err(bad_arg(format!(
+                    "{label}: islands_below_mm2 goes with islands: below_area (or no islands), not {other}"
+                )))
+            }
+            (Some(other), _) => {
+                return Err(bad_arg(format!(
+                    "{label}: islands is remove, keep, or below_area, not '{other}'"
+                )))
+            }
+        },
     })
 }
 
@@ -3487,6 +3682,24 @@ fn op_json(op: &BoardOp) -> serde_json::Value {
                 "nets": pads.iter().map(|p| serde_json::json!({ "pad": p.number, "net": p.net })).collect::<Vec<_>>(),
             },
         }),
+        BoardOp::AddText {
+            text,
+            layer,
+            at,
+            height,
+            thickness,
+            angle_deg,
+            mirrored,
+            knockout,
+            ink,
+        } => serde_json::json!({
+            "op": "add_text", "text": text, "layer": layer, "at": pt(*at), "height": mm(height.0),
+            "thickness": mm(thickness.0), "angle_deg": round2(*angle_deg), "mirrored": mirrored,
+            "knockout": knockout, "ink": rect(*ink),
+        }),
+        BoardOp::RemoveText { id, text, layer } => {
+            serde_json::json!({ "op": "remove_text", "id": id, "text": text, "layer": layer })
+        }
         BoardOp::MoveFootprint {
             reference,
             from,
@@ -3633,9 +3846,12 @@ impl KicadAiServer {
         if plan.kind == "footprint_update" {
             problems.extend(footprint_update::verify(&plan.operations, &before, &after));
         }
-        if plan.kind == "footprint" {
+        if matches!(plan.kind, "footprint" | "silk_tidy" | "silk_text") {
             match board.read_detail().await {
-                Ok(detail) => problems.extend(footprint_edit::verify(&plan.operations, &detail)),
+                Ok(detail) => {
+                    problems.extend(footprint_edit::verify(&plan.operations, &detail));
+                    problems.extend(silkscreen::verify_text(&plan.operations, &detail));
+                }
                 Err(e) => problems.push(format!(
                     "the footprints' pads and text could not be read back: {}",
                     e.message
@@ -3677,6 +3893,16 @@ impl KicadAiServer {
             "undo": undo,
             "next": "Check with pcb_review or pcb_render, then save with pcb_save.",
         });
+        if plan.kind.starts_with("silk") {
+            // What the silkscreen runs into now, measured again.
+            if let (Ok(detail), Ok(ink)) = (board.read_detail().await, board.measure_texts().await) {
+                let left: Vec<_> = silkscreen::findings(&after, &silkscreen::silk_texts(&detail, &ink))
+                    .into_iter()
+                    .filter(|f| f.any())
+                    .collect();
+                body["silkscreen_after"] = serde_json::json!({ "problems": left.len(), "findings": left });
+            }
+        }
         if verified {
             return envelope::ok(cid, body, board_provenance(board), plan.warnings.clone());
         }

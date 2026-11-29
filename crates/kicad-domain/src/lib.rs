@@ -34,6 +34,7 @@ pub mod routing;
 pub mod rules;
 pub mod schematic;
 pub mod sheet;
+pub mod silkscreen;
 pub mod text;
 pub mod tidy;
 pub mod track_edit;

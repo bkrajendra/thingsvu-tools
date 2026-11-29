@@ -153,6 +153,7 @@ async fn a_board_is_put_back_after_changes() {
             priority: None,
             name: None,
             replace: false,
+            islands: zones::Islands::Remove,
         }],
     )
     .unwrap();

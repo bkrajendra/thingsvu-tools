@@ -29,6 +29,7 @@ mod detail;
 mod edit;
 mod reload;
 mod rules;
+pub mod silk;
 pub use edit::{BoardSnapshot, EditReport, RestoreReport, SessionImport};
 pub use rules::rules_from_project;
 

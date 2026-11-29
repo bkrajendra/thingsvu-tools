@@ -22,8 +22,8 @@ const ANGLE_TOLERANCE_DEG: f64 = 0.01;
 /// The ring of copper most fabs want around a plated hole.
 const MIN_ANNULAR_RING_NM: i64 = 150_000;
 /// The smallest silkscreen most fabs print legibly: 0.8 mm tall, 0.15 mm stroke.
-const MIN_SILK_HEIGHT_NM: i64 = 800_000;
-const MIN_SILK_STROKE_NM: i64 = 120_000;
+pub const MIN_SILK_HEIGHT_NM: i64 = 800_000;
+pub const MIN_SILK_STROKE_NM: i64 = 120_000;
 
 /// The layers a footprint's text can be on.
 const TEXT_LAYERS: [&str; 10] = [
@@ -53,7 +53,7 @@ pub struct TextValues {
 }
 
 impl TextValues {
-    fn of(t: &TextDetail) -> TextValues {
+    pub fn of(t: &TextDetail) -> TextValues {
         TextValues {
             layer: t.layer.clone(),
             height: t.height,

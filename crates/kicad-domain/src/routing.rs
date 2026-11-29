@@ -360,6 +360,34 @@ impl Checker<'_> {
     }
 }
 
+/// Checks single vias against the board as routes are checked (Phase 15.5, stitching): other nets'
+/// pads, tracks, vias, and holes at the larger of the two clearances, and the board edge.
+pub struct ViaChecker<'a> {
+    checker: Checker<'a>,
+}
+
+impl<'a> ViaChecker<'a> {
+    pub fn new(board: &Board, rules: &'a BoardRules) -> ViaChecker<'a> {
+        ViaChecker {
+            checker: Checker {
+                obstacles: obstacles(board, rules),
+                outline: board.outline,
+                rules,
+            },
+        }
+    }
+
+    /// The first conflict of a via of `net` at `at` (diameter, drill), in words.
+    pub fn conflict(&self, net: &str, at: Point, via: (Nm, Nm)) -> Option<String> {
+        self.checker.conflict(net, Nm(0), via, &[Piece::Via { at }])
+    }
+
+    /// A planned via becomes an obstacle for other nets.
+    pub fn add(&mut self, net: &str, at: Point, diameter: Nm) {
+        self.checker.add(net, Nm(0), diameter, &[Piece::Via { at }]);
+    }
+}
+
 /// The path a route takes: the shortest clear candidate.
 struct Chosen {
     length: f64,

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use kicad_domain::board::place_point;
 use kicad_domain::board_edit::{BoardEditPlan, BoardOp};
+use kicad_domain::zones::Islands;
 use kicad_domain::{ErrorCode, MutationState, Nm, Point, Rect, ToolError};
 use kicad_ipc::proto::kiapi::board::commands::{BoardFlipDirection, FlipItems, FlipItemsResponse};
 use kicad_ipc::proto::kiapi::board::types::{
@@ -58,6 +59,9 @@ pub struct EditReport {
     pub texts_edited: Vec<String>,
     /// Footprints given their library copy again or another library footprint, by reference.
     pub footprints_updated: Vec<String>,
+    /// Board text added and removed (Phase 15.4).
+    pub texts_added: usize,
+    pub texts_removed: usize,
     /// Back-side footprints were put back on the back in a second commit (a second undo step).
     pub back_side_commit: bool,
     /// Tracks, vias, and zones created.
@@ -138,7 +142,16 @@ fn zone_message(z: &kicad_domain::zones::ZoneSpec) -> Result<Zone, ToolError> {
                     ..Default::default()
                 }),
             }),
-            island_mode: IslandRemovalMode::IrmAlways as i32,
+            island_mode: match z.islands {
+                Islands::Remove => IslandRemovalMode::IrmAlways,
+                Islands::Keep => IslandRemovalMode::IrmNever,
+                Islands::BelowArea(_) => IslandRemovalMode::IrmArea,
+            } as i32,
+            // KiCad keeps the area in internal units squared (nm²).
+            min_island_area: match z.islands {
+                Islands::BelowArea(mm2) => (mm2 * 1e12).round() as u64,
+                _ => 0,
+            },
             fill_mode: ZoneFillMode::ZfmSolid as i32,
             ..Default::default()
         })),
@@ -635,6 +648,8 @@ impl BoardSession {
             "attributes" => "AI: footprint attributes",
             "footprint" => "AI: footprint pads and text",
             "footprint_update" => "AI: update footprints from library",
+            "silk_text" => "AI: board text",
+            "silk_tidy" => "AI: tidy silkscreen",
             "cleanup" => "AI: remove dangling vias",
             "tracks" => "AI: edit tracks",
             _ => "AI: move footprints",
@@ -711,7 +726,7 @@ impl BoardSession {
                     | BoardOp::RemoveZone { .. }
                     | BoardOp::EditPad { .. }
                     | BoardOp::UpdateFootprint { .. }
-            )
+            ) || matches!(o, BoardOp::AddText { layer, .. } | BoardOp::RemoveText { layer, .. } if layer.ends_with(".Cu"))
         });
         match (result, ended) {
             (Ok(mut report), Ok(_)) if zones_changed => {
@@ -1047,10 +1062,16 @@ async fn apply_steps(
             BoardOp::RemoveEdge { id, .. }
             | BoardOp::RemoveZone { id, .. }
             | BoardOp::RemoveVia { id, .. }
-            | BoardOp::RemoveTrack { id, .. } => Some(ProtoKiid { value: id.clone() }),
+            | BoardOp::RemoveTrack { id, .. }
+            | BoardOp::RemoveText { id, .. } => Some(ProtoKiid { value: id.clone() }),
             _ => None,
         })
         .collect();
+    report.texts_removed = plan
+        .operations
+        .iter()
+        .filter(|o| matches!(o, BoardOp::RemoveText { .. }))
+        .count();
     if !remove.is_empty() {
         let n = remove.len();
         let r: kicad_ipc::proto::kiapi::common::commands::DeleteItemsResponse = client
@@ -1455,6 +1476,69 @@ async fn apply_steps(
         update(client, header, vec![updated]).await?;
         // A back-side footprint goes back after this commit (see `apply_edit`).
         report.footprints_updated.push(reference.clone());
+    }
+
+    // 4e. Board text (Phase 15.4), centred on its place, in one request (checked live: a
+    // `BoardText` on silkscreen, mirrored on the back, and on copper with a knockout is created as
+    // sent).
+    let texts: Vec<Any> = plan
+        .operations
+        .iter()
+        .filter_map(|o| match o {
+            BoardOp::AddText {
+                text,
+                layer,
+                at,
+                height,
+                thickness,
+                angle_deg,
+                mirrored,
+                knockout,
+                ..
+            } => Some((text, layer, *at, *height, *thickness, *angle_deg, *mirrored, *knockout)),
+            _ => None,
+        })
+        .map(|(text, layer, at, height, thickness, angle_deg, mirrored, knockout)| {
+            let message = crate::board::silk::new_text_message(&crate::board::silk::NewText {
+                text: text.clone(),
+                at,
+                height,
+                thickness,
+                angle_deg,
+                mirrored,
+            });
+            Any::from_msg(&BoardText {
+                text: Some(message),
+                layer: board_layer(layer)? as i32,
+                knockout,
+                ..Default::default()
+            })
+            .map_err(|e| kerr(e.to_string()))
+        })
+        .collect::<Result<_, ToolError>>()?;
+    if !texts.is_empty() {
+        let n = texts.len();
+        let r: CreateItemsResponse = client
+            .call(&CreateItems {
+                header: header(),
+                items: texts,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| from_ipc_error(&e, true))?;
+        let failed: Vec<String> = r
+            .created_items
+            .iter()
+            .filter_map(|c| status_ok(&c.status).err())
+            .collect();
+        if !failed.is_empty() || r.created_items.len() != n {
+            return Err(kerr(format!(
+                "KiCad created {} of {n} texts: {}",
+                r.created_items.len() - failed.len(),
+                failed.join("; ")
+            )));
+        }
+        report.texts_added = n;
     }
 
     // 5. Moves: flips first (KiCad's own flip mirrors the footprint top to bottom), then every
