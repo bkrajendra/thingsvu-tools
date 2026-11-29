@@ -10,7 +10,7 @@ use std::time::Duration;
 use kicad_domain::board::{place_rect, Board};
 use kicad_domain::board_edit::{self, BoardEditPlan, BoardOp, HolePlacement, MoveRequest, OutlineRequest};
 use kicad_domain::placement::{self, NearHint, PinnedPlace, PlaceHints, PlaceOptions};
-use kicad_domain::{footprint_edit, footprint_update, routing, rules, silkscreen, track_edit, zones};
+use kicad_domain::{footprint_edit, footprint_update, routing, rules, silkscreen, stitching, track_edit, zones};
 use kicad_domain::{ErrorCode, Origin, Point, Provenance, Rect, ToolError};
 use kicad_session::{BoardSession, Provider};
 use rmcp::handler::server::wrapper::Parameters;
@@ -703,6 +703,49 @@ pub struct PcbSilkTidyArgs {
     /// Move text of locked footprints too.
     #[serde(default)]
     pub allow_locked: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbStitchArgs {
+    pub session_id: String,
+    /// The net to stitch (default GND).
+    #[serde(default)]
+    pub net: Option<String>,
+    /// "grid" (default) or "edge".
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Distance between vias, mm (default 5).
+    #[serde(default)]
+    pub pitch_mm: Option<f64>,
+    /// Edge pattern: how far in from the board edge the row runs, mm (default 1).
+    #[serde(default)]
+    pub inset_mm: Option<f64>,
+    /// Only inside this rectangle (default: the whole board).
+    #[serde(default)]
+    pub area: Option<RectMm>,
+    #[serde(default)]
+    pub via_diameter_mm: Option<f64>,
+    #[serde(default)]
+    pub via_drill_mm: Option<f64>,
+    /// Vias may go under parts (inside courtyards).
+    #[serde(default)]
+    pub under_parts: bool,
+    /// Lock the vias, so a rip-up or autoroute keeps them.
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbConnectivityArgs {
+    pub session_id: String,
+    /// Only these nets (default: every net with copper).
+    #[serde(default)]
+    pub nets: Vec<String>,
+    /// List every net, not only those that fall apart.
+    #[serde(default)]
+    pub all: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2273,7 +2316,7 @@ Apply with pcb_apply_plan; the attributes are read back."
 
     #[tool(
         name = "pcb_zone_plan",
-        description = "Plan copper pours: for each zone a net (ground first), its copper layers (default \\nall), and the whole board or a rect or polygon in mm; clearance (default the net class's), minimum width \\n(0.25), pad connection thermal (default), solid, or none, thermal gap and spoke width (0.5), priority, \\nname. A net that already has a zone on those layers is refused unless replace is true; a locked zone is \\nnever deleted. The plan lists each zone, its area, the pads of the net inside it, and warnings (a pour \\nthat reaches no pad, overlapping pours of two nets with the same priority). Needs a live KiCad 11 \\nsession. Apply with pcb_apply_plan: the zones are created in one commit, then every zone is refilled \\n(a second undo step in the editor), read back, and checked with DRC before and after."
+        description = "Plan copper pours: for each zone a net (ground first), its copper layers (default \\nall), and the whole board or a rect or polygon in mm; clearance (default the net class's), minimum width \\n(0.25), pad connection thermal (default), solid, or none, thermal gap and spoke width (0.5), priority, \\nname. A net that already has a zone on those layers is refused unless replace is true; a locked zone is \\nnever deleted. The plan lists each zone, its area, the pads of the net inside it, and warnings (a pour \\nthat reaches no pad, overlapping pours of two nets with the same priority). Needs a live KiCad 11 \\nsession. Apply with pcb_apply_plan: the zones are created in one commit, then every zone is refilled \\n(a second undo step in the editor), read back, and checked with DRC before and after. \\nislands: remove (default), keep, or below_area with islands_below_mm2 says what a refill does with copper \\nthat connects to nothing; every apply that refills reports each pour's pieces and islands per layer. \\npad_connections [{pad: U1.2, connection: none|thermal|full|pth_thermal|inherited}] overrides how pours \\nmeet single pads (also without zones). Stitching vias between the layers: pcb_stitch_plan."
     )]
     pub async fn pcb_zone_plan(&self, Parameters(args): Parameters<PcbZoneArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -2291,13 +2334,167 @@ Apply with pcb_apply_plan; the attributes are read back."
                 .enumerate()
                 .map(|(i, z)| zone_request(i, z, &data.copper_layers))
                 .collect::<Result<Vec<_>, _>>()?;
-            let (plan, summaries) = zones::plan_zones(&data, &rules, &requests)?;
+            if requests.is_empty() && args.pad_connections.is_empty() {
+                return Err(bad_arg("nothing to do; give zones, pad_connections, or both"));
+            }
+            // Per-pad overrides are 15.2's pad edits, applied in the same change as the pours.
+            let pad_plan = if args.pad_connections.is_empty() {
+                None
+            } else {
+                let mut by_ref: Vec<footprint_edit::FootprintEditRequest> = Vec::new();
+                for c in &args.pad_connections {
+                    let (reference, number) = c
+                        .pad
+                        .split_once('.')
+                        .ok_or_else(|| bad_arg(format!("pad '{}' is REF.PAD, like U1.2", c.pad)))?;
+                    let edit = footprint_edit::PadEdit {
+                        number: number.to_owned(),
+                        zone_connection: Some(c.connection.clone()),
+                        ..Default::default()
+                    };
+                    match by_ref.iter_mut().find(|r| r.reference == reference) {
+                        Some(r) => r.pads.push(edit),
+                        None => by_ref.push(footprint_edit::FootprintEditRequest {
+                            reference: reference.to_owned(),
+                            pads: vec![edit],
+                            ..Default::default()
+                        }),
+                    }
+                }
+                let detail = board.read_detail().await?;
+                Some(footprint_edit::plan_footprint_edits(&data, &detail, &by_ref)?)
+            };
+            let (plan, summaries) = match (requests.is_empty(), pad_plan) {
+                (true, Some(pads)) => (pads, Vec::new()),
+                (false, pads) => {
+                    let (mut plan, summaries) = zones::plan_zones(&data, &rules, &requests)?;
+                    if let Some(pads) = pads {
+                        plan.operations.extend(pads.operations);
+                        plan.warnings.extend(pads.warnings);
+                    }
+                    (plan, summaries)
+                }
+                (true, None) => unreachable!("checked above"),
+            };
             let measured = serde_json::json!({ "zones": summaries });
             Ok::<_, ToolError>((plan, measured, fingerprint(&data)))
         }
         .await;
         match result {
             Ok((plan, measured, fp)) => self.store_edit_plan_with(&cid, &board, plan, fp, Some(measured)).await,
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_stitch_plan",
+        description = "Plan stitching vias on one net (default GND) that tie its pours on the outer layers together: \npattern grid (rows and columns pitch_mm apart over the board or an area rect) or edge (a row along each board \nedge, inset_mm in from it). Vias take the net class's size unless via_diameter_mm and via_drill_mm are given. \nEach place is checked as a routed via is (other nets' pads, tracks, vias, and holes at the clearance, the board \nedge), kept off the net's own pads and vias, out of courtyards unless under_parts: true, and used only where the \nnet's pour is filled on both outer layers, so no via dangles; the plan counts the places left out, by reason. Pour \nthe net first (pcb_zone_plan). Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change, the zones \nrefilled, every via read back, DRC before and after, the pours' pieces and islands reported."
+    )]
+    pub async fn pcb_stitch_plan(&self, Parameters(args): Parameters<PcbStitchArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            refuse_unless_live(&board)?;
+            let mut data = board.read().await?;
+            let libs = self.footprint_libraries_in(board.document_path().parent()).await;
+            fill_courtyards(&mut data, &libs);
+            let rules = board.routing_rules(&data.nets).await?;
+            let fills = board.zone_fills().await?;
+            let pitch = nm_arg("pitch_mm", args.pitch_mm.unwrap_or(5.0))?;
+            let pattern = match args.pattern.as_deref().unwrap_or("grid") {
+                "grid" => stitching::Pattern::Grid { pitch },
+                "edge" => stitching::Pattern::Edge {
+                    pitch,
+                    inset: nm_arg("inset_mm", args.inset_mm.unwrap_or(1.0))?,
+                },
+                other => return Err(bad_arg(format!("pattern is grid or edge, not '{other}'"))),
+            };
+            if args.inset_mm.is_some() && matches!(pattern, stitching::Pattern::Grid { .. }) {
+                return Err(bad_arg("inset_mm goes with pattern: edge"));
+            }
+            let via = match (args.via_diameter_mm, args.via_drill_mm) {
+                (None, None) => None,
+                (Some(d), Some(h)) => Some((nm_arg("via_diameter_mm", d)?, nm_arg("via_drill_mm", h)?)),
+                _ => return Err(bad_arg("give via_diameter_mm and via_drill_mm together")),
+            };
+            let area = args
+                .area
+                .as_ref()
+                .map(|r| {
+                    Ok::<_, ToolError>(
+                        Rect::from_points([point_arg(r.min.x_mm, r.min.y_mm)?, point_arg(r.max.x_mm, r.max.y_mm)?])
+                            .expect("two corners"),
+                    )
+                })
+                .transpose()?;
+            let request = stitching::StitchRequest {
+                net: args.net.clone().unwrap_or_else(|| "GND".to_owned()),
+                pattern,
+                area,
+                via,
+                under_parts: args.under_parts,
+                locked: args.locked,
+            };
+            let (plan, summary) = stitching::plan_stitching(&data, &rules, &fills, &request)?;
+            Ok::<_, ToolError>((plan, summary, fingerprint(&data)))
+        }
+        .await;
+        match result {
+            Ok((plan, summary, fp)) => {
+                self.store_edit_plan_extras(
+                    &cid,
+                    &board,
+                    plan,
+                    fp,
+                    Some(serde_json::json!({ "stitching": summary })),
+                )
+                .await
+            }
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_connectivity",
+        description = "Show how each net's copper hangs together: its pockets, the groups of pads, tracks, vias, and pour \npieces that touch each other and nothing else of the net. A net in two or more pockets is not connected (a \nconnector's ground pins in a pocket of their own, a pour piece cut off by a track); each pocket lists its pads, \ntrack and via counts, pour pieces, and a place. By default only nets that fall apart are listed (all: true lists \nevery net); nets limits it. Pours are counted in live sessions (their filled copper); a file session counts pads, \ntracks, and vias only. Read only. KiCad's DRC unrouted count is the final word."
+    )]
+    pub async fn pcb_connectivity(&self, Parameters(args): Parameters<PcbConnectivityArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            let data = board.read().await?;
+            for n in &args.nets {
+                if !data.nets.contains(n) {
+                    return Err(bad_arg(format!("the board has no net '{n}' (use pcb_list_nets)")));
+                }
+            }
+            let (fills, pours) = if board.is_live() {
+                (board.zone_fills().await?, "counted")
+            } else {
+                (Vec::new(), "not counted (a file session; open the board headless to count them)")
+            };
+            let all = kicad_domain::pockets::pockets(&data, &fills, &args.nets);
+            let split: Vec<_> = all.iter().filter(|n| n.split()).collect();
+            let listed: Vec<&kicad_domain::pockets::NetPockets> =
+                if args.all { all.iter().collect() } else { split.clone() };
+            Ok::<_, ToolError>(serde_json::json!({
+                "nets_checked": all.len(),
+                "nets_split": split.len(),
+                "split_nets": split.iter().map(|n| serde_json::json!({ "net": n.net, "pockets": n.pockets.len() })).collect::<Vec<_>>(),
+                "nets": listed,
+                "pours": pours,
+                "note": "Pockets are found from pad boxes, track centre lines, vias, and pour outlines; pcb_run_drc gives KiCad's own unrouted connections.",
+            }))
+        }
+        .await;
+        match result {
+            Ok(body) => envelope::ok(&cid, body, board_provenance(&board), vec![]),
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -3846,7 +4043,7 @@ impl KicadAiServer {
         if plan.kind == "footprint_update" {
             problems.extend(footprint_update::verify(&plan.operations, &before, &after));
         }
-        if matches!(plan.kind, "footprint" | "silk_tidy" | "silk_text") {
+        if matches!(plan.kind, "footprint" | "silk_tidy" | "silk_text" | "zone") {
             match board.read_detail().await {
                 Ok(detail) => {
                     problems.extend(footprint_edit::verify(&plan.operations, &detail));
@@ -3893,6 +4090,14 @@ impl KicadAiServer {
             "undo": undo,
             "next": "Check with pcb_review or pcb_render, then save with pcb_save.",
         });
+        if report.refilled {
+            // What each pour filled, and the islands among the pieces (Phase 15.5).
+            if let Ok(fills) = board.zone_fills().await {
+                let fill = zones::fill_report(&after, &fills);
+                let islands: usize = fill.iter().map(|f| f.islands.len()).sum();
+                body["fills"] = serde_json::json!({ "islands": islands, "pours": fill });
+            }
+        }
         if plan.kind.starts_with("silk") {
             // What the silkscreen runs into now, measured again.
             if let (Ok(detail), Ok(ink)) = (board.read_detail().await, board.measure_texts().await) {

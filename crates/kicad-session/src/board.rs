@@ -27,6 +27,7 @@ use crate::session::{new_session_id, Provider, SessionConfig};
 
 mod detail;
 mod edit;
+pub mod fills;
 mod reload;
 mod rules;
 pub mod silk;

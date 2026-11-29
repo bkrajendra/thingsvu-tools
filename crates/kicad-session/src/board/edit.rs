@@ -650,6 +650,7 @@ impl BoardSession {
             "footprint_update" => "AI: update footprints from library",
             "silk_text" => "AI: board text",
             "silk_tidy" => "AI: tidy silkscreen",
+            "stitch" => "AI: stitching vias",
             "cleanup" => "AI: remove dangling vias",
             "tracks" => "AI: edit tracks",
             _ => "AI: move footprints",
@@ -727,7 +728,7 @@ impl BoardSession {
                     | BoardOp::EditPad { .. }
                     | BoardOp::UpdateFootprint { .. }
             ) || matches!(o, BoardOp::AddText { layer, .. } | BoardOp::RemoveText { layer, .. } if layer.ends_with(".Cu"))
-        });
+        }) || plan.kind == "stitch";
         match (result, ended) {
             (Ok(mut report), Ok(_)) if zones_changed => {
                 // After the commit: a refill inside it does not fill a zone made in it.

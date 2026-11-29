@@ -121,6 +121,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_apply_plan",
             "pcb_autoroute_plan",
             "pcb_close",
+            "pcb_connectivity",
             "pcb_export",
             "pcb_fab_package",
             "pcb_footprint_attrs_plan",
@@ -147,6 +148,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_save",
             "pcb_silk_plan",
             "pcb_silk_tidy_plan",
+            "pcb_stitch_plan",
             "pcb_track_edit_plan",
             "pcb_update_from_schematic_plan",
             "pcb_zone_plan",
@@ -5459,6 +5461,209 @@ async fn live_silkscreen_is_tidied_and_board_text_added() {
         .await;
     assert!(!drawings.to_string().contains("V1.0"), "{drawings}");
     assert!(drawings.to_string().contains("REV A"), "{drawings}");
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// Phase 15.5: a ground pour with a pad override and an islands setting, its pieces and islands
+/// reported after the refill, and stitching vias in a grid and along the edge, clear of other
+/// copper, DRC no worse.
+#[tokio::test]
+async fn live_board_is_poured_and_stitched() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("stitch", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-stitch-{n}-{}", std::process::id());
+    let gnd_pockets = |r: &Value| {
+        r["result"]["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["net"] == "GND")
+            .map_or(1, |n| n["pockets"].as_array().unwrap().len())
+    };
+
+    // Unrouted, read from the file: every GND pad is a pocket of its own, and pours are not counted.
+    let file = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let conn = mcp
+        .call(
+            "pcb_connectivity",
+            json!({ "session_id": file["result"]["session_id"], "nets": ["GND"] }),
+        )
+        .await;
+    println!("STITCH connectivity from the file {}", conn["result"]["split_nets"]);
+    assert_eq!(conn["ok"], true, "{conn}");
+    assert!(gnd_pockets(&conn) >= 6, "{conn}");
+    assert!(conn["result"]["pours"].as_str().unwrap().starts_with("not counted"));
+    let bad = mcp
+        .call(
+            "pcb_connectivity",
+            json!({ "session_id": file["result"]["session_id"], "nets": ["NOPE"] }),
+        )
+        .await;
+    assert_eq!(bad["ok"], false, "{bad}");
+    mcp.call("pcb_close", json!({ "session_id": file["result"]["session_id"] }))
+        .await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "corner_radius_mm": 1,
+                    "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
+    let place = mcp
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"],
+        true
+    );
+
+    // Stitching before there is a pour is refused.
+    let early = mcp.call("pcb_stitch_plan", json!({ "session_id": id })).await;
+    assert_eq!(early["ok"], false, "{early}");
+    assert!(early["error"]["message"].as_str().unwrap().contains("pour"), "{early}");
+
+    // Refusals of the new zone arguments.
+    for bad in [
+        json!({ "session_id": id }),
+        json!({ "session_id": id, "pad_connections": [{ "pad": "U1", "connection": "full" }] }),
+        json!({ "session_id": id, "pad_connections": [{ "pad": "U1.2", "connection": "often" }] }),
+        json!({ "session_id": id, "zones": [{ "net": "GND", "islands": "sometimes" }] }),
+        json!({ "session_id": id, "zones": [{ "net": "GND", "islands": "keep", "islands_below_mm2": 1.0 }] }),
+    ] {
+        let r = mcp.call("pcb_zone_plan", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+
+    // GND on both layers, islands below 1 mm² removed, and U1's tab (pad 2, GND) flooded solid.
+    let u1 = footprint(
+        &mcp.call(
+            "pcb_list_footprints",
+            json!({ "session_id": id, "include_pads": true, "references": ["U1"] }),
+        )
+        .await,
+        "U1",
+    )
+    .clone();
+    let gnd_pad = u1["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["net"] == "GND")
+        .expect("U1 has a GND pad")["number"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plan = mcp
+        .call(
+            "pcb_zone_plan",
+            json!({ "session_id": id, "zones": [{ "net": "GND", "islands": "below_area", "islands_below_mm2": 1.0 }],
+                    "pad_connections": [{ "pad": format!("U1.{gnd_pad}"), "connection": "full" }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let ops = plan["result"]["operations"].as_array().unwrap();
+    assert!(ops.iter().any(|o| o["op"] == "add_zone"), "{plan}");
+    assert!(ops.iter().any(|o| o["op"] == "edit_pad"), "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("pour")).await;
+    println!(
+        "STITCH pour: verified {} problems {} fills {}",
+        applied["result"]["verified"], applied["result"]["problems"], applied["result"]["fills"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let pours = applied["result"]["fills"]["pours"].as_array().unwrap();
+    assert_eq!(pours.len(), 2, "one report per layer: {applied}");
+    assert!(pours.iter().all(|p| p["pieces"].as_u64().unwrap() >= 1), "{applied}");
+    let pads = mcp
+        .call(
+            "pcb_list_footprints",
+            json!({ "session_id": id, "detail": "full", "references": ["U1"] }),
+        )
+        .await;
+    let tab = footprint(&pads, "U1")["detail"]["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["number"] == gnd_pad.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(tab["zone_connection"], "full", "{tab}");
+    // The pours join every GND pad: the top one directly, the bottom one through J1's through-hole
+    // pin (at the board edge, in a notch of the pour), so GND is one pocket and nothing is an island.
+    let conn = mcp
+        .call(
+            "pcb_connectivity",
+            json!({ "session_id": id, "nets": ["GND"], "all": true }),
+        )
+        .await;
+    println!("STITCH connectivity after the pour {}", conn["result"]["nets"]);
+    assert_eq!(gnd_pockets(&conn), 1, "{conn}");
+    assert_eq!(applied["result"]["fills"]["islands"], 0, "{applied}");
+
+    // A grid of stitching vias.
+    let plan = mcp
+        .call("pcb_stitch_plan", json!({ "session_id": id, "pitch_mm": 4.0 }))
+        .await;
+    println!("STITCH grid plan {}", plan["result"]["stitching"]);
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["result"]["kind"], "stitch");
+    let placed = plan["result"]["stitching"]["placed"].as_u64().unwrap();
+    assert!(placed >= 8, "{plan}");
+    let vias_before = mcp.call("pcb_list_tracks", json!({ "session_id": id })).await["result"]["vias"]
+        .as_array()
+        .map_or(0, |v| v.len());
+    let applied = apply_board(&mut mcp, &id, &plan, &key("grid")).await;
+    println!(
+        "STITCH grid applied: verified {} problems {} drc {} fills {}",
+        applied["result"]["verified"],
+        applied["result"]["problems"],
+        applied["result"]["drc"]["after"]["by_type"],
+        applied["result"]["fills"]["islands"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["drc"]["new_violations_total"], 0, "{applied}");
+    let vias_after = mcp.call("pcb_list_tracks", json!({ "session_id": id })).await["result"]["vias"]
+        .as_array()
+        .map_or(0, |v| v.len());
+    assert_eq!(vias_after, vias_before + placed as usize);
+    // The vias join the two pours: GND is one pocket.
+    let conn = mcp
+        .call(
+            "pcb_connectivity",
+            json!({ "session_id": id, "nets": ["GND"], "all": true }),
+        )
+        .await;
+    assert_eq!(gnd_pockets(&conn), 1, "{conn}");
+
+    // A row along the edge, locked; the places the grid took are kept clear.
+    let plan = mcp
+        .call(
+            "pcb_stitch_plan",
+            json!({ "session_id": id, "pattern": "edge", "pitch_mm": 3.0, "inset_mm": 1.2, "locked": true }),
+        )
+        .await;
+    println!("STITCH edge plan {}", plan["result"]["stitching"]);
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("edge")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["drc"]["new_violations_total"], 0, "{applied}");
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }

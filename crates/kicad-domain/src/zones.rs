@@ -370,6 +370,137 @@ pub fn plan_zones(
     ))
 }
 
+// ---------------------------------------------------------------- fills and islands (15.5)
+
+/// The copper one pour has on one layer after a refill: each filled piece's outer outline.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ZoneFill {
+    pub id: String,
+    pub name: String,
+    pub net: String,
+    pub layer: String,
+    #[serde(skip)]
+    pub pieces: Vec<Vec<Point>>,
+}
+
+/// A filled piece that touches no pad, via, or track of its net on its layer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Island {
+    /// The middle of its box, mm.
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub area_mm2: f64,
+}
+
+/// One pour on one layer: how many pieces it fills, and which of them connect to nothing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FillReport {
+    pub zone: String,
+    pub net: String,
+    pub layer: String,
+    pub pieces: usize,
+    pub islands: Vec<Island>,
+}
+
+/// How far past a pad's copper a pour's outline may stop and still reach it: a thermal relief's
+/// gap (0.5 mm by default) and a little more. A pad at the edge of a pour sits in a notch of the
+/// outline, joined by spokes, not inside it (seen live on a connector at the board edge).
+pub const PAD_REACH_NM: i64 = 750_000;
+
+/// Where the net's copper meets a layer: each pad's copper box (a point for a pad of unknown size),
+/// and the points of vias and track ends.
+pub fn net_copper(board: &Board, net: &str, layer: &str) -> (Vec<Rect>, Vec<Point>) {
+    let mut pads = Vec::new();
+    for f in &board.footprints {
+        for p in f.pads.iter().filter(|p| p.net == net) {
+            if p.kind == "thru_hole" || p.on_layer(layer) {
+                pads.push(p.copper().unwrap_or(Rect { min: p.at, max: p.at }));
+            }
+        }
+    }
+    let mut points = Vec::new();
+    for v in board.vias.iter().filter(|v| v.net == net) {
+        points.push(v.at);
+    }
+    for t in board.tracks.iter().filter(|t| t.net == net && t.layer == layer) {
+        points.push(t.start);
+        points.push(t.end);
+    }
+    (pads, points)
+}
+
+/// Is `p` inside the piece's outer outline (its holes, such as a pad's thermal gap, are ignored)?
+pub fn piece_contains(piece: &[Point], p: Point) -> bool {
+    contains(piece, p)
+}
+
+/// Does the piece reach a pad's copper: the pad's centre inside its outline, or a corner of the
+/// outline within `PAD_REACH_NM` of the pad (a pad in a notch at the edge of the pour)?
+pub fn piece_reaches_pad(piece: &[Point], pad: Rect) -> bool {
+    let centre = Point::new(Nm((pad.min.x.0 + pad.max.x.0) / 2), Nm((pad.min.y.0 + pad.max.y.0) / 2));
+    if contains(piece, centre) {
+        return true;
+    }
+    let reach = pad.inflate(Nm(PAD_REACH_NM));
+    let n = piece.len();
+    (0..n).any(|i| segment_meets_rect(piece[i], piece[(i + 1) % n], reach))
+}
+
+/// Does the segment a-b touch the rectangle (an end inside, or crossing an edge)?
+fn segment_meets_rect(a: Point, b: Point, r: Rect) -> bool {
+    if r.contains(a) || r.contains(b) {
+        return true;
+    }
+    let corners = [r.min, Point::new(r.max.x, r.min.y), r.max, Point::new(r.min.x, r.max.y)];
+    let cross = |o: Point, p: Point, q: Point| -> i128 {
+        (p.x.0 - o.x.0) as i128 * (q.y.0 - o.y.0) as i128 - (p.y.0 - o.y.0) as i128 * (q.x.0 - o.x.0) as i128
+    };
+    (0..4).any(|i| {
+        let (c, d) = (corners[i], corners[(i + 1) % 4]);
+        let (d1, d2) = (cross(c, d, a), cross(c, d, b));
+        let (d3, d4) = (cross(a, b, c), cross(a, b, d));
+        ((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0))
+    })
+}
+
+/// Each pour's pieces per layer, and the islands among them.
+pub fn fill_report(board: &Board, fills: &[ZoneFill]) -> Vec<FillReport> {
+    fills
+        .iter()
+        .map(|z| {
+            let (pads, points) = net_copper(board, &z.net, &z.layer);
+            let islands = z
+                .pieces
+                .iter()
+                .filter(|piece| {
+                    !pads.iter().any(|pad| piece_reaches_pad(piece, *pad))
+                        && !points.iter().any(|p| contains(piece, *p))
+                })
+                .filter_map(|piece| {
+                    let b = Rect::from_points(piece.iter().copied())?;
+                    let round = |v: i64| (v as f64 / 1e4).round() / 100.0;
+                    Some(Island {
+                        x_mm: round((b.min.x.0 + b.max.x.0) / 2),
+                        y_mm: round((b.min.y.0 + b.max.y.0) / 2),
+                        area_mm2: (polygon_area_mm2(piece) * 100.0).round() / 100.0,
+                    })
+                })
+                .collect();
+            FillReport {
+                zone: if z.name.is_empty() {
+                    z.id.clone()
+                } else {
+                    z.name.clone()
+                },
+                net: z.net.clone(),
+                layer: z.layer.clone(),
+                pieces: z.pieces.len(),
+                islands,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
