@@ -5861,6 +5861,155 @@ async fn live_renders_and_exchange_exports() {
         .await;
 }
 
+/// Phase 15 exit: one board finished with tools only. Outline and placement; the connector J1,
+/// hand-edited so it no longer matches its library entry, updated from the library; a ground pour
+/// on both layers; stitching vias; the silkscreen tidied. Then checked: GND is one pocket with no
+/// island, the silkscreen has nothing left over, and DRC has no error the outline and placement
+/// did not already have.
+#[tokio::test]
+async fn live_phase15_board_is_finished_with_tools_only() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("finish", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-finish-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let step = |name: &str, r: &Value| {
+        println!(
+            "FINISH {name}: verified {} problems {}",
+            r["result"]["verified"], r["result"]["problems"]
+        );
+        assert_eq!(r["ok"], true, "{name}: {r}");
+        assert_eq!(r["result"]["verified"], true, "{name}: {r}");
+    };
+
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "corner_radius_mm": 1,
+                    "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    step("outline", &apply_board(&mut mcp, &id, &outline, &key("outline")).await);
+    let place = mcp
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
+        .await;
+    step("place", &apply_board(&mut mcp, &id, &place, &key("place")).await);
+    let drc_placed = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "summary_only": true }))
+        .await;
+
+    // J1 drifts from its library entry, and the update brings it back with its nets.
+    let edit = mcp
+        .call(
+            "pcb_footprint_edit_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "J1",
+                "pads": [{ "number": "1", "width_mm": 1.9, "height_mm": 1.9 }] }] }),
+        )
+        .await;
+    step("hand edit", &apply_board(&mut mcp, &id, &edit, &key("edit")).await);
+    let update = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "mismatched": true }),
+        )
+        .await;
+    assert_eq!(update["ok"], true, "{update}");
+    assert_eq!(update["result"]["operations"][0]["reference"], "J1", "{update}");
+    step(
+        "library update",
+        &apply_board(&mut mcp, &id, &update, &key("update")).await,
+    );
+
+    // Ground on both layers, then stitching.
+    let pour = mcp
+        .call(
+            "pcb_zone_plan",
+            json!({ "session_id": id, "zones": [{ "net": "GND" }] }),
+        )
+        .await;
+    let poured = apply_board(&mut mcp, &id, &pour, &key("pour")).await;
+    step("pour", &poured);
+    let stitch = mcp
+        .call("pcb_stitch_plan", json!({ "session_id": id, "pitch_mm": 4.0 }))
+        .await;
+    assert_eq!(stitch["ok"], true, "{stitch}");
+    let stitched = apply_board(&mut mcp, &id, &stitch, &key("stitch")).await;
+    step("stitch", &stitched);
+    assert_eq!(stitched["result"]["fills"]["islands"], 0, "{stitched}");
+
+    // The silkscreen.
+    let tidy = mcp.call("pcb_silk_tidy_plan", json!({ "session_id": id })).await;
+    println!(
+        "FINISH tidy plan: before {} moved {} unplaced {}",
+        tidy["result"]["findings_before"].as_array().map_or(0, |a| a.len()),
+        tidy["result"]["moved"].as_array().map_or(0, |a| a.len()),
+        tidy["result"]["unplaced"]
+    );
+    if tidy["ok"] == true {
+        let tidied = apply_board(&mut mcp, &id, &tidy, &key("tidy")).await;
+        step("tidy", &tidied);
+        assert_eq!(
+            tidied["result"]["silkscreen_after"]["problems"], 0,
+            "nothing left on the silkscreen: {}",
+            tidied["result"]["silkscreen_after"]
+        );
+    } else {
+        assert!(
+            tidy["error"]["message"].as_str().unwrap().contains("nothing to tidy"),
+            "{tidy}"
+        );
+    }
+
+    // Checked: one GND pocket, and no DRC error type worse than after placement.
+    let conn = mcp
+        .call(
+            "pcb_connectivity",
+            json!({ "session_id": id, "nets": ["GND"], "all": true }),
+        )
+        .await;
+    assert_eq!(
+        conn["result"]["nets"][0]["pockets"].as_array().unwrap().len(),
+        1,
+        "{conn}"
+    );
+    let drc = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "summary_only": true }))
+        .await;
+    println!(
+        "FINISH DRC placed {} finished {}",
+        drc_placed["result"]["by_type"], drc["result"]["by_type"]
+    );
+    let errors = |r: &Value| r["result"]["by_severity"]["error"].clone();
+    let (before, after) = (errors(&drc_placed), errors(&drc));
+    if let Some(after) = after.as_object() {
+        for (kind, n) in after {
+            if kind == "unconnected_items" {
+                continue;
+            }
+            let was = before.get(kind).and_then(Value::as_u64).unwrap_or(0);
+            assert!(
+                n.as_u64().unwrap() <= was,
+                "more '{kind}' errors than after placement: {drc}"
+            );
+        }
+    }
+    assert!(
+        drc["result"]["unrouted"].as_u64().unwrap() < drc_placed["result"]["unrouted"].as_u64().unwrap(),
+        "the pour and vias connect GND: {drc}"
+    );
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
 /// Phase 13: an outlined, placed board is refused for export while it is unrouted, exported when
 /// the user accepts that, read as a mechanical model, and, once autorouted (when Freerouting is
 /// set up), packaged for JLCPCB with every check passing.

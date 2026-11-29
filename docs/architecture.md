@@ -309,6 +309,32 @@ flowchart LR
     PLAN --> SESSION
 ```
 
+### Finishing a board (Phase 15)
+
+The Phase 15 tools reuse the board edit path (a plan of `BoardOp`s, one commit, read back, DRC before and after, rolled back if it gets worse) and add three things KiCad has to measure, which the planners in `kicad-domain` take as plain data:
+
+- **Text as drawn.** `BoardSession::measure_texts` sends every footprint field and board text to `GetTextAsShapes` in one call and keeps the box of the strokes (`GetTextExtents` gives a box half again as tall). `silkscreen.rs` finds text off the board, on pads, over other parts, or over other text, plans the tidy (moves as 15.2's `EditText`), and plans board text (`AddText`, `RemoveText`).
+- **The filled copper.** `BoardSession::zone_fills` reads each pour's filled pieces per layer. `zones::fill_report` turns them into pieces and islands after every refill, `stitching.rs` places vias only where a pour is filled on both outer layers (checked against other copper by the router's own `ViaChecker`), and `pockets.rs` groups a net's pads, tracks, vias, and pour pieces into the pockets `pcb_connectivity` reports.
+- **The library copy.** `footprint_update.rs` compares a footprint's pads with its library entry (or another one) by number, and the session sends the footprint back with the library's definition placed where it is, keeping its id, fields, attributes, and pad nets (a back-side footprint is flipped to the front for the update and back in a second commit).
+
+```mermaid
+flowchart LR
+    LIVE["Live board<br/>(API)"] -->|"GetTextAsShapes"| INK["Text ink<br/>measure_texts"]
+    LIVE -->|"Zone.filled_polygons"| FILLS["Pour pieces<br/>zone_fills"]
+    LIVE -->|"GetItemsFromLibrary"| LIB["Library definition"]
+    INK --> SILK["silkscreen.rs<br/>findings, tidy,<br/>board text"]
+    FILLS --> ISL["zones::fill_report<br/>pieces, islands"]
+    FILLS --> STITCH["stitching.rs<br/>grid or edge row,<br/>ViaChecker"]
+    FILLS --> POCK["pockets.rs<br/>pcb_connectivity"]
+    LIB --> FPU["footprint_update.rs<br/>pads compared,<br/>nets kept"]
+    SILK --> APPLY["pcb_apply_plan<br/>one commit, refill,<br/>read back, DRC"]
+    STITCH --> APPLY
+    FPU --> APPLY
+    APPLY -->|"refilled"| ISL
+    APPLY --> LIVE
+    LIVE -->|"snapshot"| CLI["kicad-cli<br/>render (isometric, zoom),<br/>sch png (cropped),<br/>ipc2581, odb, ipcd356"]
+```
+
 ### Manufacturing outputs (Phase 13)
 
 `pcb_export` and `pcb_fab_package` work on one snapshot of the board (the live board saved as a copy, or the file itself), so the checks, the outputs, and their read-back all see the same board. What the board model leaves out (the `Edge.Cuts` shapes, silkscreen extents, drilled holes, rule areas, footprint attributes, fields, and 3D models, the board thickness) is read from that copy by `kicad-sexpr::fab`. The checks (`kicad-domain::fab`) come first; a failed one stops the export unless the user accepts it, and the acceptance is written to the checks report. The outputs are made by `kicad-cli` into a scratch folder, read back (the Gerber job file for the layer count and outline, `kicad-cli gerber info --strict` for every Gerber and drill file, the drill hits against the board's holes, the placement rows against the parts, the zips reopened) and only then copied into the project. `pcb_mechanical_info` turns the same facts into the neutral `mech-model`, which has no KiCad types, for the enclosure tools to come.
@@ -322,7 +348,7 @@ flowchart LR
     FACTS --> CHECKS["Pre-export checks<br/>outline closed, DRC,<br/>BOM lines, silkscreen"]
     DRC --> CHECKS
     CHECKS -->|"a failure, not accepted"| STOP["Nothing written;<br/>failures returned"]
-    CHECKS -->|"pass, or accepted"| OUT["kicad-cli pcb export<br/>gerbers, drill, pos, step,<br/>pdf, svg; sch export bom"]
+    CHECKS -->|"pass, or accepted"| OUT["kicad-cli pcb export<br/>gerbers, drill, pos, step,<br/>pdf, svg, ipc2581, odb,<br/>ipcd356; sch export bom"]
     OUT --> BACK["Read back<br/>job file, gerber info --strict,<br/>holes, parts, zips"]
     BACK -->|"all as expected"| PROJ[("fab folder<br/>files, zips,<br/>checks report")]
     FACTS --> MECH["kicad-domain::mechanical"]
