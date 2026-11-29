@@ -262,11 +262,11 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `sym_search` / `sym_get` | Search the symbol libraries by name, keyword, or description (default footprint and filters, pins, units) and read one symbol's pins without placing it |
 | `fp_search` / `fp_get` | Search the footprint libraries and read a footprint's pads and courtyard |
 | `sch_footprint_plan` | Check every footprint (missing, not in the libraries, no pad for a pin, wrong package) and assign footprints |
-| `bom_export` | Write the BOM as CSV into the project folder (generic or JLCPCB columns) |
+| `bom_export` | Write the BOM as CSV into the project folder (generic, JLCPCB, or PCBWay columns) |
 | `pcb_open` / `pcb_close` / `pcb_save` / `pcb_reload` | Open a board (headless, file, or the PCB editor; `read_only: true` for a file session on a board an editor has open), close it, save it, or read it from its file again (`pcb_info` says when the file changed on disk or the board has unsaved changes; a reload with unsaved changes lists what it would lose and needs `discard_unsaved`) |
 | `pcb_info` / `pcb_list_footprints` / `pcb_get_footprint` / `pcb_list_nets` / `pcb_list_tracks` | Read the board: counts, outline, footprints with pads and courtyards, nets, tracks, vias, zones. `detail: full` (with `references` to narrow it) adds each pad's shape, size, drill, and turn, the courtyard outline, and the footprint's text and fields with layer, size, place, and visibility |
 | `pcb_list_drawings` | The drawings and text on the board itself (not in footprints): lines, rectangles, circles, arcs, polygons, and text, with layer, points, line width, fill, and lock; narrowed by layers and kinds |
-| `pcb_run_drc` / `pcb_render` | Design rules check (zones refilled first; counts by type, with `summary_only`, `severity`, `types`, and `limit` to keep a big board readable; unrouted connections) and a 3D picture of the board |
+| `pcb_run_drc` / `pcb_render` | Design rules check (zones refilled first; counts by type, with `summary_only`, `severity`, `types`, and `limit` to keep a big board readable; unrouted connections) and a 3D picture of the board, from any side, isometric, or turned and zoomed as asked |
 | `pcb_review` | What stands out: overlaps, parts outside the outline, no outline, schematic and board that disagree, far connectors and decoupling capacitors, DRC |
 | `pcb_update_from_schematic_plan` / `pcb_apply_plan` | Update the board from its schematic: a dry run first, then apply after you confirm; every footprint and pad net is checked afterwards |
 | `pcb_outline_plan` | A board outline (rectangle, rounded corners) of a given size or fitted around the parts, with mounting holes in the corners or at given places; applied with `pcb_apply_plan` |
@@ -284,15 +284,15 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `pcb_track_edit_plan` | Edit copper already on the board: delete (rip up) tracks and vias by net, layer, area, or id, give tracks a new width, lock and unlock, and clean up dangling vias, zero-length and duplicate tracks. Locked items are skipped unless named; the plan lists every item and a count per net; applied with `pcb_apply_plan` (one change, read back, DRC before and after) |
 | `pcb_zone_plan` | Copper pours (ground first) over the board or an area, with clearance, minimum width, and thermal reliefs; refilled after applying, DRC before and after. Islands removed, kept, or removed below an area; each refill reports every pour's pieces and islands per layer; per-pad connection overrides (`pad_connections`) |
 | `pcb_autoroute_plan` | Route the board with Freerouting (optional, when configured), all nets or only some (`nets`, `exclude_nets`), keeping what is drawn (`keep_existing`, default) or ripping up the unlocked tracks of the nets it routes (`keep_existing: false`); net classes give nets their widths; the time limit ends the router and everything it started: the router's result first (wires narrower than the board's minimum are widened), then KiCad's import, dangling vias removed, checked with DRC before and after |
-| `pcb_export` | Gerbers, drill, positions, STEP, PDF/SVG plots, and the mechanical model, into the project, after the pre-export checks; every file read back |
-| `pcb_fab_package` | The files a board house needs (Gerber zip, BOM, CPL; JLCPCB or generic columns) and one zip with all of them and the checks report |
+| `pcb_export` | Gerbers, drill, positions, STEP, PDF/SVG plots, the mechanical model, IPC-2581, ODB++, and an IPC-D-356 test netlist, into the project, after the pre-export checks; every file read back |
+| `pcb_fab_package` | The files a board house needs (Gerber zip, BOM, CPL; JLCPCB, PCBWay, or generic columns) and one zip with all of them and the checks report |
 | `pcb_mechanical_info` | Outline, thickness, mounting holes, keep-outs, connectors and the edge each faces, and part heights, for enclosure design. Read-only |
 | `pcb_place_plan` | Place the footprints inside the outline (main IC central, connectors on edges, decoupling beside its pins, no overlaps), with hints keep, place, near, edge, groups, side, only; measured before and after; applied with `pcb_apply_plan` |
 | `sch_set_field` | Change one part's value or footprint |
 | `sch_save` | Save the schematic |
 | `sch_run_erc` | Electrical rules check |
 | `sch_export_netlist` | Write a KiCad netlist |
-| `sch_render` | A PNG of the schematic, so the layout can be checked visually |
+| `sch_render` | A PNG of the schematic, cropped to the drawing by default (or the whole page), sized by width or zoom; renders a locked file from a read-only session |
 | `sch_create_demo_circuit` | A two-resistor demo for a quick end-to-end check |
 
 ## Troubleshooting

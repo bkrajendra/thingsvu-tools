@@ -277,6 +277,38 @@ pub struct SchematicDesign {
     pub unsupported: BTreeMap<String, usize>,
 }
 
+impl SchematicDesign {
+    /// The area the drawing covers: every part's anchor and visible text, wires, labels, junctions,
+    /// no-connect flags, text notes, and shapes (Phase 15.8, a render cropped to the drawing). Part
+    /// bodies are not in the design, so the caller adds a margin for them. None for an empty sheet.
+    pub fn drawing_extent(&self) -> Option<Rect> {
+        let mut boxes: Vec<Rect> = Vec::new();
+        for s in &self.symbols {
+            boxes.push(Rect {
+                min: s.position,
+                max: s.position,
+            });
+            boxes.extend(s.fields.iter().filter_map(DesignField::bounds));
+        }
+        for w in &self.wires {
+            boxes.extend(Rect::from_points([w.start, w.end]));
+        }
+        boxes.extend(self.labels.iter().map(DesignLabel::bounds));
+        boxes.extend(self.texts.iter().map(DesignText::bounds));
+        boxes.extend(self.shapes.iter().map(|s| s.kind.bounds()));
+        boxes.extend(self.junctions.iter().map(|j| Rect {
+            min: j.position,
+            max: j.position,
+        }));
+        boxes.extend(self.no_connects.iter().map(|n| Rect {
+            min: n.position,
+            max: n.position,
+        }));
+        boxes.extend(self.notes.iter().copied());
+        boxes.into_iter().reduce(Rect::union)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

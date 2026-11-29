@@ -49,7 +49,8 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Read the board (`pcb_info`, `pcb_list_*` including `pcb_list_drawings` and `detail: full` footprints, `pcb_get_footprint`, `pcb_rules`) | ipc | ipc | project_file (`kicad-sexpr`) |
 | Copper pockets (`pcb_connectivity`) | ipc, pours counted | ipc, pours counted | project_file, pads, tracks, and vias only |
 | DRC (`pcb_run_drc`) | kicad_cli on a snapshot | kicad_cli on a snapshot | kicad_cli on the file |
-| Render (`pcb_render`) | kicad_cli (KiCad 11 only) | kicad_cli (KiCad 11 only) | kicad_cli (KiCad 11 only) |
+| Render (`pcb_render`: sides, isometric, perspective, turn, zoom) | kicad_cli (KiCad 11 only) | kicad_cli (KiCad 11 only) | kicad_cli (KiCad 11 only) |
+| Exchange exports (`pcb_export` ipc2581, odb, netlist) | kicad_cli | kicad_cli | kicad_cli (KiCad 10 has the same commands) |
 | Review (`pcb_review`) | ipc + kicad_cli | ipc + kicad_cli | project_file + kicad_cli |
 | Update from the schematic (`pcb_update_from_schematic_plan`, `pcb_apply_plan`) | ipc (`ImportNetlist`); the board stays unsaved until `pcb_save` | ipc; live in the editor | not available |
 | Checkpoints (`checkpoint_create`, `checkpoint_list`, `checkpoint_diff`, `checkpoint_restore`) | project files copied; a live session's open documents saved to a copy first | refused to restore while the editor has the files open; create and diff work | project files copied |

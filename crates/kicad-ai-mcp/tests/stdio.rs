@@ -5668,6 +5668,199 @@ async fn live_board_is_poured_and_stitched() {
         .await;
 }
 
+/// A render tool's result and the width and height of the PNG it returned.
+async fn render(mcp: &mut Mcp, tool: &str, arguments: Value) -> (Value, (u32, u32)) {
+    use base64::Engine;
+    let response = mcp
+        .request("tools/call", json!({ "name": tool, "arguments": arguments }))
+        .await;
+    let result = response["result"]["structuredContent"].clone();
+    let size = response["result"]["content"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["type"] == "image"))
+        .and_then(|i| i["data"].as_str())
+        .map(|data| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+            // THINGSVU_RENDER_DIR keeps the images, to look at them.
+            if let Ok(dir) = std::env::var("THINGSVU_RENDER_DIR") {
+                let n = std::fs::read_dir(&dir).map_or(0, |d| d.count());
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{n:02}-{tool}.png")), &bytes);
+            }
+            // The IHDR chunk: width and height, big-endian, after the signature and chunk header.
+            let be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            (be(16), be(20))
+        })
+        .unwrap_or((0, 0));
+    (result, size)
+}
+
+/// Phase 15.8: angled and zoomed board renders; schematic renders cropped to the drawing, sized by
+/// width or zoom, and from a read-only session on a locked file; IPC-2581, ODB++, and an IPC-D-356
+/// netlist; a PCBWay fab package.
+#[tokio::test]
+async fn live_renders_and_exchange_exports() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("render", false);
+    let dir = pcb.parent().unwrap().to_owned();
+    let schematic = dir.join("regulator.kicad_sch");
+    let mut mcp = Mcp::start().await;
+
+    // Board renders.
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    for bad in [
+        json!({ "session_id": id, "view": "fisheye" }),
+        json!({ "session_id": id, "rotate": [10, 20] }),
+        json!({ "session_id": id, "rotate": [0, 0, 400] }),
+        json!({ "session_id": id, "zoom": 20 }),
+    ] {
+        let r = mcp.call("pcb_render", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    let (iso, iso_size) = render(
+        &mut mcp,
+        "pcb_render",
+        json!({ "session_id": id, "view": "isometric", "width": 800, "height": 600 }),
+    )
+    .await;
+    println!("RENDER isometric {}", iso["result"]);
+    assert_eq!(iso["ok"], true, "{iso}");
+    assert_eq!(iso["result"]["perspective"], true);
+    assert_eq!(iso["result"]["rotate"], json!([-45.0, 0.0, 45.0]));
+    // kicad-cli renders a little smaller than asked; the result says the real size.
+    assert_eq!(iso["result"]["width"], iso_size.0);
+    assert_eq!(iso["result"]["height"], iso_size.1);
+    assert!(
+        iso_size.0 >= 760 && iso_size.0 <= 800 && iso_size.1 >= 560 && iso_size.1 <= 600,
+        "{iso_size:?}"
+    );
+    let (zoomed, zoomed_size) = render(
+        &mut mcp,
+        "pcb_render",
+        json!({ "session_id": id, "side": "bottom", "zoom": 2.0, "rotate": [0, 0, 90], "width": 640, "height": 480 }),
+    )
+    .await;
+    assert_eq!(zoomed["ok"], true, "{zoomed}");
+    assert_eq!(zoomed["result"]["width"], zoomed_size.0);
+    assert!(zoomed_size.0 >= 600 && zoomed_size.0 <= 640, "{zoomed_size:?}");
+
+    // The exchange formats (the board is unrouted, so the checks are accepted).
+    let export = mcp
+        .call(
+            "pcb_export",
+            json!({ "session_id": id, "outputs": ["ipc2581", "odb", "netlist"],
+                    "accept_problems": true, "acceptance_note": "test: unrouted board" }),
+        )
+        .await;
+    println!("RENDER export {}", export["result"]["verification"]);
+    assert_eq!(export["ok"], true, "{export}");
+    assert_eq!(export["result"]["exported"], true, "{export}");
+    let exchange = dir.join("fab").join("exchange");
+    let xml = std::fs::read_to_string(exchange.join("regulator-ipc2581.xml")).unwrap();
+    assert!(xml.contains("<IPC-2581"), "IPC-2581 XML");
+    let odb = std::fs::read(exchange.join("regulator-odb.zip")).unwrap();
+    assert!(odb.starts_with(b"PK"), "ODB++ is a zip");
+    let ipc = std::fs::read_to_string(exchange.join("regulator-netlist.ipc")).unwrap();
+    assert!(
+        ipc.lines().any(|l| l.starts_with("327") || l.starts_with("317")),
+        "{ipc}"
+    );
+    assert!(ipc.contains("GND"), "net names in the netlist");
+
+    // A PCBWay package (it needs an outline to read its Gerbers back): its BOM and placement columns.
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": -10, "y_mm": -8 } }),
+        )
+        .await;
+    assert_eq!(outline["ok"], true, "{outline}");
+    let applied = apply_board(
+        &mut mcp,
+        &id,
+        &outline,
+        &format!("render-outline-{}", std::process::id()),
+    )
+    .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    let package = mcp
+        .call(
+            "pcb_fab_package",
+            json!({ "session_id": id, "preset": "pcbway", "accept_problems": true, "acceptance_note": "test" }),
+        )
+        .await;
+    println!("RENDER pcbway {}", package["result"]["files"]);
+    assert_eq!(package["ok"], true, "{package}");
+    let fab = dir.join("fab");
+    let cpl = std::fs::read_to_string(fab.join("regulator-cpl.csv")).unwrap();
+    assert!(cpl.starts_with("Designator,Mid X,Mid Y,Layer,Rotation"), "{cpl}");
+    let bom = std::fs::read_to_string(fab.join("regulator-bom.csv")).unwrap();
+    assert!(
+        bom.lines().next().unwrap().contains("Manufacturer Part Number"),
+        "{bom}"
+    );
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+
+    // Schematic renders.
+    let s = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": schematic, "provider": "file" }),
+        )
+        .await;
+    let sid = s["result"]["session_id"].clone();
+    for bad in [
+        json!({ "session_id": sid, "width": 50 }),
+        json!({ "session_id": sid, "zoom": 9 }),
+        json!({ "session_id": sid, "width": 800, "dpi": 100 }),
+        json!({ "session_id": sid, "margin_mm": -1 }),
+    ] {
+        let r = mcp.call("sch_render", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    let (page, (pw, ph)) = render(&mut mcp, "sch_render", json!({ "session_id": sid, "crop": false })).await;
+    assert_eq!(page["ok"], true, "{page}");
+    assert!(page["result"]["cropped_to"].is_null());
+    let (cropped, (cw, ch)) = render(&mut mcp, "sch_render", json!({ "session_id": sid })).await;
+    println!("RENDER schematic page {pw}x{ph}, cropped {}", cropped["result"]);
+    assert_eq!(cropped["ok"], true, "{cropped}");
+    assert!(
+        cw < pw && ch < ph,
+        "the crop is smaller than the page: {cw}x{ch} of {pw}x{ph}"
+    );
+    let (_, (ww, _)) = render(&mut mcp, "sch_render", json!({ "session_id": sid, "width": 900 })).await;
+    assert!((ww as i64 - 900).abs() <= 12, "about 900 pixels wide: {ww}");
+    let zoomed = mcp.call("sch_render", json!({ "session_id": sid, "zoom": 2.0 })).await;
+    assert_eq!(zoomed["result"]["dpi"], 300, "{zoomed}");
+    mcp.call("session_close", json!({ "session_id": sid })).await;
+
+    // A file the editor has locked renders from a read-only session.
+    std::fs::write(dir.join("~regulator.kicad_sch.lck"), "{}").unwrap();
+    let ro = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": schematic, "provider": "file", "read_only": true }),
+        )
+        .await;
+    assert_eq!(ro["ok"], true, "{ro}");
+    let (locked, (lw, _)) = render(
+        &mut mcp,
+        "sch_render",
+        json!({ "session_id": ro["result"]["session_id"] }),
+    )
+    .await;
+    assert_eq!(locked["ok"], true, "{locked}");
+    assert!(lw > 100);
+    mcp.call("session_close", json!({ "session_id": ro["result"]["session_id"] }))
+        .await;
+}
+
 /// Phase 13: an outlined, placed board is refused for export while it is unrouted, exported when
 /// the user accepts that, read as a mechanical model, and, once autorouted (when Freerouting is
 /// set up), packaged for JLCPCB with every check passing.

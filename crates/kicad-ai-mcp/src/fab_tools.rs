@@ -46,6 +46,12 @@ pub enum ExportKind {
     Svg,
     /// The mechanical model as JSON (outline, holes, keep-outs, connectors, heights).
     Mechanical,
+    /// IPC-2581 rev C (XML, mm): the whole board in one file, for board houses that take it.
+    Ipc2581,
+    /// ODB++ (zipped).
+    Odb,
+    /// IPC-D-356 bare-board test netlist, for the board house's electrical test.
+    Netlist,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -269,6 +275,32 @@ fn jlcpcb_cpl(kicad_csv: &str) -> String {
             .unwrap_or_else(|| line.to_owned());
         out.push_str(&line);
         out.push('\n');
+    }
+    out
+}
+
+/// PCBWay's centroid columns (Designator, Mid X, Mid Y, Layer, Rotation) from KiCad's position
+/// file. PCBWay maps uploaded columns by name, so these are the names it shows.
+fn pcbway_cpl(kicad_csv: &str) -> String {
+    let mut out = String::from("Designator,Mid X,Mid Y,Layer,Rotation\n");
+    for line in kicad_csv.lines().skip(1) {
+        // Ref,Val,Package,PosX,PosY,Rot,Side (values may be quoted, but have no commas).
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let side = if cols[6].trim_matches('"') == "bottom" {
+            "Bottom"
+        } else {
+            "Top"
+        };
+        out.push_str(&format!(
+            "{},{}mm,{}mm,{side},{}\n",
+            cols[0].trim_matches('"'),
+            cols[3],
+            cols[4],
+            cols[5]
+        ));
     }
     out
 }
@@ -554,6 +586,36 @@ impl KicadAiServer {
                 ));
             }
         }
+        for (kind, format, name) in [
+            (
+                ExportKind::Ipc2581,
+                fab::ExchangeFormat::Ipc2581,
+                format!("{}-ipc2581.xml", snap.stem),
+            ),
+            (
+                ExportKind::Odb,
+                fab::ExchangeFormat::Odb,
+                format!("{}-odb.zip", snap.stem),
+            ),
+            (
+                ExportKind::Netlist,
+                fab::ExchangeFormat::Ipcd356,
+                format!("{}-netlist.ipc", snap.stem),
+            ),
+        ] {
+            if has(kind) {
+                let path = sub("exchange")?.join(&name);
+                let mpn = ["MPN", "Manufacturer Part Number", "Mfr Part #"].into_iter().find(|f| {
+                    snap.design
+                        .as_ref()
+                        .is_some_and(|d| d.symbols.iter().any(|s| s.properties.contains_key(*f)))
+                });
+                let found = fab::export_exchange(&snap.cli, &snap.copy, &path, format, mpn, EXPORT_TIMEOUT)
+                    .await
+                    .map_err(kicad_err)?;
+                verified.push(Verified::new(&format!("{kind:?}").to_uppercase(), true, found));
+            }
+        }
         if has(ExportKind::Mechanical) {
             let model = kicad_domain::mechanical::build(
                 &snap.facts,
@@ -626,7 +688,7 @@ Nothing is uploaded."
                 return Ok(Some((Vec::new(), verified, notes, None)));
             }
             let mut files = Vec::new();
-            for sub in ["gerbers", "assembly", "3d", "plots"] {
+            for sub in ["gerbers", "assembly", "3d", "plots", "exchange"] {
                 if stage.join(sub).is_dir() {
                     let clear_old = sub == "gerbers" && kinds.contains(&ExportKind::Gerbers);
                     files.extend(install(&stage.join(sub), &out.join(sub), &snap.stem, clear_old)?);
@@ -749,6 +811,7 @@ Every file is read back before it is copied into the project. Nothing is uploade
             let text = std::fs::read_to_string(&pos).map_err(|e| io_err(&pos, e))?;
             let text = match args.preset {
                 BomPreset::Jlcpcb => jlcpcb_cpl(&text),
+                BomPreset::Pcbway => pcbway_cpl(&text),
                 BomPreset::Generic => text,
             };
             std::fs::write(&cpl, text).map_err(|e| io_err(&cpl, e))?;
@@ -823,7 +886,7 @@ Every file is read back before it is copied into the project. Nothing is uploade
                         "exported": package.is_some(),
                         "package": package.map(|p| p.display().to_string()),
                         "files": files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
-                        "preset": match args.preset { BomPreset::Jlcpcb => "jlcpcb", BomPreset::Generic => "generic" },
+                        "preset": match args.preset { BomPreset::Jlcpcb => "jlcpcb", BomPreset::Pcbway => "pcbway", BomPreset::Generic => "generic" },
                         "checks": snap.checks,
                         "accepted_problems": args.accept_problems && !blocking(&snap.checks).is_empty(),
                         "verification": verified,
@@ -902,6 +965,17 @@ mod tests {
         assert_eq!(lines[0], "Designator,Val,Package,Mid X,Mid Y,Rotation,Layer");
         assert!(lines[1].ends_with(",Top"));
         assert!(lines[2].ends_with(",Bottom"));
+    }
+
+    #[test]
+    fn kicad_positions_become_pcbway_columns() {
+        let kicad = "Ref,Val,Package,PosX,PosY,Rot,Side\n\"C1\",\"10uF\",\"C_0805\",1.725000,-9.325000,0.000000,top\n\
+                     \"U1\",\"X\",\"SOT\",2.0,-3.0,90.0,bottom\n";
+        let cpl = pcbway_cpl(kicad);
+        let lines: Vec<&str> = cpl.lines().collect();
+        assert_eq!(lines[0], "Designator,Mid X,Mid Y,Layer,Rotation");
+        assert_eq!(lines[1], "C1,1.725000mm,-9.325000mm,Top,0.000000");
+        assert_eq!(lines[2], "U1,2.0mm,-3.0mm,Bottom,90.0");
     }
 
     #[test]

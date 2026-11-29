@@ -480,6 +480,9 @@ pub enum BomPreset {
     Generic,
     /// JLCPCB's columns: Comment, Designator, Footprint, LCSC Part #. DNP parts are left out.
     Jlcpcb,
+    /// PCBWay's columns: Designator, Quantity, Value, Package, Manufacturer, Manufacturer Part
+    /// Number. DNP parts are left out.
+    Pcbway,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -678,9 +681,21 @@ pub struct ExportArgs {
 #[serde(deny_unknown_fields)]
 pub struct RenderArgs {
     pub session_id: String,
-    /// Resolution, 72–600 (default 150).
+    /// Resolution, 72–600 (default 150). With width or zoom, the resolution is worked out.
     #[serde(default)]
     pub dpi: Option<u32>,
+    /// Crop the image to the drawing (default true); false renders the whole page with its frame.
+    #[serde(default)]
+    pub crop: Option<bool>,
+    /// Space around the drawing when cropping, mm (default 10).
+    #[serde(default)]
+    pub margin_mm: Option<f64>,
+    /// The image's width in pixels (200 to 4000); the resolution follows.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Larger (above 1) or smaller (below 1) than the default resolution, 0.25 to 4.
+    #[serde(default)]
+    pub zoom: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2528,7 +2543,10 @@ output_path, which must be inside the schematic's folder. Returns the net and co
     #[tool(
         name = "sch_render",
         description = "Render the schematic as it is now to a PNG image and return it, so the layout can be \
-checked visually."
+checked visually. By default the image is cropped to the drawing (parts, wires, labels, text) with margin_mm \
+around it (10), without the page frame; crop: false renders the whole page. width (pixels) or zoom sets the \
+size, else dpi (150). A snapshot of the open document is rendered, so unsaved changes show, and a file the \
+editor has locked can be rendered from a read-only file session (session_open with read_only: true)."
     )]
     pub async fn sch_render(&self, Parameters(args): Parameters<RenderArgs>) -> CallToolResult {
         use base64::Engine;
@@ -2537,10 +2555,55 @@ checked visually."
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        let dpi = args.dpi.unwrap_or(150);
-        if !(72..=600).contains(&dpi) {
-            return envelope::error(&cid, &ToolError::new(ErrorCode::InvalidArgument, "dpi must be 72–600"));
+        let bad = |m: &str| envelope::error(&cid, &ToolError::new(ErrorCode::InvalidArgument, m));
+        let crop = args.crop.unwrap_or(true);
+        let margin = args.margin_mm.unwrap_or(10.0);
+        if !(0.0..=100.0).contains(&margin) {
+            return bad("margin_mm is 0 to 100");
         }
+        if args.width.is_some() && (args.dpi.is_some() || args.zoom.is_some()) {
+            return bad("give width, or dpi and zoom, not both");
+        }
+        if let Some(w) = args.width {
+            if !(200..=4000).contains(&w) {
+                return bad("width is 200 to 4000 pixels");
+            }
+        }
+        if let Some(z) = args.zoom {
+            if !(0.25..=4.0).contains(&z) {
+                return bad("zoom is 0.25 to 4");
+            }
+        }
+        let base = args.dpi.unwrap_or(150);
+        if !(72..=600).contains(&base) {
+            return bad("dpi must be 72–600");
+        }
+        // What part of the sheet goes in the image, mm: the drawing and its margin, or the page.
+        let area = if crop {
+            match session.design().await {
+                Ok(d) => d
+                    .drawing_extent()
+                    .map(|r| r.inflate(kicad_domain::Nm((margin * 1e6) as i64))),
+                Err(e) => return envelope::error(&cid, &e),
+            }
+        } else {
+            None
+        };
+        let dpi = match (args.width, area) {
+            (Some(w), Some(a)) => ((w as f64 / (a.width().to_mm() / 25.4)).round() as u32).clamp(20, 1200),
+            // The whole page: its width decides.
+            (Some(w), None) => match session
+                .sheet()
+                .await
+                .ok()
+                .and_then(|s| kicad_domain::sheet::size_mm(&s.page))
+                .map(|(w, _)| w)
+            {
+                Some(pw) => ((w as f64 / (pw / 25.4)).round() as u32).clamp(20, 1200),
+                None => base,
+            },
+            (None, _) => ((base as f64 * args.zoom.unwrap_or(1.0)).round() as u32).clamp(20, 1200),
+        };
         let dir = match self.scratch_dir(session.id(), "render", &cid) {
             Ok(d) => d,
             Err(e) => return envelope::error(&cid, &e),
@@ -2562,19 +2625,49 @@ checked visually."
                 std::fs::create_dir_all(d).map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
             }
             let copy = session.save_copy(&snapshot).await?;
-            let pngs =
-                kicad_cli_runner::export::export_png(&cli, &copy, &images, dpi, std::time::Duration::from_secs(180))
-                    .await
-                    .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
-            std::fs::read(&pngs[0]).map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))
+            let pngs = kicad_cli_runner::export::export_png_with(
+                &cli,
+                &copy,
+                &images,
+                dpi,
+                area.is_some(),
+                std::time::Duration::from_secs(180),
+            )
+            .await
+            .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
+            let page = std::fs::read(&pngs[0]).map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
+            match area {
+                // The page is plotted at `dpi` from its top left corner, which is the sheet's origin.
+                Some(a) => {
+                    let px = |nm: i64| ((nm.max(0) as f64 / 1e6) / 25.4 * dpi as f64).round() as u32;
+                    let (bytes, w, h) = kicad_cli_runner::export::crop_png(
+                        &page,
+                        px(a.min.x.0),
+                        px(a.min.y.0),
+                        px(a.max.x.0),
+                        px(a.max.y.0),
+                    )
+                    .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cropping the image: {e}")))?;
+                    Ok((bytes, w, h, Some(a)))
+                }
+                None => Ok((page, 0, 0, None)),
+            }
         }
         .await;
         let _ = std::fs::remove_dir_all(&dir);
         match result {
-            Ok(bytes) => {
+            Ok((bytes, w, h, cropped)) => {
+                let mm = |n: kicad_domain::Nm| (n.to_mm() * 100.0).round() / 100.0;
                 let mut r = envelope::ok(
                     &cid,
-                    serde_json::json!({ "format": "png", "dpi": dpi, "bytes": bytes.len() }),
+                    serde_json::json!({
+                        "format": "png", "dpi": dpi, "bytes": bytes.len(),
+                        "cropped_to": cropped.map(|a| serde_json::json!({
+                            "x_mm": mm(a.min.x), "y_mm": mm(a.min.y), "width_mm": mm(a.width()), "height_mm": mm(a.height()),
+                        })),
+                        "width": (w > 0).then_some(w),
+                        "height": (h > 0).then_some(h),
+                    }),
                     from_cli(&session),
                     vec![],
                 );
@@ -2880,6 +2973,43 @@ fn bom_settings(
                     .into_iter()
                     .chain([field.to_owned()])
                     .collect(),
+                exclude_dnp: true,
+            }
+        }
+        BomPreset::Pcbway => {
+            let pick = |names: &[&'static str]| -> String {
+                names
+                    .iter()
+                    .find(|f| {
+                        design
+                            .symbols
+                            .iter()
+                            .any(|s| s.properties.get(**f).is_some_and(|v| !v.is_empty()))
+                    })
+                    .copied()
+                    .unwrap_or(names[0])
+                    .to_owned()
+            };
+            let mfr = pick(&["Manufacturer", "MFR", "Mfr"]);
+            let mpn = pick(&["MPN", "Manufacturer Part Number", "Mfr Part #"]);
+            kicad_cli_runner::export::BomSettings {
+                fields: vec![
+                    "Reference".into(),
+                    "${QUANTITY}".into(),
+                    "Value".into(),
+                    "Footprint".into(),
+                    mfr.clone(),
+                    mpn.clone(),
+                ],
+                labels: names(&[
+                    "Designator",
+                    "Quantity",
+                    "Value",
+                    "Package",
+                    "Manufacturer",
+                    "Manufacturer Part Number",
+                ]),
+                group_by: vec!["Value".into(), "Footprint".into(), mpn],
                 exclude_dnp: true,
             }
         }

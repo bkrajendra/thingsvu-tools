@@ -161,6 +161,93 @@ pub async fn export_step(
         .collect())
 }
 
+/// Board exchange and test formats (Phase 15.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeFormat {
+    /// IPC-2581 revision C, in mm, as XML.
+    Ipc2581,
+    /// ODB++, zipped.
+    Odb,
+    /// IPC-D-356 bare-board test netlist.
+    Ipcd356,
+}
+
+/// Writes the board in an exchange or test format to `output`, and reads it back enough to know it
+/// is that format: the IPC-2581 root element, a zip, or IPC-D-356 test records. Returns a line on
+/// what was found.
+pub async fn export_exchange(
+    install: &KicadInstall,
+    board: &Path,
+    output: &Path,
+    format: ExchangeFormat,
+    mpn_field: Option<&str>,
+    timeout: Duration,
+) -> Result<String, CliError> {
+    let mut args: Vec<OsString> = vec!["pcb".into(), "export".into()];
+    match format {
+        ExchangeFormat::Ipc2581 => {
+            args.extend([
+                "ipc2581".into(),
+                "--units".into(),
+                "mm".into(),
+                "--version".into(),
+                "C".into(),
+            ]);
+            if let Some(f) = mpn_field {
+                args.extend(["--bom-col-mfg-pn".into(), f.into()]);
+            }
+        }
+        ExchangeFormat::Odb => {
+            args.extend([
+                "odb".into(),
+                "--units".into(),
+                "mm".into(),
+                "--compression".into(),
+                "zip".into(),
+            ]);
+        }
+        ExchangeFormat::Ipcd356 => args.push("ipcd356".into()),
+    }
+    args.extend(["--output".into(), output.into(), board.into()]);
+    check(run(&install.cli, &args, timeout).await?, board)?;
+    exists(output, "exchange file")?;
+    let bytes = std::fs::read(output).map_err(|e| CliError::BadReport {
+        path: output.to_owned(),
+        detail: e.to_string(),
+    })?;
+    let bad = |detail: &str| CliError::BadReport {
+        path: output.to_owned(),
+        detail: detail.to_owned(),
+    };
+    match format {
+        ExchangeFormat::Ipc2581 => {
+            let text = String::from_utf8_lossy(&bytes);
+            if !text.contains("<IPC-2581") {
+                return Err(bad("no IPC-2581 root element"));
+            }
+            let parts = text.matches("<Component ").count();
+            Ok(format!("IPC-2581 rev C, {} bytes, {parts} components", bytes.len()))
+        }
+        ExchangeFormat::Odb => {
+            if !bytes.starts_with(b"PK") {
+                return Err(bad("not a zip"));
+            }
+            Ok(format!("ODB++ zip, {} bytes", bytes.len()))
+        }
+        ExchangeFormat::Ipcd356 => {
+            let text = String::from_utf8_lossy(&bytes);
+            let tests = text
+                .lines()
+                .filter(|l| l.starts_with("317") || l.starts_with("327") || l.starts_with("367"))
+                .count();
+            if tests == 0 {
+                return Err(bad("no test records (317, 327, 367)"));
+            }
+            Ok(format!("IPC-D-356, {tests} test points"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlotFormat {
     /// One PDF with a page per layer.

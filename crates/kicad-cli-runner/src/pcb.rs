@@ -125,32 +125,64 @@ pub async fn export_specctra(
     Ok(())
 }
 
-/// Renders the board in 3D to a PNG at `output`. Needs a KiCad 11-series CLI. `side` is one of
-/// `top`, `bottom`, `left`, `right`, `front`, `back`.
+/// How the 3D view is set up (Phase 15.8 adds perspective, a turn of the board, and zoom).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderView {
+    /// `top`, `bottom`, `left`, `right`, `front`, or `back`.
+    pub side: String,
+    pub perspective: bool,
+    /// The board turned about x, y, z, degrees (`-45,0,45` is an isometric view).
+    pub rotate: Option<(f64, f64, f64)>,
+    pub zoom: Option<f64>,
+}
+
+impl RenderView {
+    pub fn side(side: &str) -> RenderView {
+        RenderView {
+            side: side.to_owned(),
+            perspective: false,
+            rotate: None,
+            zoom: None,
+        }
+    }
+}
+
+/// Renders the board in 3D to a PNG at `output`. Needs a KiCad 11-series CLI.
 pub async fn render_png(
     install: &KicadInstall,
     board: &Path,
     output: &Path,
-    side: &str,
+    view: &RenderView,
     width: u32,
     height: u32,
     timeout: Duration,
 ) -> Result<(), CliError> {
-    let args: Vec<OsString> = vec![
+    let mut args: Vec<OsString> = vec![
         "pcb".into(),
         "render".into(),
         "--side".into(),
-        side.into(),
+        view.side.clone().into(),
         "--width".into(),
         width.to_string().into(),
         "--height".into(),
         height.to_string().into(),
         "--background".into(),
         "opaque".into(),
-        "--output".into(),
-        output.into(),
-        board.into(),
     ];
+    if view.perspective {
+        args.push("--perspective".into());
+    }
+    if let Some((x, y, z)) = view.rotate {
+        args.push("--rotate".into());
+        args.push(format!("{x},{y},{z}").into());
+    }
+    if let Some(zoom) = view.zoom {
+        args.push("--zoom".into());
+        args.push(zoom.to_string().into());
+    }
+    args.push("--output".into());
+    args.push(output.into());
+    args.push(board.into());
     check(run(&install.cli, &args, timeout).await?, board)?;
     if !output.is_file() {
         return Err(CliError::BadReport {

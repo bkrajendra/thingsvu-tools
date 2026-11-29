@@ -145,6 +145,18 @@ pub struct PcbRenderArgs {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    /// "isometric" turns the board to -45, 0, 45 degrees in perspective; a quick angled look.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Perspective instead of a flat (orthographic) view.
+    #[serde(default)]
+    pub perspective: Option<bool>,
+    /// Turn the board about x, y, z, degrees (each -360 to 360), e.g. [-45, 0, 45].
+    #[serde(default)]
+    pub rotate: Option<Vec<f64>>,
+    /// Camera zoom, 0.1 to 10 (default 1).
+    #[serde(default)]
+    pub zoom: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1455,7 +1467,7 @@ impl KicadAiServer {
 
     #[tool(
         name = "pcb_render",
-        description = "Render the board as it is now in 3D to a PNG and return the image, so placement can \\nbe checked visually. Needs a KiCad 11 kicad-cli."
+        description = "Render the board as it is now in 3D to a PNG and return the image, so placement can \\nbe checked visually: side top (default), bottom, left, right, front, back; view: isometric for an angled \\nlook; perspective, rotate [x, y, z] degrees, and zoom for any other. Needs a KiCad 11 kicad-cli."
     )]
     pub async fn pcb_render(&self, Parameters(args): Parameters<PcbRenderArgs>) -> CallToolResult {
         use base64::Engine;
@@ -1473,6 +1485,41 @@ impl KicadAiServer {
                     "side is top, bottom, left, right, front, or back",
                 ),
             );
+        }
+        let mut view = kicad_cli_runner::pcb::RenderView::side(&side);
+        match args.view.as_deref() {
+            None => {}
+            Some("isometric") => {
+                view.perspective = true;
+                view.rotate = Some((-45.0, 0.0, 45.0));
+            }
+            Some(other) => {
+                return envelope::error(
+                    &cid,
+                    &ToolError::new(ErrorCode::InvalidArgument, format!("view is isometric, not '{other}'")),
+                )
+            }
+        }
+        if let Some(p) = args.perspective {
+            view.perspective = p;
+        }
+        if let Some(r) = &args.rotate {
+            if r.len() != 3 || r.iter().any(|a| !a.is_finite() || a.abs() > 360.0) {
+                return envelope::error(
+                    &cid,
+                    &ToolError::new(
+                        ErrorCode::InvalidArgument,
+                        "rotate is [x, y, z], each -360 to 360 degrees",
+                    ),
+                );
+            }
+            view.rotate = Some((r[0], r[1], r[2]));
+        }
+        if let Some(z) = args.zoom {
+            if !(0.1..=10.0).contains(&z) {
+                return envelope::error(&cid, &ToolError::new(ErrorCode::InvalidArgument, "zoom is 0.1 to 10"));
+            }
+            view.zoom = Some(z);
         }
         let (width, height) = (args.width.unwrap_or(1600), args.height.unwrap_or(900));
         if !(200..=3200).contains(&width) || !(200..=2400).contains(&height) {
@@ -1497,7 +1544,7 @@ impl KicadAiServer {
         let result = async {
             let copy = board.save_copy(&dir).await?;
             let png = dir.join("board.png");
-            kicad_cli_runner::pcb::render_png(&cli, &copy, &png, &side, width, height, Duration::from_secs(180))
+            kicad_cli_runner::pcb::render_png(&cli, &copy, &png, &view, width, height, Duration::from_secs(180))
                 .await
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
             std::fs::read(&png).map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))
@@ -1508,7 +1555,13 @@ impl KicadAiServer {
             Ok(bytes) => {
                 let mut r = envelope::ok(
                     &cid,
-                    serde_json::json!({ "format": "png", "side": side, "width": width, "height": height, "bytes": bytes.len() }),
+                    serde_json::json!({ "format": "png", "side": side, "bytes": bytes.len(),
+                        // The image's own size: kicad-cli renders slightly smaller than asked
+                        // (784 x 592 for 800 x 600, seen live).
+                        "width": png_size(&bytes).map_or(width, |s| s.0),
+                        "height": png_size(&bytes).map_or(height, |s| s.1),
+                        "requested": { "width": width, "height": height },
+                        "perspective": view.perspective, "rotate": view.rotate.map(|(x, y, z)| [x, y, z]), "zoom": view.zoom }),
                     board_provenance(&board),
                     vec![],
                 );
@@ -3739,6 +3792,15 @@ fn footprint_edit_request(arg: &FootprintEditArg) -> Result<footprint_edit::Foot
         texts,
         allow_locked: arg.allow_locked,
     })
+}
+
+/// A PNG's width and height, from its header.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return None;
+    }
+    let be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    Some((be(16), be(20)))
 }
 
 fn placement_json(p: &board_edit::Placement) -> serde_json::Value {
