@@ -16,8 +16,8 @@ use kicad_domain::{ErrorCode, MutationState, Nm, Point, Rect, ToolError};
 use kicad_ipc::proto::kiapi::board::commands::{BoardFlipDirection, FlipItems, FlipItemsResponse};
 use kicad_ipc::proto::kiapi::board::types::{
     BoardGraphicShape, BoardLayer, BoardText, BoardTextBox, DrillProperties, Field, FieldId, Footprint,
-    FootprintAttributes, FootprintInstance, Net, Pad, PadStack, PadStackLayer, PadStackShape, PadStackType, Track, Via,
-    ViaType, Zone,
+    FootprintAttributes, FootprintInstance, FootprintMountingStyle, Net, Pad, PadStack, PadStackLayer, PadStackShape,
+    PadStackType, Track, Via, ViaType, Zone,
 };
 use kicad_ipc::proto::kiapi::board::types::{DrillShape, ZoneConnectionSettings, ZoneConnectionStyle};
 use kicad_ipc::proto::kiapi::common::commands::{
@@ -56,6 +56,10 @@ pub struct EditReport {
     /// Pads given another hole, size, or zone connection, and texts changed, by reference.
     pub pads_edited: Vec<String>,
     pub texts_edited: Vec<String>,
+    /// Footprints given their library copy again or another library footprint, by reference.
+    pub footprints_updated: Vec<String>,
+    /// Back-side footprints were put back on the back in a second commit (a second undo step).
+    pub back_side_commit: bool,
     /// Tracks, vias, and zones created.
     pub copper_items: usize,
     /// Tracks and vias given another width or lock.
@@ -609,7 +613,7 @@ impl BoardSession {
         let places = plan
             .operations
             .iter()
-            .any(|o| matches!(o, BoardOp::PlaceFootprint { .. }));
+            .any(|o| matches!(o, BoardOp::PlaceFootprint { .. } | BoardOp::UpdateFootprint { .. }));
         if places && self.provider == Provider::Headless {
             let _ = ipc
                 .client
@@ -630,6 +634,7 @@ impl BoardSession {
             "zone" => "AI: copper pour",
             "attributes" => "AI: footprint attributes",
             "footprint" => "AI: footprint pads and text",
+            "footprint_update" => "AI: update footprints from library",
             "cleanup" => "AI: remove dangling vias",
             "tracks" => "AI: edit tracks",
             _ => "AI: move footprints",
@@ -648,10 +653,64 @@ impl BoardSession {
                 header: header(),
             })
             .await;
+        // A back-side footprint given its library copy was flipped to the front for the update; it
+        // goes back in a commit of its own, because a flip after an update of the same footprint in
+        // one commit is lost when the commit ends (the Phase 15.3 probe). Two undo steps.
+        let back: Vec<ProtoKiid> = plan
+            .operations
+            .iter()
+            .filter_map(|o| match o {
+                BoardOp::UpdateFootprint { id, back: true, .. } => Some(ProtoKiid { value: id.clone() }),
+                _ => None,
+            })
+            .collect();
+        let (result, ended) = match (result, ended) {
+            (Ok(mut report), Ok(e)) if !back.is_empty() => {
+                let flipped = async {
+                    let c: BeginCommitResponse = client
+                        .call(&BeginCommit { header: header() })
+                        .await
+                        .map_err(|e| from_ipc_error(&e, true))?;
+                    let r = flip_footprints(client, &header, back).await;
+                    let action = if r.is_ok() {
+                        CommitAction::CmaCommit
+                    } else {
+                        CommitAction::CmaDrop
+                    };
+                    client
+                        .call_any(&EndCommit {
+                            id: c.id,
+                            action: action as i32,
+                            message: "AI: update footprints from library (back side)".into(),
+                            header: header(),
+                        })
+                        .await
+                        .map_err(|e| from_ipc_error(&e, true))?;
+                    r
+                }
+                .await;
+                if let Err(err) = flipped {
+                    return Err(ToolError::new(
+                        err.code,
+                        format!(
+                            "the footprints were updated, but putting the back-side ones back on the back failed ({}); flip them with pcb_move_plan (side: back)",
+                            err.message
+                        ),
+                    )
+                    .with_mutation_state(MutationState::Applied));
+                }
+                report.back_side_commit = true;
+                (Ok(report), Ok(e))
+            }
+            other => other,
+        };
         let zones_changed = plan.operations.iter().any(|o| {
             matches!(
                 o,
-                BoardOp::AddZone(_) | BoardOp::RemoveZone { .. } | BoardOp::EditPad { .. }
+                BoardOp::AddZone(_)
+                    | BoardOp::RemoveZone { .. }
+                    | BoardOp::EditPad { .. }
+                    | BoardOp::UpdateFootprint { .. }
             )
         });
         match (result, ended) {
@@ -794,6 +853,185 @@ fn edit_text(
     Ok(())
 }
 
+/// A footprint's definition from the library, as KiCad has it (at the origin, front side). A
+/// headless server answers "not found" while it is still loading the libraries, so that is retried
+/// for a while.
+async fn library_footprint(
+    client: &mut Client,
+    header: &impl Fn() -> Option<ItemHeader>,
+    lib_id: &str,
+) -> Result<Footprint, ToolError> {
+    let (library, name) = lib_id
+        .split_once(':')
+        .ok_or_else(|| ToolError::new(ErrorCode::InvalidArgument, format!("{lib_id} is not Library:Name")))?;
+    let request = GetItemsFromLibrary {
+        r#type: LibraryType::LtFootprint as i32,
+        document: header().and_then(|h| h.document),
+        item_ids: vec![LibraryIdentifier {
+            library_nickname: library.into(),
+            entry_name: name.into(),
+        }],
+    };
+    let started = Instant::now();
+    loop {
+        let answer: Result<GetItemsResponse, _> = client.call(&request).await;
+        let found = match &answer {
+            Ok(r) => r.items.first().and_then(|a| a.to_msg::<Footprint>().ok()),
+            Err(_) => None,
+        };
+        match (found, answer) {
+            (Some(d), _) => return Ok(d),
+            (None, Err(e)) if !e.to_string().contains("not found") => return Err(from_ipc_error(&e, false)),
+            _ if started.elapsed() < LIBRARY_LOAD_GRACE => tokio::time::sleep(Duration::from_secs(2)).await,
+            _ => return Err(kerr(format!("KiCad does not find {lib_id} in its libraries"))),
+        }
+    }
+}
+
+async fn flip_footprints(
+    client: &mut Client,
+    header: &impl Fn() -> Option<ItemHeader>,
+    ids: Vec<ProtoKiid>,
+) -> Result<(), ToolError> {
+    let r: FlipItemsResponse = client
+        .call(&FlipItems {
+            header: header(),
+            items: ids,
+            direction: BoardFlipDirection::BfdTopBottom as i32,
+        })
+        .await
+        .map_err(|e| from_ipc_error(&e, true))?;
+    let failed: Vec<String> = r
+        .flipped_items
+        .iter()
+        .filter_map(|f| status_ok(&f.status).err())
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(kerr(format!(
+            "KiCad did not flip every footprint: {}",
+            failed.join("; ")
+        )))
+    }
+}
+
+/// The attributes of `old` (BOM, position file, DNP, schematic link, simulation) with the
+/// library's mounting style and exemptions.
+fn merged_attributes(
+    old: Option<&FootprintAttributes>,
+    library: Option<&FootprintAttributes>,
+) -> Option<FootprintAttributes> {
+    let mut a = library.cloned().unwrap_or_default();
+    if let Some(o) = old {
+        a.not_in_schematic = o.not_in_schematic;
+        a.exclude_from_position_files = o.exclude_from_position_files;
+        a.exclude_from_bill_of_materials = o.exclude_from_bill_of_materials;
+        a.do_not_populate = o.do_not_populate;
+        a.exclude_from_simulation = o.exclude_from_simulation;
+    }
+    Some(a)
+}
+
+/// `current` with the library's definition, placed where `current` is (front side), each pad on
+/// the net planned for its number. The footprint's own reference, value, and other fields, its
+/// attributes (but the mounting style), and its rule overrides stay.
+fn with_library_definition(
+    mut current: FootprintInstance,
+    library: Footprint,
+    reference: &str,
+    pads: &[kicad_domain::footprint_update::LibraryPad],
+) -> Result<FootprintInstance, ToolError> {
+    let old = current.definition.clone().unwrap_or_default();
+    let mut placed = FootprintInstance {
+        definition: Some(library),
+        ..Default::default()
+    };
+    Rigid {
+        from: Point::default(),
+        to: current.position.as_ref().map(point).unwrap_or_default(),
+        deg: current.orientation.as_ref().map(|a| a.value_degrees).unwrap_or(0.0),
+    }
+    .footprint(&mut placed, reference)?;
+    let mut def = placed.definition.take().unwrap_or_default();
+    let decode = |e: prost::DecodeError| kerr(e.to_string());
+    let encode = |e: prost::EncodeError| kerr(e.to_string());
+    // Fields: the footprint's own (MPN and the like) stay; the library adds only ones it lacks.
+    let old_fields: Vec<Any> = old
+        .items
+        .iter()
+        .filter(|i| i.type_url == Field::type_url())
+        .cloned()
+        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for f in &old_fields {
+        names.push(f.to_msg::<Field>().map_err(decode)?.name);
+    }
+    let mut old_pins = Vec::new();
+    for item in old.items.iter().filter(|i| i.type_url == Pad::type_url()) {
+        let pad: Pad = item.to_msg().map_err(decode)?;
+        old_pins.push((pad.number, pad.symbol_pin));
+    }
+    let mut smd = 0;
+    let mut through = 0;
+    let mut items = old_fields;
+    for item in std::mem::take(&mut def.items) {
+        if item.type_url == Pad::type_url() {
+            match item.to_msg::<Pad>().map_err(decode)?.r#type {
+                1 => through += 1,
+                2 => smd += 1,
+                _ => {}
+            }
+        }
+        if item.type_url == Field::type_url() {
+            let f: Field = item.to_msg().map_err(decode)?;
+            if names.contains(&f.name) {
+                continue;
+            }
+        } else if item.type_url == Pad::type_url() {
+            let mut pad: Pad = item.to_msg().map_err(decode)?;
+            // The schematic pin a pad stands for (its electrical type) stays with the number.
+            pad.symbol_pin = old_pins
+                .iter()
+                .find(|(n, _)| *n == pad.number)
+                .and_then(|(_, p)| p.clone());
+            let net = pads
+                .iter()
+                .find(|p| p.number == pad.number)
+                .map(|p| p.net.clone())
+                .unwrap_or_default();
+            pad.net = (!net.is_empty()).then(|| Net {
+                name: net,
+                ..Default::default()
+            });
+            items.push(Any::from_msg(&pad).map_err(encode)?);
+            continue;
+        }
+        items.push(item);
+    }
+    def.items = items;
+    def.anchor = old.anchor;
+    def.reference_field = old.reference_field;
+    def.value_field = old.value_field;
+    def.datasheet_field = old.datasheet_field.or(def.datasheet_field);
+    def.description_field = old.description_field.or(def.description_field);
+    def.attributes = merged_attributes(old.attributes.as_ref(), def.attributes.as_ref());
+    // The mounting style (the file's `(attr smd)`) is the placed footprint's own; a definition
+    // always says unknown (checked live), so it is taken from the new pads: any plated hole makes it
+    // through hole. The rest of the placed footprint's attributes stay.
+    let mut attributes = current.attributes.clone().unwrap_or_default();
+    attributes.mounting_style = if through > 0 {
+        FootprintMountingStyle::FmsThroughHole
+    } else if smd > 0 {
+        FootprintMountingStyle::FmsSmd
+    } else {
+        FootprintMountingStyle::FmsUnspecified
+    } as i32;
+    current.attributes = Some(attributes);
+    current.definition = Some(def);
+    Ok(current)
+}
+
 async fn apply_steps(
     client: &mut Client,
     header: &impl Fn() -> Option<ItemHeader>,
@@ -904,32 +1142,8 @@ async fn apply_steps(
         else {
             continue;
         };
-        let (library, name) = lib_id
-            .split_once(':')
-            .ok_or_else(|| ToolError::new(ErrorCode::InvalidArgument, format!("{lib_id} is not Library:Name")))?;
-        let request = GetItemsFromLibrary {
-            r#type: LibraryType::LtFootprint as i32,
-            document: header().and_then(|h| h.document),
-            item_ids: vec![LibraryIdentifier {
-                library_nickname: library.into(),
-                entry_name: name.into(),
-            }],
-        };
-        // A headless server answers "not found" while it is still loading the libraries.
-        let started = Instant::now();
-        let definition: Footprint = loop {
-            let answer: Result<GetItemsResponse, _> = client.call(&request).await;
-            let found = match &answer {
-                Ok(r) => r.items.first().and_then(|a| a.to_msg::<Footprint>().ok()),
-                Err(_) => None,
-            };
-            match (found, answer) {
-                (Some(d), _) => break d,
-                (None, Err(e)) if !e.to_string().contains("not found") => return Err(from_ipc_error(&e, false)),
-                _ if started.elapsed() < LIBRARY_LOAD_GRACE => tokio::time::sleep(Duration::from_secs(2)).await,
-                _ => return Err(kerr(format!("KiCad does not find {lib_id} in its libraries"))),
-            }
-        };
+        let definition = library_footprint(client, header, lib_id).await?;
+        let name = lib_id.split_once(':').map_or(lib_id.as_str(), |(_, n)| n);
         let mut instance = new_instance(definition, reference, name, *reference_below);
         Rigid {
             from: Point::default(),
@@ -1205,6 +1419,42 @@ async fn apply_steps(
             items.push(f);
         }
         update(client, header, items).await?;
+    }
+
+    // 4d. Footprints from the library again (Phase 15.3), in place: the footprint is sent with the
+    // library's definition placed where it is, so its id, fields, and attributes stay (the probe:
+    // `UpdateItems` takes a new definition, with other pads, and keeps the id). A back-side
+    // footprint is flipped to the front first and back after, as the library copy is front-side.
+    for op in &plan.operations {
+        let BoardOp::UpdateFootprint {
+            reference,
+            id,
+            to_lib,
+            back,
+            pads,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let definition = library_footprint(client, header, to_lib).await?;
+        if *back {
+            flip_footprints(client, header, vec![ProtoKiid { value: id.clone() }]).await?;
+        }
+        let current = footprints(client, header)
+            .await?
+            .into_iter()
+            .find(|f| f.id.as_ref().is_some_and(|k| &k.value == id))
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::StalePlan,
+                    format!("{reference} is no longer on the board; make a new plan"),
+                )
+            })?;
+        let updated = with_library_definition(current, definition, reference, pads)?;
+        update(client, header, vec![updated]).await?;
+        // A back-side footprint goes back after this commit (see `apply_edit`).
+        report.footprints_updated.push(reference.clone());
     }
 
     // 5. Moves: flips first (KiCad's own flip mirrors the footprint top to bottom), then every

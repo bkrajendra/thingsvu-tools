@@ -125,6 +125,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_fab_package",
             "pcb_footprint_attrs_plan",
             "pcb_footprint_edit_plan",
+            "pcb_footprint_update_plan",
             "pcb_get_footprint",
             "pcb_info",
             "pcb_list_drawings",
@@ -5029,6 +5030,272 @@ async fn live_footprint_pads_and_text_are_edited() {
             now["detail"]["pads"][0]
         );
         assert_eq!(now["detail"]["pads"][0]["zone_connection"], "full");
+    }
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// One footprint with its pads in full.
+async fn read_full(mcp: &mut Mcp, id: &Value, reference: &str) -> Value {
+    let list = mcp
+        .call(
+            "pcb_list_footprints",
+            json!({ "session_id": id, "detail": "full", "include_pads": true, "references": [reference] }),
+        )
+        .await;
+    footprint(&list, reference).clone()
+}
+
+/// The pad numbered `number`, from `read_full`.
+fn full_pad(f: &Value, number: &str) -> Value {
+    f["detail"]["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["number"] == number)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Phase 15.3: footprints replaced from the library. A footprint that matches is left alone; a
+/// hand-edited pad is found by DRC and put back; another library footprint keeps the place and the
+/// nets; a back-side footprint stays on the back; a pad on a net that the new footprint lacks is
+/// refused; a file session is refused.
+#[tokio::test]
+async fn live_footprints_are_updated_from_the_library() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("fpupdate", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-fpupdate-{n}-{}", std::process::id());
+
+    let file = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let refused = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": file["result"]["session_id"], "footprints": [{ "reference": "R3" }] }),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "a file session only reads: {refused}");
+    mcp.call("pcb_close", json!({ "session_id": file["result"]["session_id"] }))
+        .await;
+
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let before = read_full(&mut mcp, &id, "R3").await;
+    println!("FPUPDATE R3 before {before}");
+    let net1 = full_pad(&before, "1")["net"].clone();
+    let net2 = full_pad(&before, "2")["net"].clone();
+    assert_ne!(net1, "", "R3 pad 1 is on a net");
+
+    // Nothing differs yet: a named footprint and mismatched: true are both refused.
+    let same = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "R3" }] }),
+        )
+        .await;
+    assert_eq!(same["ok"], false, "{same}");
+    assert!(
+        same["error"]["message"].as_str().unwrap().contains("already matches"),
+        "{same}"
+    );
+    let none = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "mismatched": true }),
+        )
+        .await;
+    assert_eq!(none["ok"], false, "{none}");
+    for bad in [
+        json!({ "session_id": id }),
+        json!({ "session_id": id, "footprints": [{ "reference": "R9" }] }),
+        json!({ "session_id": id, "footprints": [{ "reference": "R3", "footprint": "R_0805" }] }),
+        json!({ "session_id": id, "footprints": [{ "reference": "R3", "footprint": "Resistor_SMD:No_Such" }] }),
+    ] {
+        let r = mcp.call("pcb_footprint_update_plan", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    // J1 as a one-pin header would drop pad 2 and its net.
+    let lost = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "J1",
+                "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x01_P2.54mm_Vertical" }] }),
+        )
+        .await;
+    assert_eq!(lost["ok"], false, "{lost}");
+    assert!(
+        lost["error"]["message"].as_str().unwrap().contains("no pad 2"),
+        "{lost}"
+    );
+    let allowed = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "allow_removed_pads": true, "footprints": [{ "reference": "J1",
+                "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x01_P2.54mm_Vertical" }] }),
+        )
+        .await;
+    assert_eq!(allowed["ok"], true, "{allowed}");
+
+    // A hand edit makes R3 differ from the library; DRC finds it and the update puts it back.
+    let edit = mcp
+        .call(
+            "pcb_footprint_edit_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "R3",
+                "pads": [{ "number": "1", "width_mm": 1.0, "height_mm": 0.95 }] }] }),
+        )
+        .await;
+    assert_eq!(edit["ok"], true, "{edit}");
+    let applied = apply_board(&mut mcp, &id, &edit, &key("edit")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let plan = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "mismatched": true }),
+        )
+        .await;
+    println!("FPUPDATE mismatched plan {plan}");
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["result"]["kind"], "footprint_update");
+    assert_eq!(plan["result"]["library_check"]["ran"], true, "{plan}");
+    let ops = plan["result"]["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 1, "{plan}");
+    assert_eq!(ops[0]["reference"], "R3");
+    assert_eq!(ops[0]["library_differs"], true);
+    assert_eq!(ops[0]["pads"]["changed"][0]["number"], "1", "{plan}");
+    assert_eq!(ops[0]["pads"]["unchanged"], json!(["2"]), "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("restore")).await;
+    println!("FPUPDATE restore applied {applied}");
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["report"]["footprints_updated"], json!(["R3"]));
+    let after = read_full(&mut mcp, &id, "R3").await;
+    let pad1 = full_pad(&after, "1");
+    assert!(
+        (pad1["size"]["x"].as_f64().unwrap() - 0.8).abs() < 0.01,
+        "back to the library's 0.8 mm: {pad1}"
+    );
+    assert_eq!(pad1["net"], net1);
+    assert_eq!(full_pad(&after, "2")["net"], net2);
+    assert_eq!(after["at"], before["at"]);
+    assert_eq!(after["reference"], "R3");
+    assert_eq!(after["value"], before["value"]);
+    let none = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "mismatched": true }),
+        )
+        .await;
+    assert_eq!(none["ok"], false, "nothing differs any more: {none}");
+    // In the file: the mounting style (which the library's definition does not carry) and the
+    // schematic pins' types are still there.
+    let saved = mcp.call("pcb_save", json!({ "session_id": id })).await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    let text = std::fs::read_to_string(&pcb).unwrap();
+    let r3 = text
+        .split("\n\t(footprint ")
+        .find(|chunk| chunk.contains("(property \"Reference\" \"R3\""))
+        .expect("R3 in the saved board");
+    assert!(r3.contains("(attr smd)"), "R3 keeps its mounting style:\n{r3}");
+    assert!(
+        r3.contains("(pintype \"passive\")"),
+        "R3's pads keep their pin types:\n{r3}"
+    );
+
+    // Another library footprint: the hand-solder 0603, nets and place kept.
+    let hand = "Resistor_SMD:R_0603_1608Metric_Pad0.98x0.95mm_HandSolder";
+    let plan = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "R3", "footprint": hand }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert!(
+        plan["warnings"].to_string().contains("sch_footprint_plan"),
+        "the schematic is named: {plan}"
+    );
+    let applied = apply_board(&mut mcp, &id, &plan, &key("hand")).await;
+    println!("FPUPDATE hand applied {}", applied["result"]["problems"]);
+    if applied["result"]["verified"] == true {
+        let now = read_full(&mut mcp, &id, "R3").await;
+        assert_eq!(now["library_id"], hand);
+        assert!((full_pad(&now, "1")["size"]["x"].as_f64().unwrap() - 0.98).abs() < 0.01);
+        assert_eq!(full_pad(&now, "1")["net"], net1);
+        assert_eq!(full_pad(&now, "2")["net"], net2);
+        assert_eq!(now["at"], before["at"]);
+    } else {
+        // Larger pads can break a clearance on this tight board; then the change is rolled back.
+        assert_eq!(applied["result"]["rollback"]["restored"], true, "{applied}");
+        let now = read_full(&mut mcp, &id, "R3").await;
+        assert_eq!(now["library_id"], "Resistor_SMD:R_0603_1608Metric");
+    }
+
+    // On the back: R3 flipped, then given the plain 0603 again; it stays on the back.
+    let flip = mcp
+        .call(
+            "pcb_move_plan",
+            json!({ "session_id": id, "moves": [{ "reference": "R3", "side": "back" }] }),
+        )
+        .await;
+    assert_eq!(flip["ok"], true, "{flip}");
+    let flipped = apply_board(&mut mcp, &id, &flip, &key("flip")).await;
+    assert_eq!(flipped["ok"], true, "{flipped}");
+    let on_back = read_full(&mut mcp, &id, "R3").await;
+    assert_eq!(on_back["side"], "back", "{on_back}");
+    let plan = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "R3",
+                "footprint": "Resistor_SMD:R_0603_1608Metric" }] }),
+        )
+        .await;
+    if plan["ok"] == true {
+        assert_eq!(plan["result"]["operations"][0]["side"], "back", "{plan}");
+        let applied = apply_board(&mut mcp, &id, &plan, &key("back")).await;
+        println!("FPUPDATE back applied {}", applied["result"]["problems"]);
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let now = read_full(&mut mcp, &id, "R3").await;
+        assert_eq!(now["side"], "back", "{now}");
+        assert_eq!(now["library_id"], "Resistor_SMD:R_0603_1608Metric");
+        assert!(full_pad(&now, "1")["layers"].to_string().contains("B.Cu"), "{now}");
+        assert_eq!(full_pad(&now, "1")["net"], net1);
+        assert_eq!(now["at"], on_back["at"]);
+    } else {
+        // The hand-solder change was rolled back, so R3 already is the plain 0603.
+        assert!(
+            plan["error"]["message"].as_str().unwrap().contains("already matches"),
+            "{plan}"
+        );
+    }
+
+    // A 2512 in the 0603's place reaches its neighbours: DRC is worse and the change is rolled back
+    // to the 0603 with its nets.
+    let big = mcp
+        .call(
+            "pcb_footprint_update_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": "R3",
+                "footprint": "Resistor_SMD:R_2512_6332Metric" }] }),
+        )
+        .await;
+    assert_eq!(big["ok"], true, "{big}");
+    let applied = apply_board(&mut mcp, &id, &big, &key("big")).await;
+    println!(
+        "FPUPDATE big: state {} problems {} rollback {}",
+        applied["result_state"], applied["result"]["problems"], applied["result"]["rollback"]
+    );
+    if applied["result"]["verified"] == false {
+        assert_eq!(applied["result"]["rollback"]["restored"], true, "{applied}");
+        let now = read_full(&mut mcp, &id, "R3").await;
+        assert_eq!(now["library_id"], "Resistor_SMD:R_0603_1608Metric", "{now}");
+        assert_eq!(full_pad(&now, "1")["net"], net1);
+        assert!((full_pad(&now, "1")["size"]["x"].as_f64().unwrap() - 0.8).abs() < 0.01);
     }
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;

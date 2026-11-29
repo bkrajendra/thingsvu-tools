@@ -10,7 +10,7 @@ use std::time::Duration;
 use kicad_domain::board::{place_rect, Board};
 use kicad_domain::board_edit::{self, BoardEditPlan, BoardOp, HolePlacement, MoveRequest, OutlineRequest};
 use kicad_domain::placement::{self, NearHint, PinnedPlace, PlaceHints, PlaceOptions};
-use kicad_domain::{footprint_edit, routing, rules, track_edit, zones};
+use kicad_domain::{footprint_edit, footprint_update, routing, rules, track_edit, zones};
 use kicad_domain::{ErrorCode, Origin, Point, Provenance, Rect, ToolError};
 use kicad_session::{BoardSession, Provider};
 use rmcp::handler::server::wrapper::Parameters;
@@ -596,6 +596,35 @@ pub struct FootprintEditArg {
 pub struct PcbFootprintEditArgs {
     pub session_id: String,
     pub footprints: Vec<FootprintEditArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FootprintUpdateArg {
+    /// The footprint's reference, e.g. J1.
+    pub reference: String,
+    /// Another library footprint to put in its place, as Library:Name (from fp_search). Left out,
+    /// the footprint takes its own library copy again.
+    #[serde(default)]
+    pub footprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbFootprintUpdateArgs {
+    pub session_id: String,
+    #[serde(default)]
+    pub footprints: Vec<FootprintUpdateArg>,
+    /// Also every footprint DRC finds different from its library copy (lib_footprint_mismatch).
+    #[serde(default)]
+    pub mismatched: bool,
+    /// Update locked footprints too.
+    #[serde(default)]
+    pub allow_locked: bool,
+    /// Go ahead when a pad on a net has no pad of its number in the new footprint (that connection
+    /// is lost).
+    #[serde(default)]
+    pub allow_removed_pads: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1632,6 +1661,84 @@ Apply with pcb_apply_plan; the attributes are read back."
         .await;
         match result {
             Ok((plan, fp)) => self.store_edit_plan(&cid, &board, plan, fp).await,
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_footprint_update_plan",
+        description = "Plan replacing placed footprints from the library: each named footprint takes its library copy \nagain (after the library changed or after a hand edit), or another library footprint (footprint: \n\"Library:Name\", from fp_search), and mismatched: true adds every footprint DRC finds different from its \nlibrary copy (lib_footprint_mismatch). The place, turn, side, lock, reference, value, fields (MPN and the \nlike), and attributes stay, and each new pad takes the net of the old pad of its number. The plan lists per \nfootprint the pads unchanged, changed (size, place, kind), added (no net), and removed; a removed pad that is \non a net is refused unless allow_removed_pads: true, a locked footprint unless allow_locked: true. It warns \nabout a new courtyard overlap and, for another footprint, that the schematic still names the old one \n(sch_footprint_plan). To change only a pad or text, use pcb_footprint_edit_plan. Needs a live KiCad 11 session. \nApply with pcb_apply_plan: one change (one undo step in the editor), zones refilled, every pad read back (place, \nsize, net), DRC before and after (a worse DRC rolls the change back)."
+    )]
+    pub async fn pcb_footprint_update_plan(
+        &self,
+        Parameters(args): Parameters<PcbFootprintUpdateArgs>,
+    ) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            refuse_unless_live(&board)?;
+            let mut data = board.read().await?;
+            let libs = self.footprint_libraries_in(board.document_path().parent()).await;
+            fill_courtyards(&mut data, &libs);
+            // DRC says which footprints differ from their library copy, drawings included.
+            let check = match self.run_drc(&cid, &board, false, false).await {
+                Ok(report) => {
+                    let ids: Vec<String> = report
+                        .violations
+                        .iter()
+                        .filter(|v| v.kind == "lib_footprint_mismatch")
+                        .flat_map(|v| v.items.iter().map(|i| i.uuid.clone()))
+                        .collect();
+                    footprint_update::LibraryCheck::Ran(footprint_update::mismatched_references(&data, &ids))
+                }
+                Err(_) => footprint_update::LibraryCheck::NotRun,
+            };
+            let requests: Vec<_> = args
+                .footprints
+                .iter()
+                .map(|a| footprint_update::UpdateRequest {
+                    reference: a.reference.clone(),
+                    footprint: a.footprint.clone(),
+                })
+                .collect();
+            let find = |id: &str| libs.get(id);
+            let plan = footprint_update::plan_footprint_updates(
+                &data,
+                &requests,
+                args.mismatched,
+                &check,
+                &find,
+                &footprint_update::UpdateOptions {
+                    allow_locked: args.allow_locked,
+                    allow_removed_pads: args.allow_removed_pads,
+                },
+            )?;
+            let library_check = match &check {
+                footprint_update::LibraryCheck::Ran(d) => serde_json::json!({
+                    "ran": true, "differ_from_library": d.iter().collect::<Vec<_>>(),
+                }),
+                footprint_update::LibraryCheck::NotRun => serde_json::json!({
+                    "ran": false,
+                    "note": "DRC could not run, so differences beyond the pads (drawings, courtyard, 3D model) are not known",
+                }),
+            };
+            Ok::<_, ToolError>((plan, fingerprint(&data), library_check))
+        }
+        .await;
+        match result {
+            Ok((plan, fp, library_check)) => {
+                self.store_edit_plan_extras(
+                    &cid,
+                    &board,
+                    plan,
+                    fp,
+                    Some(serde_json::json!({ "library_check": library_check })),
+                )
+                .await
+            }
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -3361,6 +3468,25 @@ fn op_json(op: &BoardOp) -> serde_json::Value {
                 "from": values(from), "to": values(to),
             })
         }
+        BoardOp::UpdateFootprint {
+            reference,
+            from_lib,
+            to_lib,
+            back,
+            library_differs,
+            pads,
+            changes,
+            ..
+        } => serde_json::json!({
+            "op": "update_footprint", "reference": reference, "from": from_lib, "to": to_lib,
+            "side": if *back { "back" } else { "front" },
+            "library_differs": library_differs,
+            "pads": {
+                "unchanged": changes.unchanged, "changed": changes.changed, "added": changes.added,
+                "removed": changes.removed,
+                "nets": pads.iter().map(|p| serde_json::json!({ "pad": p.number, "net": p.net })).collect::<Vec<_>>(),
+            },
+        }),
         BoardOp::MoveFootprint {
             reference,
             from,
@@ -3504,6 +3630,9 @@ impl KicadAiServer {
             p.applied_with = Some(args.idempotency_key.clone());
         }
         let mut problems = board_edit::verify_edit(plan, &after);
+        if plan.kind == "footprint_update" {
+            problems.extend(footprint_update::verify(&plan.operations, &before, &after));
+        }
         if plan.kind == "footprint" {
             match board.read_detail().await {
                 Ok(detail) => problems.extend(footprint_edit::verify(&plan.operations, &detail)),
@@ -3751,15 +3880,20 @@ fn same_board(a: &Board, b: &Board) -> bool {
             .footprints
             .iter()
             .map(|f| {
+                // A back-side footprint can read -0° on one read and 0° on another (seen restoring a
+                // footprint replaced from the library, Phase 15.3), so turns are compared normalised.
+                let turn = (board_edit::normalize_deg(f.rotation_deg) * 1000.0).round() as i64 % 360_000;
+                let pads: Vec<_> = f.pads.iter().map(|p| (&p.number, p.at, &p.net)).collect();
                 format!(
-                    "{} {:?} {:.3} {} {} {:?} {:?}",
+                    "{} {} {:?} {} {} {} {:?} {:?}",
                     f.reference,
+                    f.lib_id,
                     f.position,
-                    f.rotation_deg,
+                    turn,
                     f.layer,
                     f.locked,
                     (f.dnp, f.exclude_from_bom, f.exclude_from_pos, f.board_only),
-                    f.pads.iter().map(|p| (&p.number, p.at, &p.net)).collect::<Vec<_>>()
+                    pads
                 )
             })
             .collect();

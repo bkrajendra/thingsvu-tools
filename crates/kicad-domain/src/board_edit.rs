@@ -163,6 +163,21 @@ pub enum BoardOp {
         from: crate::footprint_edit::TextValues,
         to: crate::footprint_edit::TextValues,
     },
+    /// A footprint given its library copy again, or another library footprint (Phase 15.3), in
+    /// place: its id, anchor, turn, side, lock, fields, and attributes stay, and each new pad takes
+    /// the net of the old pad of its number.
+    UpdateFootprint {
+        reference: String,
+        id: String,
+        from_lib: String,
+        to_lib: String,
+        back: bool,
+        /// Whether DRC found it different from its library copy; none when DRC did not run.
+        library_differs: Option<bool>,
+        /// The new footprint's pads, in its own coordinates, with the nets they take.
+        pads: Vec<crate::footprint_update::LibraryPad>,
+        changes: crate::footprint_update::PadChanges,
+    },
     /// A footprint moved, turned, or flipped, and its lock set.
     MoveFootprint {
         reference: String,
@@ -1036,6 +1051,8 @@ pub fn verify_edit(plan: &BoardEditPlan, after: &Board) -> Vec<String> {
             }
             // Pads and text are compared on the board's full geometry (`footprint_edit::verify`).
             BoardOp::EditPad { .. } | BoardOp::EditText { .. } => {}
+            // Compared by `footprint_update::verify`, which knows the old board.
+            BoardOp::UpdateFootprint { .. } => {}
             BoardOp::SetAttributes { reference, to, .. } => match by_ref.get(reference.as_str()) {
                 Some(f) if FootprintFlags::of(f) == *to => {}
                 Some(f) => problems.push(format!(

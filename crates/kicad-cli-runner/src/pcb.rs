@@ -20,6 +20,9 @@ pub struct DrcPos {
 pub struct DrcItem {
     pub description: String,
     pub pos: Option<DrcPos>,
+    /// The item's id on the board (a footprint's, a track's, ...), when KiCad gives one.
+    #[serde(default)]
+    pub uuid: String,
 }
 
 /// One violation, or one missing connection (which has no type or severity of its own).
