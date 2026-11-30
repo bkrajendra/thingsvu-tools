@@ -10,6 +10,7 @@ What each kind of session can do, and which backend serves it. This is what `ses
 | `session.commits` | ipc, when the document was opened by the session (always the case here) | ipc: each commit is one undo step, and an apply is two | unavailable: changes are verified in a copy, then the file is replaced in one step |
 | `sch.read_hierarchy` | ipc (each sheet read with its sheet path) | ipc | project_file: the root and every sheet file it names (Phase 17) |
 | Hierarchy edits (`sch_sheet_plan`, `sch_label_plan` kinds, `sch_plan_changes` with `sheet`, `sch_annotate_plan`) | ipc; a new sheet is followed by a save and a reload (KiCad does not load it otherwise) | ipc, except adding a sheet (refused: it would save and reload the user's document) | project_file: every changed, new, or deleted file staged, checked with kicad_cli, all or none |
+| Project library imports (`lib_import_plan`, `lib_apply_plan`, `lib_check`) | project_file (library files and tables), kicad_cli (upgrade); the session restarts its KiCad to load the library | project_file; the user reloads the libraries in the editor | project_file |
 | `sch.read_symbols` | ipc | ipc | project_file |
 | `sch.netlist` | ipc | ipc | kicad_cli: the netlister omits power symbols and flags |
 | `sch.place_symbol` | ipc | ipc | project_file: symbols from the file, the project's `sym-lib-table`, or the install's libraries |
@@ -66,13 +67,12 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Save (`pcb_save`) | ipc | ipc | not applicable |
 
 
-## Planned capabilities (Phases 18 to 21)
+## Planned capabilities (Phases 19 to 21)
 
 Not built yet; see [design-depth-plan.md](design-depth-plan.md). Each is probed before it is reported, as now.
 
 | Capability | Headless | GUI | File |
 |---|---|---|---|
-| `lib.import`: project library parts (18.1 to 18.4) | project_file (library files and tables) | project_file; the editor may need its libraries reloaded (18.0) | project_file |
 | `pcb.stackup_write` (19.2) | project_file, then reopen (`UpdateBoardStackup` is unimplemented) | project_file and revert, only with no unsaved changes | project_file |
 | `pcb.custom_rules` (19.3) | ipc (`SetCustomDesignRules`) | ipc | project_file (`.kicad_dru`) |
 | `jobs`: wait and cancel long calls (19.6 to 19.10) | server | server | server |

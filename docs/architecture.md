@@ -381,6 +381,26 @@ flowchart LR
     TREE --> BOARD["pcb_update_from_schematic_plan<br/>match by symbol path"]
 ```
 
+### Parts into the project library (Phase 18)
+
+A part that KiCad's libraries lack comes into the project's own library, `libraries/thingsvu.*`, registered in the project's library tables. The server downloads nothing (W1, X2): the symbol and footprint text come from the pcbparts MCP through the assistant, or from files.
+
+- **Planning** (`kicad_session::library_import::plan_import`): each text goes through `kicad-cli sym upgrade` and `fp upgrade`, so any KiCad format works; `kicad_sexpr::library` renames the symbol (and its units) by the part number, sets its fields, renames the footprint, and points it at its 3D model; `kicad_domain::library_import::check_part` checks pins against pads, the footprint's layers, and its pads.
+- **3D models**: a saved file is copied in, a KiCad library footprint's model is referenced, or a VRML box of the courtyard and the part's height is written and marked as a placeholder (`pcb_review` reports it on the board).
+- **Applying**: every file is written beside its target and moved in together, replaced files kept; the parts are read back from the library. A running headless KiCad does not see a new library (18.0), so a headless session on the project restarts its server in place (`Session::restart`); an editor user reloads the libraries.
+
+```mermaid
+flowchart LR
+    PP["pcbparts MCP<br/>cse_get_kicad<br/>(through the assistant)"] --> PLAN["lib_import_plan"]
+    FILES["saved .kicad_sym, .kicad_mod,<br/>.step / .wrl"] --> PLAN
+    PLAN -->|"kicad-cli sym/fp upgrade"| PREP["library.rs<br/>rename, fields,<br/>model path"]
+    PREP --> CHECK["check_part<br/>pins vs pads, layers,<br/>pad sizes"]
+    CHECK --> APPLY["lib_apply_plan<br/>write all, back up,<br/>read back"]
+    APPLY --> LIB["libraries/thingsvu.kicad_sym<br/>thingsvu.pretty, thingsvu.3dshapes<br/>sym-lib-table, fp-lib-table"]
+    APPLY -->|"restart"| HEAD["headless session"]
+    LIB --> USE["sch_plan_changes thingsvu:MPN,<br/>board update, BOM"]
+```
+
 ### Manufacturing outputs (Phase 13)
 
 `pcb_export` and `pcb_fab_package` work on one snapshot of the board (the live board saved as a copy, or the file itself), so the checks, the outputs, and their read-back all see the same board. What the board model leaves out (the `Edge.Cuts` shapes, silkscreen extents, drilled holes, rule areas, footprint attributes, fields, and 3D models, the board thickness) is read from that copy by `kicad-sexpr::fab`. The checks (`kicad-domain::fab`) come first; a failed one stops the export unless the user accepts it, and the acceptance is written to the checks report. The outputs are made by `kicad-cli` into a scratch folder, read back (the Gerber job file for the layer count and outline, `kicad-cli gerber info --strict` for every Gerber and drill file, the drill hits against the board's holes, the placement rows against the parts, the zips reopened) and only then copied into the project. `pcb_mechanical_info` turns the same facts into the neutral `mech-model`, which has no KiCad types, for the enclosure tools to come.
@@ -409,13 +429,12 @@ How the three providers apply it:
 | `headless` | The same two commits; refuses to start with unsaved changes | The saved file is reloaded, undoing everything |
 | `file` | The text edits go into a verified copy, which replaces the file in one step | The file is untouched |
 
-## Planned: Phases 18 to 21
+## Planned: Phases 19 to 21
 
-Phase 17 is built (see "Hierarchical schematics" above); the rest is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
+Phases 17 and 18 are built (see "Hierarchical schematics" and "Parts into the project library" above); the rest is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
 
 | Piece | Crate and module | Fits in as |
 |---|---|---|
-| Project library and imports (18.1 to 18.4) | `kicad-domain::library_import` (checks, naming), `kicad-sexpr` (symbol and footprint libraries, library tables), `kicad-cli-runner` (`sym upgrade`, `fp upgrade`) | A library plan of its own (`lib_import_plan`, `lib_apply_plan`), written atomically, read back through `sym_get` and `fp_get`; no network in the server (X2) |
 | Stackup and custom rules write (19.1 to 19.5) | `kicad-domain::stackup_edit` and `rules`; `kicad-sexpr::stackup` writes `(setup (stackup …))` and `.kicad_dru`; `kicad-session` writes over the API where KiCad has it | Rules through `pcb_rules_plan` as today; the stackup through the file, then a reopen or revert (X6) |
 | Jobs (19.6 to 19.10) | `kicad-ai-mcp::jobs` | A long call returns a job; the same envelope arrives when it ends; progress and cancel through job tools, MCP progress, and tasks (X7) |
 | Intent (20.1 to 20.5) | `kicad-domain::intent`; stored in `.thingsvu/intent.json` plus KiCad's net classes and `thingsvu:` custom rules (X1) | Derives a rules plan; drives the autorouter's order; adds findings to `pcb_review` |
@@ -426,7 +445,7 @@ flowchart TB
     subgraph SCH["Schematic (Phase 17, built)"]
         TREE["hierarchy.rs<br/>sheet tree, instance paths,<br/>scoped net names"] --> SPLAN["sch_sheet_plan,<br/>multi-sheet sch_plan_changes,<br/>labels of every kind"]
     end
-    subgraph LIB["Parts (Phase 18)"]
+    subgraph LIB["Parts (Phase 18, built)"]
         PP["pcbparts MCP<br/>(through the assistant)"] --> IMP["lib_import_plan<br/>checks: pins vs pads,<br/>package, 3D box"]
         IMP --> PLIB["project library<br/>thingsvu.kicad_sym / .pretty /<br/>.3dshapes + lib tables"]
     end

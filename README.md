@@ -261,6 +261,8 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `bom_get` | The bill of materials as KiCad groups it, with every custom field. Read-only |
 | `bom_review` | What an order lacks: footprints, part numbers, supplier numbers, inconsistent values; plus a list of lookups to do. No network |
 | `parts_lookup` | The lookups as calls to make on the pcbparts MCP (search by value and package, or by part number) and the fields to record afterwards. Makes no call itself; read-only |
+| `lib_import_plan` / `lib_apply_plan` | Bring a part KiCad's libraries lack into the project's own library: its symbol and footprint (from the pcbparts MCP's `cse_get_kicad`, or files, any KiCad format) upgraded, named by part number, given its fields (MPN, manufacturer, LCSC, datasheet), checked (pins against pads, courtyard, fab, silkscreen, pad sizes), with a 3D model (a saved file, a KiCad library model, or a marked placeholder box); placed afterwards as `thingsvu:MPN` |
+| `lib_check` | The same checks on any part in any library. Read-only |
 | `sch_set_fields_plan` | Set fields on many parts at once: part numbers, manufacturer, datasheet, DNP, exclude from BOM (custom fields are added hidden) |
 | `sym_search` / `sym_get` | Search the symbol libraries by name, keyword, or description (default footprint and filters, pins, units) and read one symbol's pins without placing it |
 | `fp_search` / `fp_get` | Search the footprint libraries and read a footprint's pads and courtyard |
@@ -372,7 +374,8 @@ How releases are made: [releasing](docs/releasing.md).
 - **Now (also):** finishing a board: page size and title block, pad and text edits, footprints updated from the library, board text and a silkscreen tidy measured as KiCad draws it, pour islands and per-pad connections, stitching vias, copper pockets per net, angled 3D renders and cropped schematic renders, IPC-2581, ODB++, and IPC-D-356 exports, and a PCBWay preset; part lookups through the pcbparts MCP
 - **Now (also):** signal integrity and layout checks: track and pair widths for an impedance from the stackup, differential pairs measured, routed together, and length-matched with meanders, and review findings for signals over ground gaps, sparse stitching, missing return vias, and tracks too narrow for their current
 - **Now (also):** hierarchical schematics: sub-sheets built and edited with plans, global and hierarchical labels, sheets used several times with references per instance, read live and from the files, and boards updated from them
-- **Planned (Phases 18 to 21, [plan](docs/design-depth-plan.md)):** real parts (symbol, footprint, 3D model) brought into a project library from a part search; writing the stackup, layer count, and custom DRC rules; long operations such as autorouting that can be waited on and cancelled; routing driven by what each net class needs (current, impedance, differential pairs); estimates of voltage drop, track heating, and routed impedance
+- **Now (also):** real parts in the project: a part found through the pcbparts MCP brought into the project's own library as a checked symbol, footprint, and 3D model, ready for circuit plans
+- **Planned (Phases 19 to 21, [plan](docs/design-depth-plan.md)):** writing the stackup, layer count, and custom DRC rules; long operations such as autorouting that can be waited on and cancelled; routing driven by what each net class needs (current, impedance, differential pairs); estimates of voltage drop, track heating, and routed impedance
 - **Later:** 3D enclosure design driven from your PCB, so the whole embedded product comes together in one workflow
 
 ## Project status
