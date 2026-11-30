@@ -122,6 +122,8 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_autoroute_plan",
             "pcb_close",
             "pcb_connectivity",
+            "pcb_diff_pair_plan",
+            "pcb_diff_pairs",
             "pcb_export",
             "pcb_fab_package",
             "pcb_footprint_attrs_plan",
@@ -130,6 +132,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_get_footprint",
             "pcb_impedance",
             "pcb_info",
+            "pcb_length_match_plan",
             "pcb_list_drawings",
             "pcb_list_footprints",
             "pcb_list_nets",
@@ -6290,6 +6293,183 @@ async fn live_review_finds_layout_problems() {
     assert!(!found.contains(&"STITCHING_SPARSE".to_owned()), "{found:?}");
     assert!(!found.contains(&"NO_RETURN_VIA".to_owned()), "{found:?}");
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// The pair fixture (two connectors and a /D+ /D- pair between them) copied to a scratch folder.
+fn pair_fixture(name: &str) -> std::path::PathBuf {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/v11/pair-board");
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-pair-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(source.join("pair.kicad_pcb"), dir.join("pair.kicad_pcb")).unwrap();
+    dir.join("pair.kicad_pcb")
+}
+
+/// Phase 16.1: a pair routed together, measured, and its mismatch removed with a meander; and the
+/// pairs of a routed KiCad demo board measured.
+#[tokio::test]
+async fn live_differential_pairs() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = pair_fixture("route");
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-pair-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let measure = |r: &Value| r["result"]["pairs"][0].clone();
+
+    let before = mcp.call("pcb_diff_pairs", json!({ "session_id": id })).await;
+    assert_eq!(before["ok"], true, "{before}");
+    assert_eq!(before["result"]["count"], 1, "{before}");
+    assert_eq!(measure(&before)["pair"]["name"], "/D");
+    assert_eq!(measure(&before)["routed"], false);
+
+    for bad in [
+        json!({ "session_id": id, "pair": "/X", "start": ["J1.1", "J1.2"], "end": ["J2.1", "J2.2"] }),
+        json!({ "session_id": id, "pair": "/D", "start": ["J1.2", "J1.1"], "end": ["J2.1", "J2.2"] }),
+        json!({ "session_id": id, "pair": "/D", "start": ["J1.1"], "end": ["J2.1", "J2.2"] }),
+        json!({ "session_id": id, "pair": "/D", "start": ["J1.1", "J1.2"], "end": ["J2.1", "J2.2"],
+                "waypoints": [{ "x_mm": 120, "y_mm": 110 }, { "x_mm": 108, "y_mm": 111 }] }),
+    ] {
+        let r = mcp.call("pcb_diff_pair_plan", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    let plan = mcp
+        .call(
+            "pcb_diff_pair_plan",
+            json!({ "session_id": id, "pair": "/D", "start": ["J1.1", "J1.2"], "end": ["J2.1", "J2.2"],
+                    "waypoints": [{ "x_mm": 113, "y_mm": 110 }, { "x_mm": 118, "y_mm": 115 }] }),
+        )
+        .await;
+    println!(
+        "PAIR plan: p {} n {} mismatch {} width {} gap {}",
+        plan["result"]["p_length_mm"],
+        plan["result"]["n_length_mm"],
+        plan["result"]["mismatch_mm"],
+        plan["result"]["width_mm"],
+        plan["result"]["gap_mm"]
+    );
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("route")).await;
+    println!(
+        "PAIR route applied: verified {} problems {} new DRC {}",
+        applied["result"]["verified"], applied["result"]["problems"], applied["result"]["drc"]["new_violations"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["drc"]["unrouted_after"], 0, "{applied}");
+
+    let routed = mcp.call("pcb_diff_pairs", json!({ "session_id": id })).await;
+    let m = measure(&routed);
+    println!("PAIR measured {m}");
+    assert_eq!(m["routed"], true, "{m}");
+    let gap = plan["result"]["gap_mm"].as_f64().unwrap();
+    assert!(
+        (m["gap_mean_mm"].as_f64().unwrap() - gap).abs() < 0.005,
+        "the gap is the class's: {m}"
+    );
+    assert!(m["coupled_mm"].as_f64().unwrap() > 15.0, "{m}");
+    // The centre line bends one way and back, so the two sides come out equally long.
+    assert!(m["mismatch_mm"].as_f64().unwrap().abs() < 0.01, "{m}");
+
+    // A meander on /D+ to a target length (1 mm more), then the pair matched: /D- gets one too.
+    let wrong = mcp
+        .call("pcb_length_match_plan", json!({ "session_id": id, "net": "/D+" }))
+        .await;
+    assert_eq!(wrong["ok"], false, "{wrong}");
+    let target = m["p_length_mm"].as_f64().unwrap() + 1.0;
+    let longer = mcp
+        .call(
+            "pcb_length_match_plan",
+            json!({ "session_id": id, "net": "/D+", "target_length_mm": target }),
+        )
+        .await;
+    println!("PAIR target plan {}", longer["result"]);
+    assert_eq!(longer["ok"], true, "{longer}");
+    let applied = apply_board(&mut mcp, &id, &longer, &key("target")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let m = measure(&mcp.call("pcb_diff_pairs", json!({ "session_id": id })).await);
+    println!("PAIR after the target {m}");
+    assert!((m["p_length_mm"].as_f64().unwrap() - target).abs() < 0.01, "{m}");
+    assert!(m["findings"].to_string().contains("differ by"), "{m}");
+    let matched = mcp
+        .call("pcb_length_match_plan", json!({ "session_id": id, "pair": "/D" }))
+        .await;
+    println!("PAIR match plan {}", matched["result"]);
+    assert_eq!(matched["ok"], true, "{matched}");
+    assert_eq!(matched["result"]["net"], "/D-", "the shorter side: {matched}");
+    let applied = apply_board(&mut mcp, &id, &matched, &key("match")).await;
+    println!(
+        "PAIR match applied: verified {} problems {}",
+        applied["result"]["verified"], applied["result"]["problems"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let after = measure(&mcp.call("pcb_diff_pairs", json!({ "session_id": id })).await);
+    println!("PAIR after matching {after}");
+    assert!(after["mismatch_mm"].as_f64().unwrap().abs() < 0.01, "{after}");
+    assert!(
+        after["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| !f.as_str().unwrap().contains("differ by")),
+        "{after}"
+    );
+    let again = mcp
+        .call("pcb_length_match_plan", json!({ "session_id": id, "pair": "/D" }))
+        .await;
+    assert_eq!(again["ok"], false, "nothing left to match: {again}");
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+
+    // A routed demo board from the KiCad install, read from its file: its USB pairs measured.
+    let installs = kicad_cli_runner::discover(&[]).await;
+    let demo = installs.iter().find_map(|i| {
+        let d = i.cli.parent()?.parent()?.join("share/kicad/demos/stickhub");
+        d.join("StickHub.kicad_pcb").is_file().then_some(d)
+    });
+    let Some(demo) = demo else {
+        println!("PAIR the StickHub demo is not installed; skipped its part");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-pair-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["StickHub.kicad_pcb", "StickHub.kicad_pro"] {
+        std::fs::copy(demo.join(f), dir.join(f)).unwrap();
+    }
+    let file = mcp
+        .call(
+            "pcb_open",
+            json!({ "pcb_path": dir.join("StickHub.kicad_pcb"), "provider": "file" }),
+        )
+        .await;
+    let all = mcp
+        .call("pcb_diff_pairs", json!({ "session_id": file["result"]["session_id"] }))
+        .await;
+    let pairs = all["result"]["pairs"].as_array().unwrap();
+    for p in pairs {
+        println!(
+            "PAIR demo {}: P {} N {} mismatch {} coupled {} gap {} class {}/{} findings {}",
+            p["pair"]["name"],
+            p["p_length_mm"],
+            p["n_length_mm"],
+            p["mismatch_mm"],
+            p["coupled_mm"],
+            p["gap_mean_mm"],
+            p["class_width_mm"],
+            p["class_gap_mm"],
+            p["findings"]
+        );
+    }
+    assert!(pairs.len() >= 8, "{all}");
+    assert!(pairs.iter().all(|p| p["routed"] == true), "{all}");
+    assert!(pairs.iter().any(|p| p["coupled_mm"].as_f64().unwrap() > 5.0), "{all}");
+    mcp.call("pcb_close", json!({ "session_id": file["result"]["session_id"] }))
         .await;
 }
 

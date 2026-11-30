@@ -48,7 +48,7 @@ pcb_move_plan, pcb_footprint_attrs_plan (DNP, BOM, position-file flags), pcb_foo
 zone connection; reference and value text), pcb_footprint_update_plan (a footprint from the library again, \
 or another library footprint, nets kept; mismatched: true for every lib_footprint_mismatch), pcb_silk_plan (board \
 text on silkscreen or copper), pcb_silk_tidy_plan (moves references off pads, parts, other text, and the edge), \
-pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off), pcb_impedance (track and pair widths for an impedance, from the stackup); pcb_rules \
+pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off), pcb_impedance (track and pair widths for an impedance, from the stackup), pcb_diff_pairs (pair lengths, mismatch, gap), pcb_diff_pair_plan (route a pair together), pcb_length_match_plan (meander to match lengths); pcb_rules \
 and pcb_rules_plan read and change net classes, assignments, and minimums; pcb_route_plan draws the \
 tracks you name, pcb_autoroute_plan routes with Freerouting (whole board, chosen nets, or all but \
 some); pcb_track_edit_plan rips up, re-widths, locks, and unlocks tracks and vias that exist; \

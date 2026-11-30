@@ -26,6 +26,9 @@ pub struct NetRules {
     pub track_width: Nm,
     pub via_diameter: Nm,
     pub via_drill: Nm,
+    /// The class's differential pair track width and gap (Phase 16.1).
+    pub diff_pair_width: Nm,
+    pub diff_pair_gap: Nm,
 }
 
 impl Default for NetRules {
@@ -36,6 +39,8 @@ impl Default for NetRules {
             track_width: Nm(200_000),
             via_diameter: Nm(600_000),
             via_drill: Nm(300_000),
+            diff_pair_width: Nm(200_000),
+            diff_pair_gap: Nm(250_000),
         }
     }
 }

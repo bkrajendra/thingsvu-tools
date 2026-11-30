@@ -1691,6 +1691,16 @@ impl BoardSession {
                         .map(|s| Nm(s.x_nm))
                         .filter(|n| n.0 > 0)
                         .unwrap_or(defaults.via_drill),
+                    diff_pair_width: b
+                        .diff_pair_track_width
+                        .map(|d| Nm(d.value_nm))
+                        .filter(|n| n.0 > 0)
+                        .unwrap_or(defaults.diff_pair_width),
+                    diff_pair_gap: b
+                        .diff_pair_gap
+                        .map(|d| Nm(d.value_nm))
+                        .filter(|n| n.0 > 0)
+                        .unwrap_or(defaults.diff_pair_gap),
                 },
             );
         }

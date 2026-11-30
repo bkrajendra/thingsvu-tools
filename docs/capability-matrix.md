@@ -47,6 +47,7 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 |---|---|---|---|
 | Needs | KiCad 11 (or the 10.99 nightly) `kicad-cli` | KiCad 11 PCB editor with the plugin button pressed | any `kicad-cli` (KiCad 10 or 11) |
 | Read the board (`pcb_info`, `pcb_list_*` including `pcb_list_drawings` and `detail: full` footprints, `pcb_get_footprint`, `pcb_rules`) | ipc | ipc | project_file (`kicad-sexpr`) |
+| Differential pairs (`pcb_diff_pairs`; `pcb_diff_pair_plan`, `pcb_length_match_plan`) | ipc | ipc | project_file (measuring only) |
 | Impedance (`pcb_impedance`) | ipc (stackup from KiCad) | ipc | project_file (stackup from the file; KiCad's default when it has none) |
 | Copper pockets (`pcb_connectivity`) | ipc, pours counted | ipc, pours counted | project_file, pads, tracks, and vias only |
 | DRC (`pcb_run_drc`) | kicad_cli on a snapshot | kicad_cli on a snapshot | kicad_cli on the file |

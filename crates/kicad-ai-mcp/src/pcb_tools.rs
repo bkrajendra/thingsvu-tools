@@ -823,6 +823,64 @@ pub struct PcbImpedanceArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct PcbDiffPairsArgs {
+    pub session_id: String,
+    /// Only these pairs (a base name like /USB_D, or either net); default every pair.
+    #[serde(default)]
+    pub pairs: Vec<String>,
+    /// The length mismatch allowed, mm (default 0.15).
+    #[serde(default)]
+    pub max_skew_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbDiffPairPlanArgs {
+    pub session_id: String,
+    /// The pair: a base name like /USB_D, or either net.
+    pub pair: String,
+    /// The pads the pair starts at, as [P pad, N pad], e.g. ["J1.2", "J1.3"].
+    pub start: Vec<String>,
+    /// The pads it ends at, as [P pad, N pad].
+    pub end: Vec<String>,
+    /// Points the centre line passes through between the two ends, mm (turns of 90° or less).
+    #[serde(default)]
+    pub waypoints: Vec<XyMm>,
+    /// The layer (default F.Cu). The pair stays on it.
+    #[serde(default)]
+    pub layer: Option<String>,
+    /// Track width and gap, mm (default the net class's diff pair width and gap).
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    #[serde(default)]
+    pub gap_mm: Option<f64>,
+    /// Lock the tracks, so an autoroute keeps them.
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbLengthMatchArgs {
+    pub session_id: String,
+    /// A pair to match its two sides (a base name or either net).
+    #[serde(default)]
+    pub pair: Option<String>,
+    /// Or one net, brought up to target_length_mm.
+    #[serde(default)]
+    pub net: Option<String>,
+    #[serde(default)]
+    pub target_length_mm: Option<f64>,
+    /// The tallest bump, mm (default 1.0).
+    #[serde(default)]
+    pub max_amplitude_mm: Option<f64>,
+    /// The length of each bump's top and gap, mm (default three track widths, at least 0.3).
+    #[serde(default)]
+    pub pitch_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TrackSelectArg {
     /// Only these nets.
     #[serde(default)]
@@ -2828,6 +2886,369 @@ Apply with pcb_apply_plan; the attributes are read back."
     }
 
     #[tool(
+        name = "pcb_diff_pairs",
+        description = "Measure the differential pairs on the board (nets whose names differ only in a final +/- or P/N, \nas KiCad pairs them): each side's routed length (vias counted as the board's thickness), the mismatch in mm and \nin ps (from the stackup), how much of the pair runs side by side and at what gap, against the net class's diff \npair width and gap and max_skew_mm (default 0.15). Findings say what is off and which tool fixes it \n(pcb_length_match_plan for the mismatch). Read only; file sessions too. KiCad's Specctra export carries no pair \ninformation, so Freerouting routes the two sides apart: route pairs with pcb_diff_pair_plan (locked), then \nautoroute the rest."
+    )]
+    pub async fn pcb_diff_pairs(&self, Parameters(args): Parameters<PcbDiffPairsArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            use kicad_domain::diff_pairs;
+            let data = board.read().await?;
+            let max_skew = args.max_skew_mm.unwrap_or(0.15);
+            if !(0.0..=100.0).contains(&max_skew) {
+                return Err(bad_arg("max_skew_mm is 0 to 100"));
+            }
+            let all = diff_pairs::find_pairs(&data.nets);
+            let pairs: Vec<diff_pairs::Pair> = if args.pairs.is_empty() {
+                all.clone()
+            } else {
+                args.pairs
+                    .iter()
+                    .map(|name| {
+                        diff_pairs::pair_named(&data.nets, name).ok_or_else(|| {
+                            bad_arg(format!(
+                                "no pair '{name}' (pairs: {})",
+                                all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?
+            };
+            let stackup = board.stackup().await?;
+            let classes = self.pair_classes(&board, &data.nets).await?;
+            let reports: Vec<diff_pairs::PairReport> = pairs
+                .iter()
+                .map(|p| {
+                    let (w, g) = classes(&p.p);
+                    let delay = stackup
+                        .geometry(&data.copper_layers.first().cloned().unwrap_or_else(|| "F.Cu".into()))
+                        .map_or(6.0, |geo| geo.line(w.0 as f64 / 1e6, None).delay_ps_per_mm);
+                    diff_pairs::measure(&data, p, w, g, stackup.thickness_mm(), delay, max_skew)
+                })
+                .collect();
+            let with_findings = reports.iter().filter(|r| !r.findings.is_empty()).count();
+            Ok::<_, ToolError>(serde_json::json!({
+                "pairs": reports,
+                "count": reports.len(),
+                "with_findings": with_findings,
+                "note": "Lengths are track centre lines (arcs end to end) plus the board's thickness per via; the skew uses the outer layer's delay. KiCad's DRC checks the pair gap and uncoupled length itself (diff_pair_gap_out_of_range, diff_pair_uncoupled_length_too_long).",
+            }))
+        }
+        .await;
+        match result {
+            Ok(body) => envelope::ok(&cid, body, board_provenance(&board), vec![]),
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_diff_pair_plan",
+        description = "Plan routing a differential pair together: from its start pads [P, N] to its end pads [P, N], two \ntracks offset from one centre line (through the waypoints given, turns of 90° or less, corners mitred) at the \nnet class's diff pair width and gap (or width_mm, gap_mm), with short fan-outs into the pads, on one layer. P keeps \nthe side its start pad is on; pads that swap sides between the ends are refused (the tracks would cross). Every \nsegment is checked for clearance against other nets as pcb_route_plan does. The plan gives both lengths and the \nmismatch. Needs a live KiCad 11 session. Apply with pcb_apply_plan (DRC before and after); match the lengths with \npcb_length_match_plan."
+    )]
+    pub async fn pcb_diff_pair_plan(&self, Parameters(args): Parameters<PcbDiffPairPlanArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            use kicad_domain::diff_pairs;
+            use kicad_domain::routing::{RouteEnd, RoutePoint, RouteRequest};
+            refuse_unless_live(&board)?;
+            let data = board.read().await?;
+            let pair = diff_pairs::pair_named(&data.nets, &args.pair)
+                .ok_or_else(|| bad_arg(format!("no pair '{}' (pcb_diff_pairs lists them)", args.pair)))?;
+            if args.start.len() != 2 || args.end.len() != 2 {
+                return Err(bad_arg(
+                    "start and end are each [P pad, N pad], like [\"J1.2\", \"J1.3\"]",
+                ));
+            }
+            let pad = |spec: &str, net: &str| -> Result<(String, String, kicad_domain::Point), ToolError> {
+                let (reference, number) = spec
+                    .split_once('.')
+                    .ok_or_else(|| bad_arg(format!("'{spec}' is REF.PAD, like J1.2")))?;
+                let f = data
+                    .footprints
+                    .iter()
+                    .find(|f| f.reference == reference)
+                    .ok_or_else(|| bad_arg(format!("no footprint {reference}")))?;
+                let p = f
+                    .pads
+                    .iter()
+                    .find(|p| p.number == number)
+                    .ok_or_else(|| bad_arg(format!("{reference} has no pad {number}")))?;
+                if p.net != net {
+                    return Err(bad_arg(format!(
+                        "{spec} is on {}, not {net}",
+                        if p.net.is_empty() { "no net" } else { &p.net }
+                    )));
+                }
+                Ok((reference.to_owned(), number.to_owned(), p.at))
+            };
+            let ps = pad(&args.start[0], &pair.p)?;
+            let ns = pad(&args.start[1], &pair.n)?;
+            let pe = pad(&args.end[0], &pair.p)?;
+            let ne = pad(&args.end[1], &pair.n)?;
+            let rules = board.routing_rules(&data.nets).await?;
+            let class = rules.of(&pair.p);
+            let width = match args.width_mm {
+                Some(w) => nm_arg("width_mm", w)?,
+                None => class.diff_pair_width,
+            };
+            let gap = match args.gap_mm {
+                Some(g) => nm_arg("gap_mm", g)?,
+                None => class.diff_pair_gap,
+            };
+            let layer = args.layer.clone().unwrap_or_else(|| "F.Cu".into());
+            if !data.copper_layers.contains(&layer) {
+                return Err(bad_arg(format!("{layer} is not a copper layer of this board")));
+            }
+            let waypoints = args
+                .waypoints
+                .iter()
+                .map(|w| point_arg(w.x_mm, w.y_mm))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (p_path, n_path) = diff_pairs::pair_paths(&diff_pairs::PairRoute {
+                p_start: ps.2,
+                n_start: ns.2,
+                p_end: pe.2,
+                n_end: ne.2,
+                waypoints,
+                width,
+                gap,
+            })?;
+            let request = |net: &str,
+                           path: &[kicad_domain::Point],
+                           s: &(String, String, kicad_domain::Point),
+                           e: &(String, String, kicad_domain::Point)| {
+                let last = path.len() - 1;
+                RouteRequest {
+                    net: Some(net.to_owned()),
+                    points: path
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| RoutePoint {
+                            at: if i == 0 {
+                                RouteEnd::Pad {
+                                    reference: s.0.clone(),
+                                    number: s.1.clone(),
+                                }
+                            } else if i == last {
+                                RouteEnd::Pad {
+                                    reference: e.0.clone(),
+                                    number: e.1.clone(),
+                                }
+                            } else {
+                                RouteEnd::At(*p)
+                            },
+                            layer: Some(layer.clone()),
+                        })
+                        .collect(),
+                    layer: Some(layer.clone()),
+                    width: Some(width),
+                    locked: args.locked,
+                }
+            };
+            let requests = [request(&pair.p, &p_path, &ps, &pe), request(&pair.n, &n_path, &ns, &ne)];
+            let (plan, summaries) = routing::plan_routes(&data, &rules, &requests)?;
+            let length = |path: &[kicad_domain::Point]| {
+                path.windows(2)
+                    .map(|w| ((w[1].x.0 - w[0].x.0) as f64).hypot((w[1].y.0 - w[0].y.0) as f64))
+                    .sum::<f64>()
+                    / 1e6
+            };
+            let (lp, ln) = (length(&p_path), length(&n_path));
+            let mut plan = plan;
+            if gap < class.clearance {
+                plan.warnings.push(format!(
+                    "the gap {:.3} mm is below the class clearance {:.3} mm",
+                    gap.to_mm(),
+                    class.clearance.to_mm()
+                ));
+            }
+            let extras = serde_json::json!({
+                "pair": pair,
+                "width_mm": width.to_mm(), "gap_mm": gap.to_mm(), "layer": layer,
+                "p_length_mm": (lp * 1000.0).round() / 1000.0,
+                "n_length_mm": (ln * 1000.0).round() / 1000.0,
+                "mismatch_mm": ((lp - ln) * 1000.0).round() / 1000.0,
+                "routes": summaries,
+            });
+            Ok::<_, ToolError>((plan, fingerprint(&data), extras))
+        }
+        .await;
+        match result {
+            Ok((plan, fp, extras)) => self.store_edit_plan_extras(&cid, &board, plan, fp, Some(extras)).await,
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_length_match_plan",
+        description = "Plan a meander (trombone) that lengthens a track: for a pair, on the shorter side until both are \nequally long; for one net, up to target_length_mm. The meander replaces the shorter net's longest straight run \nthat has room, its bumps on the side away from the partner, no taller than max_amplitude_mm (default 1.0), \npitch_mm apart, at the track's own width and layer; checked for clearance against other nets as pcb_route_plan \ndoes, the other side tried when one has no room. The plan gives the length before and after. Needs a live KiCad 11 \nsession. Apply with pcb_apply_plan (DRC before and after)."
+    )]
+    pub async fn pcb_length_match_plan(&self, Parameters(args): Parameters<PcbLengthMatchArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            use kicad_domain::board_edit::BoardOp;
+            use kicad_domain::diff_pairs;
+            use kicad_domain::routing::{RouteEnd, RoutePoint, RouteRequest};
+            refuse_unless_live(&board)?;
+            let data = board.read().await?;
+            let stackup = board.stackup().await?;
+            let via_mm = stackup.thickness_mm();
+            let net_length = |net: &str| {
+                data.tracks
+                    .iter()
+                    .filter(|t| t.net == net)
+                    .map(|t| ((t.end.x.0 - t.start.x.0) as f64).hypot((t.end.y.0 - t.start.y.0) as f64))
+                    .sum::<f64>()
+                    / 1e6
+                    + data.vias.iter().filter(|v| v.net == net).count() as f64 * via_mm
+            };
+            // Which net to lengthen, by how much, and its partner (whose side the bumps avoid).
+            let (net, extra_mm, partner, label) = match (&args.pair, &args.net, args.target_length_mm) {
+                (Some(name), None, None) => {
+                    let pair = diff_pairs::pair_named(&data.nets, name)
+                        .ok_or_else(|| bad_arg(format!("no pair '{name}' (pcb_diff_pairs lists them)")))?;
+                    let (lp, ln) = (net_length(&pair.p), net_length(&pair.n));
+                    if lp == 0.0 || ln == 0.0 {
+                        return Err(bad_arg(format!("{} is not routed on both sides", pair.name)));
+                    }
+                    let (short, long) = if lp < ln { (&pair.p, &pair.n) } else { (&pair.n, &pair.p) };
+                    ((*short).clone(), (lp - ln).abs(), Some((*long).clone()), pair.name.clone())
+                }
+                (None, Some(net), Some(target)) => {
+                    if !data.nets.contains(net) {
+                        return Err(bad_arg(format!("the board has no net '{net}'")));
+                    }
+                    let now = net_length(net);
+                    (net.clone(), target - now, None, net.clone())
+                }
+                _ => return Err(bad_arg("give pair, or net with target_length_mm")),
+            };
+            if extra_mm < 0.005 {
+                return Err(bad_arg(format!(
+                    "{label} needs no meander: the lengths already match (or the net is longer than the target)"
+                )));
+            }
+            let rules = board.routing_rules(&data.nets).await?;
+            let class = rules.of(&net);
+            let max_amp = args.max_amplitude_mm.unwrap_or(1.0);
+            if !(0.1..=10.0).contains(&max_amp) {
+                return Err(bad_arg("max_amplitude_mm is 0.1 to 10"));
+            }
+            // Straight runs of the net, longest first.
+            let mut runs: Vec<&kicad_domain::board::BoardTrack> = data.tracks.iter().filter(|t| t.net == net).collect();
+            runs.sort_by(|a, b| {
+                let l = |t: &kicad_domain::board::BoardTrack| ((t.end.x.0 - t.start.x.0) as f64).hypot((t.end.y.0 - t.start.y.0) as f64);
+                l(b).total_cmp(&l(a))
+            });
+            let mut tried = Vec::new();
+            for t in runs.iter().take(6) {
+                let pitch = match args.pitch_mm {
+                    Some(p) => p * 1e6,
+                    None => (3.0 * t.width.0 as f64).max(300_000.0),
+                };
+                // The partner's side of this run, so the bumps go the other way.
+                let toward_partner = partner.as_ref().and_then(|pn| {
+                    let mid = kicad_domain::Point::new(
+                        kicad_domain::Nm((t.start.x.0 + t.end.x.0) / 2),
+                        kicad_domain::Nm((t.start.y.0 + t.end.y.0) / 2),
+                    );
+                    data.tracks
+                        .iter()
+                        .filter(|o| &o.net == pn && o.layer == t.layer)
+                        .map(|o| o.start)
+                        .min_by_key(|q| ((q.x.0 - mid.x.0) as f64).hypot((q.y.0 - mid.y.0) as f64) as i64)
+                        .map(|q| {
+                            let (ux, uy) = ((t.end.x.0 - t.start.x.0) as f64, (t.end.y.0 - t.start.y.0) as f64);
+                            let (qx, qy) = ((q.x.0 - t.start.x.0) as f64, (q.y.0 - t.start.y.0) as f64);
+                            // Left of travel with y down is (uy, -ux): positive dot means left.
+                            if uy * qx - ux * qy > 0.0 { 1.0 } else { -1.0 }
+                        })
+                });
+                let sides: Vec<f64> = match toward_partner {
+                    Some(s) => vec![-s],
+                    None => vec![1.0, -1.0],
+                };
+                for side in sides {
+                    let Some((pts, amplitude)) = diff_pairs::meander(
+                        t.start,
+                        t.end,
+                        extra_mm * 1e6,
+                        max_amp * 1e6,
+                        pitch,
+                        1_000_000.0,
+                        side,
+                    ) else {
+                        tried.push(format!("the {:.1} mm run on {} is too short", ((t.end.x.0 - t.start.x.0) as f64).hypot((t.end.y.0 - t.start.y.0) as f64) / 1e6, t.layer));
+                        break;
+                    };
+                    let request = RouteRequest {
+                        net: Some(net.clone()),
+                        points: pts
+                            .iter()
+                            .map(|p| RoutePoint {
+                                at: RouteEnd::At(*p),
+                                layer: Some(t.layer.clone()),
+                            })
+                            .collect(),
+                        layer: Some(t.layer.clone()),
+                        width: Some(t.width),
+                        locked: t.locked,
+                    };
+                    match routing::plan_routes(&data, &rules, &[request]) {
+                        Ok((mut plan, _)) => {
+                            plan.operations.insert(
+                                0,
+                                BoardOp::RemoveTrack {
+                                    id: t.id.clone(),
+                                    net: net.clone(),
+                                    layer: t.layer.clone(),
+                                    start: t.start,
+                                    end: t.end,
+                                },
+                            );
+                            let before = net_length(&net);
+                            let extras = serde_json::json!({
+                                "net": net, "partner": partner, "layer": t.layer,
+                                "length_before_mm": (before * 1000.0).round() / 1000.0,
+                                "length_after_mm": ((before + extra_mm) * 1000.0).round() / 1000.0,
+                                "added_mm": (extra_mm * 1000.0).round() / 1000.0,
+                                "bumps": (pts.len() - 2) / 4,
+                                "amplitude_mm": (amplitude / 1e3).round() / 1e3,
+                                "pitch_mm": (pitch / 1e3).round() / 1e3,
+                                "replaces_track": t.id,
+                                "class_clearance_mm": class.clearance.to_mm(),
+                            });
+                            return Ok::<_, ToolError>((plan, fingerprint(&data), extras));
+                        }
+                        Err(e) => tried.push(format!("on {} to the {}: {}", t.layer, if side > 0.0 { "left" } else { "right" }, e.message)),
+                    }
+                }
+            }
+            Err(bad_arg(format!(
+                "no straight run of {net} has room for {extra_mm:.3} mm of meander ({}); raise max_amplitude_mm or make room",
+                tried.join("; ")
+            )))
+        }
+        .await;
+        match result {
+            Ok((plan, fp, extras)) => self.store_edit_plan_extras(&cid, &board, plan, fp, Some(extras)).await,
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
         name = "pcb_autoroute_plan",
         description = "Plan routing the board with Freerouting, the optional external autorouter \\n(only when configured: install.ps1 -WithFreerouting, or --freerouting <path>; the server never downloads it).\\nThe live board is exported as Specctra DSN (its net classes and rules go with it), routed in a separate \\nheadless process with a pass and time limit (default 20 passes, 120 s; no network calls), and the session \\nis summarized: per net the segments, vias, length, layers, and narrowest track, Freerouting's own unrouted \\nand violation counts, and the unlocked tracks and vias the import will replace (locked ones are kept). \\nA wire the router draws narrower than the board's minimum track width is widened to it (the plan says how many), \\nand vias that join fewer than two layers are removed after the import. Nothing changes. Apply with pcb_apply_plan: KiCad imports the session, and the board is read back and \\nchecked with DRC before and after; no footprint may move. \\nnets routes only those nets and exclude_nets leaves some alone (their tracks stay); keep_existing (default true) keeps every track and via already drawn and routes what is left, false rips up the unlocked ones of the nets it routes first (locked tracks always stay); net classes (pcb_rules_plan) give nets their widths; the time limit ends the router and everything it started. \\nThis is the tool for complex routing: multi-pad nets and anything that must find a way around parts. session_status says whether Freerouting is configured."
     )]
@@ -4503,6 +4924,52 @@ impl KicadAiServer {
                 "the change failed its checks and the rollback did not complete; see rollback".to_owned()
             }],
         )
+    }
+}
+
+impl KicadAiServer {
+    /// Each net's diff pair width and gap: from KiCad in a live session, from the project's net
+    /// classes (assignments, then patterns, then Default) in a file session.
+    async fn pair_classes(
+        &self,
+        board: &Arc<BoardSession>,
+        nets: &[String],
+    ) -> Result<Box<dyn Fn(&str) -> (kicad_domain::Nm, kicad_domain::Nm) + Send + Sync>, ToolError> {
+        if board.is_live() {
+            let rules = board.routing_rules(nets).await?;
+            return Ok(Box::new(move |net: &str| {
+                let r = rules.of(net);
+                (r.diff_pair_width, r.diff_pair_gap)
+            }));
+        }
+        let state = board.read_rules().await?;
+        let defaults = kicad_domain::routing::NetRules::default();
+        Ok(Box::new(move |net: &str| {
+            use kicad_domain::rules::ClassField;
+            let class = state
+                .assignments
+                .get(net)
+                .and_then(|c| c.first().cloned())
+                .or_else(|| {
+                    state
+                        .patterns
+                        .iter()
+                        .find(|(p, _)| kicad_domain::rules::glob_matches(p, net))
+                        .map(|(_, c)| c.clone())
+                })
+                .unwrap_or_else(|| "Default".to_owned());
+            let value = |f: ClassField, d: kicad_domain::Nm| {
+                state
+                    .class(&class)
+                    .and_then(|c| c.values.get(&f).copied())
+                    .or_else(|| state.class("Default").and_then(|c| c.values.get(&f).copied()))
+                    .unwrap_or(d)
+            };
+            (
+                value(ClassField::DiffPairWidth, defaults.diff_pair_width),
+                value(ClassField::DiffPairGap, defaults.diff_pair_gap),
+            )
+        }))
     }
 }
 

@@ -14,6 +14,7 @@ pub mod changes;
 pub mod circuit;
 pub mod connectivity;
 pub mod declutter;
+pub mod diff_pairs;
 pub mod edits;
 pub mod fab;
 pub mod footprint;
