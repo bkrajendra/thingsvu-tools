@@ -13,7 +13,7 @@ use kicad_domain::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 
 /// The files a project's checkpoints cover, by extension.
-pub const EXTENSIONS: [&str; 3] = ["kicad_pcb", "kicad_sch", "kicad_pro"];
+pub const EXTENSIONS: [&str; 4] = ["kicad_pcb", "kicad_sch", "kicad_pro", "kicad_dru"];
 
 /// A project: the folder and the name its files share.
 #[derive(Debug, Clone, PartialEq)]

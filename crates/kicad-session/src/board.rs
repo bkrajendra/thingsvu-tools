@@ -31,6 +31,7 @@ pub mod fills;
 mod reload;
 mod rules;
 pub mod silk;
+pub mod stackup;
 pub use edit::{BoardSnapshot, EditReport, RestoreReport, SessionImport};
 pub use rules::rules_from_project;
 

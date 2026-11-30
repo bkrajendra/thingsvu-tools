@@ -70,7 +70,113 @@ pub struct RulesState {
     pub mask: BTreeMap<MaskField, Nm>,
     /// Paste margin as a fraction of the pad (-0.1 is 10 % smaller).
     pub paste_ratio: Option<f64>,
+    /// Custom DRC rules (`.kicad_dru`), in order (Phase 19.3).
+    pub custom_rules: Vec<CustomRule>,
+    /// DRC check name (as DRC reports it, e.g. `silk_edge_clearance`) → error, warning, or ignore
+    /// (19.4).
+    pub severities: BTreeMap<String, String>,
+    /// Predefined track widths offered by the editor (19.4).
+    pub track_sizes: Vec<Nm>,
+    /// Predefined vias: (diameter, drill).
+    pub via_sizes: Vec<(Nm, Nm)>,
 }
+
+/// What a custom rule constrains, as KiCad's rule language names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    Clearance,
+    TrackWidth,
+    Length,
+    Skew,
+    DiffPairGap,
+    DiffPairUncoupled,
+    ViaCount,
+    ViaDiameter,
+    HoleSize,
+    HoleClearance,
+    EdgeClearance,
+    AnnularWidth,
+    ConnectionWidth,
+    SilkClearance,
+    CourtyardClearance,
+}
+
+impl ConstraintKind {
+    /// The keyword in a `.kicad_dru` file.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            ConstraintKind::Clearance => "clearance",
+            ConstraintKind::TrackWidth => "track_width",
+            ConstraintKind::Length => "length",
+            ConstraintKind::Skew => "skew",
+            ConstraintKind::DiffPairGap => "diff_pair_gap",
+            ConstraintKind::DiffPairUncoupled => "diff_pair_uncoupled",
+            ConstraintKind::ViaCount => "via_count",
+            ConstraintKind::ViaDiameter => "via_diameter",
+            ConstraintKind::HoleSize => "hole_size",
+            ConstraintKind::HoleClearance => "hole_clearance",
+            ConstraintKind::EdgeClearance => "edge_clearance",
+            ConstraintKind::AnnularWidth => "annular_width",
+            ConstraintKind::ConnectionWidth => "connection_width",
+            ConstraintKind::SilkClearance => "silk_clearance",
+            ConstraintKind::CourtyardClearance => "courtyard_clearance",
+        }
+    }
+
+    pub fn from_keyword(k: &str) -> Option<Self> {
+        ALL_KINDS.iter().copied().find(|c| c.keyword() == k)
+    }
+
+    /// A count (vias), not a length.
+    pub fn is_count(self) -> bool {
+        self == ConstraintKind::ViaCount
+    }
+}
+
+pub const ALL_KINDS: [ConstraintKind; 15] = [
+    ConstraintKind::Clearance,
+    ConstraintKind::TrackWidth,
+    ConstraintKind::Length,
+    ConstraintKind::Skew,
+    ConstraintKind::DiffPairGap,
+    ConstraintKind::DiffPairUncoupled,
+    ConstraintKind::ViaCount,
+    ConstraintKind::ViaDiameter,
+    ConstraintKind::HoleSize,
+    ConstraintKind::HoleClearance,
+    ConstraintKind::EdgeClearance,
+    ConstraintKind::AnnularWidth,
+    ConstraintKind::ConnectionWidth,
+    ConstraintKind::SilkClearance,
+    ConstraintKind::CourtyardClearance,
+];
+
+/// One constraint of a custom rule: lengths in nm, a via count as a plain number.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RuleConstraint {
+    pub kind: ConstraintKind,
+    pub min: Option<i64>,
+    pub opt: Option<i64>,
+    pub max: Option<i64>,
+}
+
+/// A custom DRC rule.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CustomRule {
+    pub name: String,
+    /// KiCad's rule expression, e.g. `A.NetClass == 'Power'`.
+    pub condition: String,
+    /// `outer`, `inner`, or a layer name; none for every layer.
+    pub layer: Option<String>,
+    pub constraints: Vec<RuleConstraint>,
+    /// error, warning, or ignore; none for the check's own severity.
+    pub severity: Option<String>,
+}
+
+/// The name prefix of rules the tools derive (Phase 20), so they can be found and replaced
+/// without touching the user's own.
+pub const DERIVED_PREFIX: &str = "thingsvu:";
 
 impl RulesState {
     pub fn class(&self, name: &str) -> Option<&ClassState> {
@@ -124,6 +230,24 @@ pub enum RuleOp {
     PasteRatioSet {
         value: f64,
     },
+    /// A custom rule added, or put in place of the one of the same name.
+    CustomRuleSet {
+        rule: CustomRule,
+    },
+    CustomRuleRemove {
+        name: String,
+    },
+    SeveritySet {
+        check: String,
+        severity: String,
+    },
+    TrackSizeAdd {
+        width: Nm,
+    },
+    ViaSizeAdd {
+        diameter: Nm,
+        drill: Nm,
+    },
 }
 
 /// A change and the value it replaces, for the person reading the plan.
@@ -160,6 +284,11 @@ pub struct RulesRequest {
     pub minimums: BTreeMap<MinField, Nm>,
     pub mask: BTreeMap<MaskField, Nm>,
     pub paste_ratio: Option<f64>,
+    pub custom_rules: Vec<CustomRule>,
+    pub remove_custom_rules: Vec<String>,
+    pub severities: BTreeMap<String, String>,
+    pub track_sizes: Vec<Nm>,
+    pub via_sizes: Vec<(Nm, Nm)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -249,7 +378,74 @@ pub fn apply_op(state: &mut RulesState, op: &RuleOp) {
             state.mask.insert(*field, *value);
         }
         RuleOp::PasteRatioSet { value } => state.paste_ratio = Some(*value),
+        RuleOp::CustomRuleSet { rule } => match state.custom_rules.iter_mut().find(|r| r.name == rule.name) {
+            Some(r) => *r = rule.clone(),
+            None => state.custom_rules.push(rule.clone()),
+        },
+        RuleOp::CustomRuleRemove { name } => state.custom_rules.retain(|r| &r.name != name),
+        RuleOp::SeveritySet { check, severity } => {
+            state.severities.insert(check.clone(), severity.clone());
+        }
+        RuleOp::TrackSizeAdd { width } => {
+            if !state.track_sizes.contains(width) {
+                state.track_sizes.push(*width);
+            }
+        }
+        RuleOp::ViaSizeAdd { diameter, drill } => {
+            if !state.via_sizes.contains(&(*diameter, *drill)) {
+                state.via_sizes.push((*diameter, *drill));
+            }
+        }
     }
+}
+
+/// Checks a custom rule before it is planned: a name, a condition, at least one constraint with a
+/// value, plausible numbers, and a known severity.
+fn check_custom_rule(r: &CustomRule) -> Result<(), ToolError> {
+    if r.name.trim().is_empty() || r.name.len() > 100 || r.name.contains(['"', '\n']) {
+        return Err(bad(
+            "a custom rule's name is 1 to 100 characters without quotes or line breaks",
+        ));
+    }
+    if r.condition.contains('"') || r.condition.contains('\n') {
+        return Err(bad(format!(
+            "rule {}: write strings in the condition with single quotes (A.NetClass == 'Power')",
+            r.name
+        )));
+    }
+    if r.constraints.is_empty() {
+        return Err(bad(format!("rule {} has no constraint", r.name)));
+    }
+    for c in &r.constraints {
+        if c.min.is_none() && c.opt.is_none() && c.max.is_none() {
+            return Err(bad(format!(
+                "rule {}: {} needs a min, opt, or max",
+                r.name,
+                c.kind.keyword()
+            )));
+        }
+        for v in [c.min, c.opt, c.max].into_iter().flatten() {
+            let limit = if c.kind.is_count() { 1000 } else { 1_000_000_000 };
+            if v < 0 || v > limit {
+                return Err(bad(format!(
+                    "rule {}: {} {v} is out of range",
+                    r.name,
+                    c.kind.keyword()
+                )));
+            }
+        }
+        if let (Some(a), Some(b)) = (c.min, c.max) {
+            if a > b {
+                return Err(bad(format!("rule {}: {} min is above max", r.name, c.kind.keyword())));
+            }
+        }
+    }
+    if let Some(s) = &r.severity {
+        if !["error", "warning", "ignore"].contains(&s.as_str()) {
+            return Err(bad(format!("rule {}: severity is error, warning, or ignore", r.name)));
+        }
+    }
+    Ok(())
 }
 
 /// Plans `request` against the rules as they are. `nets` are the board's net names.
@@ -260,10 +456,16 @@ pub fn plan_rules(current: &RulesState, nets: &[String], request: &RulesRequest)
         && request.unassign.is_empty()
         && request.minimums.is_empty()
         && request.mask.is_empty()
-        && request.paste_ratio.is_none();
+        && request.paste_ratio.is_none()
+        && request.custom_rules.is_empty()
+        && request.remove_custom_rules.is_empty()
+        && request.severities.is_empty()
+        && request.track_sizes.is_empty()
+        && request.via_sizes.is_empty();
     if nothing {
         return Err(bad(
-            "name a change: net_classes, remove_net_classes, assign, unassign, minimums, or mask_paste (pcb_rules shows the current rules)",
+            "name a change: net_classes, remove_net_classes, assign, unassign, minimums, mask_paste, custom_rules, \
+             remove_custom_rules, severities, track_sizes, or via_sizes (pcb_rules shows the current rules)",
         ));
     }
     let mut state = current.clone();
@@ -491,6 +693,79 @@ pub fn plan_rules(current: &RulesState, nets: &[String], request: &RulesRequest)
         }
     }
 
+    // Custom rules, severities, and sizes (Phase 19.3, 19.4).
+    for name in &request.remove_custom_rules {
+        if !state.custom_rules.iter().any(|r| &r.name == name) {
+            return Err(bad(format!("there is no custom rule named {name}")));
+        }
+        push(
+            &mut state,
+            RuleOp::CustomRuleRemove { name: name.clone() },
+            Some(name.clone()),
+        );
+    }
+    for rule in &request.custom_rules {
+        check_custom_rule(rule)?;
+        let from = state
+            .custom_rules
+            .iter()
+            .find(|r| r.name == rule.name)
+            .map(|r| format!("{} ({} constraint(s))", r.condition, r.constraints.len()));
+        if state.custom_rules.iter().any(|r| r == rule) {
+            warnings.push(format!("rule {} is already exactly this", rule.name));
+            continue;
+        }
+        push(&mut state, RuleOp::CustomRuleSet { rule: rule.clone() }, from);
+    }
+    for (check, severity) in &request.severities {
+        if !["error", "warning", "ignore"].contains(&severity.as_str()) {
+            return Err(bad(format!("{check}: severity is error, warning, or ignore")));
+        }
+        if check.is_empty()
+            || !check
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+        {
+            return Err(bad(format!(
+                "'{check}' is not a DRC check name (as DRC reports it, e.g. silk_edge_clearance)"
+            )));
+        }
+        let from = state.severities.get(check).cloned();
+        if from.as_deref() == Some(severity.as_str()) {
+            continue;
+        }
+        push(
+            &mut state,
+            RuleOp::SeveritySet {
+                check: check.clone(),
+                severity: severity.clone(),
+            },
+            from,
+        );
+    }
+    for w in &request.track_sizes {
+        check_size("a predefined track width", *w, false)?;
+        if !state.track_sizes.contains(w) {
+            push(&mut state, RuleOp::TrackSizeAdd { width: *w }, None);
+        }
+    }
+    for (d, h) in &request.via_sizes {
+        check_size("a via diameter", *d, false)?;
+        check_size("a via drill", *h, false)?;
+        if h >= d {
+            return Err(bad("a via's drill must be smaller than its diameter"));
+        }
+        if !state.via_sizes.contains(&(*d, *h)) {
+            push(
+                &mut state,
+                RuleOp::ViaSizeAdd {
+                    diameter: *d,
+                    drill: *h,
+                },
+                None,
+            );
+        }
+    }
     if changes.is_empty() {
         return Err(bad("the rules are already as asked; nothing to change"));
     }
@@ -638,6 +913,46 @@ pub fn verify_rules(plan: &RulesPlan, after: &RulesState) -> Vec<String> {
                     problems.push(format!(
                         "the paste margin ratio reads back as {:?}, not {value}",
                         after.paste_ratio
+                    ));
+                }
+            }
+            RuleOp::CustomRuleSet { rule } => match after.custom_rules.iter().find(|r| r.name == rule.name) {
+                // KiCad's API does not echo a rule's layer (19.0), so the layer is not compared.
+                Some(r) if r.condition == rule.condition && r.constraints == rule.constraints => {}
+                Some(r) => problems.push(format!(
+                    "rule {} reads back as {} with {:?}",
+                    rule.name, r.condition, r.constraints
+                )),
+                None => problems.push(format!("rule {} is not there after applying", rule.name)),
+            },
+            RuleOp::CustomRuleRemove { name } => {
+                if after.custom_rules.iter().any(|r| &r.name == name) {
+                    problems.push(format!("rule {name} is still there"));
+                }
+            }
+            RuleOp::SeveritySet { check, severity } => {
+                if after.severities.get(check) != Some(severity) {
+                    problems.push(format!(
+                        "{check} reads back as {:?}, not {severity}",
+                        after.severities.get(check)
+                    ));
+                }
+            }
+            RuleOp::TrackSizeAdd { width } => {
+                if !after.track_sizes.iter().any(|w| near(*w, *width)) {
+                    problems.push(format!("the track width {} is not among the sizes", mm_text(*width)));
+                }
+            }
+            RuleOp::ViaSizeAdd { diameter, drill } => {
+                if !after
+                    .via_sizes
+                    .iter()
+                    .any(|(d, h)| near(*d, *diameter) && near(*h, *drill))
+                {
+                    problems.push(format!(
+                        "the via {} / {} is not among the sizes",
+                        mm_text(*diameter),
+                        mm_text(*drill)
                     ));
                 }
             }

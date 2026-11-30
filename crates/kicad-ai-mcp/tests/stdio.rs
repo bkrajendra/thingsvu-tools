@@ -155,6 +155,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_save",
             "pcb_silk_plan",
             "pcb_silk_tidy_plan",
+            "pcb_stackup_plan",
             "pcb_stitch_plan",
             "pcb_track_edit_plan",
             "pcb_update_from_schematic_plan",
@@ -7970,4 +7971,146 @@ async fn live_parts_imported_into_the_project_library() {
     assert!(review.to_string().contains("PLACEHOLDER_3D_MODEL"), "{review}");
     mcp.call("pcb_close", json!({ "session_id": bid, "discard_unsaved": true }))
         .await;
+}
+
+/// Phase 19.1 to 19.5: the regulator board's stackup, layer count, custom rules, a severity, and
+/// predefined sizes written from plans and read back, live (headless) and in a file session.
+#[tokio::test]
+async fn live_board_setup_from_plans() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("setup-{n}-{}", std::process::id());
+    let apply = |id: &Value, plan: &Value, k: String| json!({ "session_id": id, "plan_id": plan["result"]["plan_id"], "confirm": true, "idempotency_key": k });
+
+    // Headless: two layers to four with a 1.6 mm stackup.
+    let pcb = board_fixture("setup-live", false);
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let plan = mcp
+        .call(
+            "pcb_stackup_plan",
+            json!({ "session_id": id, "preset": "four_layer_1_6", "finish": "ENIG", "target_thickness_mm": 1.6 }),
+        )
+        .await;
+    println!(
+        "SETUP stackup plan changes {} widths {}",
+        plan["result"]["changes"], plan["result"]["width_50_ohm_mm"]
+    );
+    assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+    let applied = mcp.call("pcb_apply_plan", apply(&id, &plan, key("stackup"))).await;
+    println!("SETUP stackup applied {}", applied["result"]);
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["copper_layers"]["after"], 4, "{applied}");
+    assert!(applied["result"]["checkpoint"].is_object(), "{applied}");
+    let text = std::fs::read_to_string(&pcb).unwrap();
+    assert!(text.contains("\"In2.Cu\"") && text.contains("0.2104") && text.contains("ENIG"));
+    let again = mcp
+        .call(
+            "pcb_stackup_plan",
+            json!({ "session_id": id, "preset": "four_layer_1_6", "finish": "ENIG" }),
+        )
+        .await;
+    assert_eq!(again["result"]["can_apply"], false, "nothing left to change: {again}");
+
+    // Custom rules: a condition KiCad cannot parse is refused, then a length rule DRC reports.
+    let bad = mcp
+        .call(
+            "pcb_rules_plan",
+            json!({ "session_id": id, "custom_rules": [{ "name": "thingsvu:bad", "condition": "A.NetClas ==",
+                    "constraints": [{ "kind": "length", "max": 1 }] }] }),
+        )
+        .await;
+    let refused = mcp.call("pcb_apply_plan", apply(&id, &bad, key("bad"))).await;
+    println!("SETUP bad rule {}", refused["error"]["message"]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    let plan = mcp
+        .call(
+            "pcb_rules_plan",
+            json!({ "session_id": id,
+                    "custom_rules": [{ "name": "thingsvu:short", "condition": "A.NetClass == 'Default'",
+                                       "constraints": [{ "kind": "length", "max": 0.5 }] },
+                                     { "name": "thingsvu:tiny_holes", "condition": "A.Type == 'Pad'",
+                                       "constraints": [{ "kind": "hole_size", "max": 0.1 }] },
+                                     { "name": "thingsvu:outer_width", "condition": "A.Type == 'Track'", "layer": "outer",
+                                       "constraints": [{ "kind": "track_width", "min": 0.15 }] }],
+                    "severities": { "silk_edge_clearance": "ignore" },
+                    "track_sizes_mm": [0.8], "via_sizes": [{ "diameter_mm": 0.8, "drill_mm": 0.4 }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = mcp.call("pcb_apply_plan", apply(&id, &plan, key("rules"))).await;
+    println!(
+        "SETUP rules applied verified {} problems {}",
+        applied["result"]["verified"], applied["result"]["problems"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let rules = mcp.call("pcb_rules", json!({ "session_id": id })).await;
+    println!(
+        "SETUP rules read {} {} {}",
+        rules["result"]["custom_rules"],
+        rules["result"]["severities"]["silk_edge_clearance"],
+        rules["result"]["track_sizes_mm"]
+    );
+    assert_eq!(rules["result"]["custom_rules"].as_array().unwrap().len(), 3, "{rules}");
+    assert_eq!(rules["result"]["severities"]["silk_edge_clearance"], "ignore");
+    let drc = mcp.call("pcb_run_drc", json!({ "session_id": id })).await;
+    println!("SETUP DRC by type {}", drc["result"]["by_type"]);
+    assert!(
+        drc["result"]["by_type"].to_string().contains("drill_out_of_range"),
+        "the hole size rule fires: {drc}"
+    );
+    mcp.call("pcb_save", json!({ "session_id": id })).await;
+    mcp.call("pcb_close", json!({ "session_id": id })).await;
+    let dru = std::fs::read_to_string(pcb.with_extension("kicad_dru")).unwrap();
+    assert!(dru.contains("thingsvu:short") && dru.contains("(layer outer)"), "{dru}");
+
+    // A file session: stackup values (not the layer count) and a custom rule.
+    let pcb = board_fixture("setup-file", false);
+    // The project file the file provider's rules live in: written by a headless save.
+    let h = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    mcp.call("pcb_save", json!({ "session_id": h["result"]["session_id"] }))
+        .await;
+    mcp.call("pcb_close", json!({ "session_id": h["result"]["session_id"] }))
+        .await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let refused = mcp
+        .call("pcb_stackup_plan", json!({ "session_id": id, "copper_layers": 4 }))
+        .await;
+    let refused = mcp
+        .call("pcb_apply_plan", apply(&id, &refused, key("file-layers")))
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    let plan = mcp
+        .call(
+            "pcb_stackup_plan",
+            json!({ "session_id": id, "dielectrics": [{ "index": 0, "thickness_mm": 0.8, "epsilon_r": 4.3 }], "finish": "HAL lead-free" }),
+        )
+        .await;
+    let applied = mcp.call("pcb_apply_plan", apply(&id, &plan, key("file-stackup"))).await;
+    println!("SETUP file stackup {}", applied["result"]["stackup"]);
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let plan = mcp
+        .call(
+            "pcb_rules_plan",
+            json!({ "session_id": id, "custom_rules": [{ "name": "thingsvu:clear", "condition": "A.NetClass == 'Default'",
+                    "constraints": [{ "kind": "clearance", "min": 0.2 }] }], "severities": { "silk_overlap": "warning" } }),
+        )
+        .await;
+    let applied = mcp.call("pcb_apply_plan", apply(&id, &plan, key("file-rules"))).await;
+    assert_eq!(applied["result"]["verified"], true, "{plan} {applied}");
+    assert!(std::fs::read_to_string(pcb.with_extension("kicad_dru"))
+        .unwrap()
+        .contains("thingsvu:clear"));
+    mcp.call("pcb_close", json!({ "session_id": id })).await;
 }

@@ -456,6 +456,8 @@ pub enum PendingWork {
     Autoroute(PendingSession),
     /// Changes to the design rules (14.3).
     Rules(Box<rules::RulesPlan>),
+    /// A new stackup (19.2).
+    Stackup(Box<kicad_domain::stackup_edit::StackupTarget>),
 }
 
 /// A board plan waiting to be applied.
@@ -464,6 +466,69 @@ pub struct PendingUpdate {
     pub fingerprint: String,
     pub applied_with: Option<String>,
     pub work: PendingWork,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StackupPresetArg {
+    /// KiCad's default: 1 oz copper on a 1.51 mm FR-4 core.
+    #[serde(rename = "two_layer_1_6")]
+    TwoLayer1_6,
+    /// 1 oz outer, 0.5 oz inner, two 0.21 mm 7628 prepregs around a 1.065 mm core.
+    #[serde(rename = "four_layer_1_6")]
+    FourLayer1_6,
+    /// 1 oz outer, 0.5 oz inner, 0.1 mm prepregs and two cores.
+    #[serde(rename = "six_layer_1_6")]
+    SixLayer1_6,
+}
+
+impl From<StackupPresetArg> for kicad_domain::stackup_edit::Preset {
+    fn from(p: StackupPresetArg) -> Self {
+        match p {
+            StackupPresetArg::TwoLayer1_6 => Self::TwoLayer1_6,
+            StackupPresetArg::FourLayer1_6 => Self::FourLayer1_6,
+            StackupPresetArg::SixLayer1_6 => Self::SixLayer1_6,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DielectricArgs {
+    /// Which dielectric, counted from 0 at the top (between F.Cu and the next copper).
+    pub index: usize,
+    #[serde(default)]
+    pub thickness_mm: Option<f64>,
+    #[serde(default)]
+    pub epsilon_r: Option<f64>,
+    #[serde(default)]
+    pub loss_tangent: Option<f64>,
+    #[serde(default)]
+    pub material: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbStackupArgs {
+    pub session_id: String,
+    /// Start from a preset instead of the board's stackup.
+    #[serde(default)]
+    pub preset: Option<StackupPresetArg>,
+    /// The number of copper layers (even, 2 to 32).
+    #[serde(default)]
+    pub copper_layers: Option<usize>,
+    #[serde(default)]
+    pub outer_copper_oz: Option<f64>,
+    #[serde(default)]
+    pub inner_copper_oz: Option<f64>,
+    #[serde(default)]
+    pub dielectrics: Vec<DielectricArgs>,
+    /// The copper finish, e.g. ENIG, HAL SnPb, HAL lead-free, Immersion tin, OSP.
+    #[serde(default)]
+    pub finish: Option<String>,
+    /// The finished board thickness to check the layers against.
+    #[serde(default)]
+    pub target_thickness_mm: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1035,6 +1100,61 @@ pub struct PcbRulesPlanArgs {
     /// Solder mask and paste margins (live sessions only).
     #[serde(default)]
     pub mask_paste: Option<MaskPasteArg>,
+    /// Custom DRC rules (.kicad_dru), added or put in place of the rule of the same name.
+    #[serde(default)]
+    pub custom_rules: Vec<CustomRuleArg>,
+    /// Names of custom rules to remove.
+    #[serde(default)]
+    pub remove_custom_rules: Vec<String>,
+    /// DRC check (as DRC reports it, e.g. silk_edge_clearance) → error, warning, or ignore.
+    #[serde(default)]
+    pub severities: BTreeMap<String, String>,
+    /// Predefined track widths to offer in the editor, in mm.
+    #[serde(default)]
+    pub track_sizes_mm: Vec<f64>,
+    /// Predefined vias to offer in the editor.
+    #[serde(default)]
+    pub via_sizes: Vec<ViaSizeArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustomRuleArg {
+    /// The rule's name; rules the tools derive start with `thingsvu:`.
+    pub name: String,
+    /// KiCad's rule condition, strings in single quotes, e.g. `A.NetClass == 'Power'` or
+    /// `A.NetName == '/USB_D+'`. KiCad checks it; one it cannot parse is refused.
+    pub condition: String,
+    /// `outer`, `inner`, or a layer name such as `F.Cu`; default every layer.
+    #[serde(default)]
+    pub layer: Option<String>,
+    pub constraints: Vec<RuleConstraintArg>,
+    /// error, warning, or ignore; default the check's own severity.
+    #[serde(default)]
+    pub severity: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuleConstraintArg {
+    /// clearance, track_width, length, skew, diff_pair_gap, diff_pair_uncoupled, via_count,
+    /// via_diameter, hole_size, hole_clearance, edge_clearance, annular_width, connection_width,
+    /// silk_clearance, or courtyard_clearance.
+    pub kind: String,
+    /// In mm (a via_count is a plain number).
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub opt: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViaSizeArg {
+    pub diameter_mm: f64,
+    pub drill_mm: f64,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2315,6 +2435,16 @@ Apply with pcb_apply_plan; the attributes are read back."
                     "assignments": state.assignments,
                     "patterns": state.patterns.iter().map(|(p, k)| serde_json::json!({ "pattern": p, "class": k })).collect::<Vec<_>>(),
                     "minimums_mm": state.minimums.iter().map(|(f, v)| (rules::min_name(*f).replace(' ', "_"), mm(v.0))).collect::<BTreeMap<_, _>>(),
+                    "custom_rules": state.custom_rules.iter().map(|r| serde_json::json!({
+                        "name": r.name, "condition": r.condition, "layer": r.layer, "severity": r.severity,
+                        "constraints": r.constraints.iter().map(|c| {
+                            let v = |x: Option<i64>| x.map(|x| if c.kind.is_count() { serde_json::json!(x) } else { serde_json::json!(mm(x)) });
+                            serde_json::json!({ "kind": c.kind.keyword(), "min": v(c.min), "opt": v(c.opt), "max": v(c.max) })
+                        }).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                    "severities": state.severities,
+                    "track_sizes_mm": state.track_sizes.iter().map(|w| mm(w.0)).collect::<Vec<_>>(),
+                    "via_sizes_mm": state.via_sizes.iter().map(|(d, h)| serde_json::json!({ "diameter": mm(d.0), "drill": mm(h.0) })).collect::<Vec<_>>(),
                     "mask_paste_mm": if board.is_file_session() { serde_json::Value::Null } else {
                         serde_json::json!({
                             "values": state.mask.iter().map(|(f, v)| (rules::mask_name(*f).replace(' ', "_"), mm(v.0))).collect::<BTreeMap<_, _>>(),
@@ -2333,7 +2463,7 @@ Apply with pcb_apply_plan; the attributes are read back."
 
     #[tool(
         name = "pcb_rules_plan",
-        description = "Plan changes to the design rules: net_classes (create or change values: clearance_mm, track_width_mm, \\nvia_diameter_mm, via_drill_mm, diff_pair_width_mm, diff_pair_gap_mm, priority), remove_net_classes, \\nassign (a net or a wildcard pattern to a class), unassign, minimums (clearance, track width, via size \\nand ring, hole sizes, copper to edge), and mask_paste (solder mask and paste margins). The plan lists \\neach change with the value it replaces, and warns when a class is below a board minimum (DRC would flag \\nevery track made with it). Apply with pcb_apply_plan: in a live session the rules change in the open \\nboard (pcb_save writes them to the project); with no editor, a file session edits only these keys of \\nthe .kicad_pro file after kicad-cli has accepted a copy, and keeps a .thingsvu-bak copy. Rules are \\nread back; DRC before and after is reported, not judged. Mask and paste margins need a live session."
+        description = "Plan changes to the design rules. Custom DRC rules (custom_rules: a name, a KiCad condition such as A.NetClass == 'Power', an optional layer, constraints such as track_width, length, skew, diff_pair_gap, via_count with min/opt/max in mm; remove_custom_rules), DRC severities (severities: check name to error, warning, or ignore), and the editor's predefined sizes (track_sizes_mm, via_sizes) are written over the API live and into .kicad_dru and .kicad_pro in a file session; KiCad checks every condition. Also: net_classes (create or change values: clearance_mm, track_width_mm, \\nvia_diameter_mm, via_drill_mm, diff_pair_width_mm, diff_pair_gap_mm, priority), remove_net_classes, \\nassign (a net or a wildcard pattern to a class), unassign, minimums (clearance, track width, via size \\nand ring, hole sizes, copper to edge), and mask_paste (solder mask and paste margins). The plan lists \\neach change with the value it replaces, and warns when a class is below a board minimum (DRC would flag \\nevery track made with it). Apply with pcb_apply_plan: in a live session the rules change in the open \\nboard (pcb_save writes them to the project); with no editor, a file session edits only these keys of \\nthe .kicad_pro file after kicad-cli has accepted a copy, and keeps a .thingsvu-bak copy. Rules are \\nread back; DRC before and after is reported, not judged. Mask and paste margins need a live session."
     )]
     pub async fn pcb_rules_plan(&self, Parameters(args): Parameters<PcbRulesPlanArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -2378,6 +2508,90 @@ Apply with pcb_apply_plan; the attributes are read back."
                     },
                 );
                 envelope::ok(&cid, body, board_provenance(&board), warnings)
+            }
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_stackup_plan",
+        description = "Plan the board's physical stackup: a preset (two_layer_1_6, four_layer_1_6, six_layer_1_6; nominal \
+builds, check them against your fab's), the number of copper layers (an even number; new inner layers get a \
+generic build), copper weights (outer_copper_oz, inner_copper_oz), dielectrics by index from the top (thickness_mm, \
+epsilon_r, loss_tangent, material), the finish, and a target thickness to check against. The plan lists each \
+layer's change, the checks (symmetry, total thickness, plausible values), and the 50 ohm track width on each \
+layer before and after (net classes sized for impedance need a new look after a change). Applying (pcb_apply_plan) \
+takes a checkpoint, changes the layer count over the API, writes the stackup into the board file (KiCad 11's API \
+cannot write it), and reloads the board: a live board must be saved first; copper layers that go away must be \
+empty; the KiCad editor's board is refused (use Board Setup there). A file session can change values but not the \
+layer count. The stackup is read back and compared."
+    )]
+    pub async fn pcb_stackup_plan(&self, Parameters(args): Parameters<PcbStackupArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            let current = board.stackup().await?;
+            let finish = board.finish().await?;
+            let request = kicad_domain::stackup_edit::StackupRequest {
+                preset: args.preset.map(Into::into),
+                copper_layers: args.copper_layers,
+                outer_copper_oz: args.outer_copper_oz,
+                inner_copper_oz: args.inner_copper_oz,
+                dielectrics: args
+                    .dielectrics
+                    .iter()
+                    .map(|d| kicad_domain::stackup_edit::DielectricChange {
+                        index: d.index,
+                        thickness_mm: d.thickness_mm,
+                        epsilon_r: d.epsilon_r,
+                        loss_tangent: d.loss_tangent,
+                        material: d.material.clone(),
+                    })
+                    .collect(),
+                finish: args.finish.clone(),
+                target_thickness_mm: args.target_thickness_mm,
+            };
+            let (target, changes, findings) =
+                kicad_domain::stackup_edit::plan_stackup(&current, finish.as_deref(), &request);
+            Ok::<_, ToolError>((current, target, changes, findings))
+        }
+        .await;
+        match result {
+            Ok((current, target, changes, findings)) => {
+                let can_apply = !kicad_domain::validation::has_errors(&findings) && !changes.is_empty();
+                let plan_id = self.next_pcb_plan_id();
+                let body = serde_json::json!({
+                    "plan_id": plan_id,
+                    "kind": "stackup",
+                    "can_apply": can_apply,
+                    "changes": changes,
+                    "findings": findings,
+                    "stackup": target.stackup,
+                    "finish": target.finish,
+                    "thickness_mm": kicad_domain::impedance::um(target.stackup.thickness_mm()),
+                    "width_50_ohm_mm": {
+                        "before": kicad_domain::stackup_edit::widths_50_ohm(&current),
+                        "after": kicad_domain::stackup_edit::widths_50_ohm(&target.stackup),
+                    },
+                    "note": if changes.is_empty() { "the stackup is already this; nothing to apply" } else {
+                        "Nothing has changed. Apply with pcb_apply_plan after the user confirms; a checkpoint is taken first."
+                    },
+                });
+                if can_apply {
+                    self.state.pending_updates.lock().await.insert(
+                        plan_id,
+                        PendingUpdate {
+                            session_id: board.id().to_owned(),
+                            fingerprint: stackup_fingerprint(&current),
+                            applied_with: None,
+                            work: PendingWork::Stackup(Box::new(target)),
+                        },
+                    );
+                }
+                envelope::ok(&cid, body, board_provenance(&board), vec![])
             }
             Err(e) => envelope::error(&cid, &e),
         }
@@ -3576,8 +3790,13 @@ Apply with pcb_apply_plan; the attributes are read back."
                 drop(pending);
                 return self.apply_rules_plan(&cid, &board, &args, &fp, &rules_plan).await;
             }
+            if let PendingWork::Stackup(target) = &plan.work {
+                let (fp, target) = (plan.fingerprint.clone(), target.clone());
+                drop(pending);
+                return self.apply_stackup_plan(&cid, &board, &args, &fp, &target).await;
+            }
             let work = match &plan.work {
-                PendingWork::Rules(_) => unreachable!("handled above"),
+                PendingWork::Rules(_) | PendingWork::Stackup(_) => unreachable!("handled above"),
                 PendingWork::Update { netlist, schematic } => Err((netlist.clone(), schematic.clone())),
                 PendingWork::Edit(edit) => Ok(Ok(edit.clone())),
                 PendingWork::Autoroute(s) => Ok(Err((s.ses.clone(), s.dir.clone(), s.nets.clone()))),
@@ -3776,6 +3995,64 @@ impl KicadAiServer {
 
 impl KicadAiServer {
     /// Applies changes to the design rules, reads them back, and reports DRC before and after.
+    async fn apply_stackup_plan(
+        &self,
+        cid: &str,
+        board: &Arc<BoardSession>,
+        args: &PcbApplyArgs,
+        fp: &str,
+        target: &kicad_domain::stackup_edit::StackupTarget,
+    ) -> CallToolResult {
+        let result = async {
+            if stackup_fingerprint(&board.stackup().await?) != fp {
+                return Err(ToolError::new(
+                    ErrorCode::StalePlan,
+                    "the stackup changed since the plan was made; make a new plan",
+                ));
+            }
+            // The way back: the stackup apply saves and reloads the board.
+            let checkpoint = if args.checkpoint.is_none() {
+                Some(self.checkpoint_before_apply(board, "before the stackup change").await?)
+            } else {
+                None
+            };
+            let drc_before = self.run_drc(cid, board, false, true).await.ok();
+            let report = board.apply_stackup(target).await?;
+            let drc_after = self.run_drc(cid, board, false, true).await.ok();
+            Ok::<_, ToolError>((report, checkpoint, drc_before, drc_after))
+        }
+        .await;
+        let (report, checkpoint, drc_before, drc_after) = match result {
+            Ok(r) => r,
+            Err(e) => return envelope::error(cid, &e),
+        };
+        if let Some(p) = self.state.pending_updates.lock().await.get_mut(&args.plan_id) {
+            p.applied_with = Some(args.idempotency_key.clone());
+        }
+        let drc = match (&drc_before, &drc_after) {
+            (Some(b), Some(a)) => Some(drc_comparison(b, a)),
+            _ => None,
+        };
+        let verified = report.problems.is_empty();
+        envelope::ok(
+            cid,
+            serde_json::json!({
+                "verified": verified,
+                "problems": report.problems,
+                "copper_layers": { "before": report.copper_layers_before, "after": report.copper_layers_after },
+                "stackup": report.read_back,
+                "width_50_ohm_mm": kicad_domain::stackup_edit::widths_50_ohm(&report.read_back),
+                "saved": report.saved,
+                "backup_path": report.backup_path,
+                "checkpoint": checkpoint,
+                "drc": drc,
+                "note": "net classes sized for an impedance should be checked again (pcb_impedance)",
+            }),
+            board_provenance(board),
+            vec![],
+        )
+    }
+
     async fn apply_rules_plan(
         &self,
         cid: &str,
@@ -3850,6 +4127,13 @@ impl KicadAiServer {
             )
         }
     }
+}
+
+fn stackup_fingerprint(s: &kicad_domain::impedance::Stackup) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", s.layers).hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 fn rules_fingerprint(state: &rules::RulesState) -> String {
@@ -3947,6 +4231,50 @@ fn rules_request(a: &PcbRulesPlanArgs) -> Result<rules::RulesRequest, ToolError>
         }
         request.paste_ratio = m.paste_margin_ratio;
     }
+    for r in &a.custom_rules {
+        let mut constraints = Vec::new();
+        for c in &r.constraints {
+            let kind = rules::ConstraintKind::from_keyword(&c.kind).ok_or_else(|| {
+                bad_arg(format!(
+                    "rule {}: '{}' is not a constraint kind the tools write (see the description)",
+                    r.name, c.kind
+                ))
+            })?;
+            let v = |x: Option<f64>| -> Result<Option<i64>, ToolError> {
+                match x {
+                    None => Ok(None),
+                    Some(x) if !x.is_finite() || x < 0.0 => {
+                        Err(bad_arg(format!("rule {}: {} must be zero or more", r.name, c.kind)))
+                    }
+                    Some(x) if kind.is_count() => Ok(Some(x.round() as i64)),
+                    Some(x) => Ok(Some((x * 1e6).round() as i64)),
+                }
+            };
+            constraints.push(rules::RuleConstraint {
+                kind,
+                min: v(c.min)?,
+                opt: v(c.opt)?,
+                max: v(c.max)?,
+            });
+        }
+        request.custom_rules.push(rules::CustomRule {
+            name: r.name.clone(),
+            condition: r.condition.clone(),
+            layer: r.layer.clone(),
+            constraints,
+            severity: r.severity.clone(),
+        });
+    }
+    request.remove_custom_rules = a.remove_custom_rules.clone();
+    request.severities = a.severities.clone();
+    for w in &a.track_sizes_mm {
+        request.track_sizes.push(nm_arg("track_sizes_mm", *w)?);
+    }
+    for v in &a.via_sizes {
+        request
+            .via_sizes
+            .push((nm_arg("diameter_mm", v.diameter_mm)?, nm_arg("drill_mm", v.drill_mm)?));
+    }
     Ok(request)
 }
 
@@ -3956,6 +4284,13 @@ fn rule_change_json(c: &rules::RuleChange) -> serde_json::Value {
     // Sizes are in nm in the model; show mm.
     if let ClassSet { value, .. } | MinSet { value, .. } | MaskSet { value, .. } = &c.op {
         v["value"] = serde_json::json!(mm(value.0));
+    }
+    if let TrackSizeAdd { width } = &c.op {
+        v["width"] = serde_json::json!(mm(width.0));
+    }
+    if let ViaSizeAdd { diameter, drill } = &c.op {
+        v["diameter"] = serde_json::json!(mm(diameter.0));
+        v["drill"] = serde_json::json!(mm(drill.0));
     }
     v
 }

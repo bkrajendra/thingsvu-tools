@@ -252,3 +252,15 @@ Observed 30 Nov 2026 (`live_probe18.rs`, and three `cse_get_kicad` calls on the 
 | What `cse_get_kicad` returns | For `AP2112K-3.3TRG1`: a symbol library in KiCad 6's format (`version 20211014`, generator `SamacSys_ECAD_Model`), one symbol named by the part number, reference prefix `IC`, fields `Manufacturer_Name`, `Manufacturer_Part_Number`, `Height` (mm), and a `Footprint` without a library nickname; pins mostly `passive`, an NC pin `no_connect`; and a footprint in KiCad 5's `(module …)` format with courtyard, fab, and silkscreen and a `(model NAME.stp)` reference to a file that is not supplied. Windows line endings. For `ESP32-S3-WROOM-1-N8R8` the call failed (`CSE model download failed (HTTP 503)`), for `USB4105-GF-A` there is no model: the service is not always there and not every part has one |
 | `kicad-cli sym upgrade` / `fp upgrade` | Both bring those files to the current format (`20261015` symbols, `20261018` footprint with uuids and `(property "Reference" …)`); `fp upgrade` works on a `.pretty` folder |
 | A project library added while KiCad runs | A headless server that is already running does not find a library added to the project's `sym-lib-table` (`symbol 'thingsvu:PROBE_PART' not found` for 40 s), not even after `RevertDocument`; a new server opened on the same file finds it within 4 s. So after an import a headless session restarts its server, and an editor user reloads the libraries |
+
+## Rules, layers, and stackup written over the API (Phase 19.0 probe)
+
+Observed 1 Dec 2026 on the regulator board, headless (`live_probe19.rs`).
+
+| Topic | Observation |
+|---|---|
+| `SetCustomDesignRules` | Takes rules with a name, a condition, numeric constraints (length, track width), and a layer mode; returns `CRS_VALID` and the rules, and a save writes them to `<board>.kicad_dru` with `(layer outer)`. `GetCustomDesignRules` returns the rules **without their layer condition**. A condition KiCad cannot parse returns `CRS_INVALID` with `ERROR: Could not parse expression …`, and the previous rules stay |
+| `SetBoardDesignRules` severities and sizes | A severity set to ignore and a predefined track width are read back and saved in `.kicad_pro` (`rule_severities`, `track_widths`) |
+| `SetBoardEnabledLayers` | 2 to 4 copper layers: In1.Cu and In2.Cu appear, with KiCad's default 0.48 mm dielectrics in the stackup |
+| `UpdateBoardStackup` | `AS_UNHANDLED` |
+| A stackup written into the file | Inserted into `(setup …)` of the saved board, then `RevertDocument`: `GetBoardStackup` reads every thickness, material, εr, and the finish back; the next save keeps them. KiCad reads a dielectric's material from its sublayer and gives its name back empty |

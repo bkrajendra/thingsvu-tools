@@ -31,6 +31,128 @@ use serde_json::{json, Value};
 
 use super::BoardSession;
 use crate::errors::from_ipc_error;
+
+/// The API's constraint type for one the tools model.
+fn constraint_type(k: kicad_domain::rules::ConstraintKind) -> kicad_ipc::proto::kiapi::board::CustomRuleConstraintType {
+    use kicad_domain::rules::ConstraintKind as K;
+    use kicad_ipc::proto::kiapi::board::CustomRuleConstraintType as T;
+    match k {
+        K::Clearance => T::CrctClearance,
+        K::TrackWidth => T::CrctTrackWidth,
+        K::Length => T::CrctLength,
+        K::Skew => T::CrctSkew,
+        K::DiffPairGap => T::CrctDiffPairGap,
+        K::DiffPairUncoupled => T::CrctMaxUncoupled,
+        K::ViaCount => T::CrctViaCount,
+        K::ViaDiameter => T::CrctViaDiameter,
+        K::HoleSize => T::CrctHoleSize,
+        K::HoleClearance => T::CrctHoleClearance,
+        K::EdgeClearance => T::CrctEdgeClearance,
+        K::AnnularWidth => T::CrctAnnularWidth,
+        K::ConnectionWidth => T::CrctConnectionWidth,
+        K::SilkClearance => T::CrctSilkClearance,
+        K::CourtyardClearance => T::CrctCourtyardClearance,
+    }
+}
+
+fn severity_proto(s: &str) -> i32 {
+    use kicad_ipc::proto::kiapi::common::types::RuleSeverity as S;
+    (match s {
+        "error" => S::RsError,
+        "warning" => S::RsWarning,
+        "ignore" => S::RsIgnore,
+        _ => S::RsUnknown,
+    }) as i32
+}
+
+fn severity_name(v: i32) -> Option<&'static str> {
+    use kicad_ipc::proto::kiapi::common::types::RuleSeverity as S;
+    match S::try_from(v).ok()? {
+        S::RsError => Some("error"),
+        S::RsWarning => Some("warning"),
+        S::RsIgnore => Some("ignore"),
+        _ => None,
+    }
+}
+
+/// `DRCET_SILK_EDGE_CLEARANCE` as DRC names it: `silk_edge_clearance`.
+fn drc_check_name(t: i32) -> Option<String> {
+    kicad_ipc::proto::kiapi::board::DrcErrorType::try_from(t)
+        .ok()
+        .map(|e| e.as_str_name().trim_start_matches("DRCET_").to_ascii_lowercase())
+}
+
+fn drc_check_type(name: &str) -> Option<i32> {
+    kicad_ipc::proto::kiapi::board::DrcErrorType::from_str_name(&format!("DRCET_{}", name.to_ascii_uppercase()))
+        .map(|t| t as i32)
+}
+
+/// A rule the tools model, as the API takes it.
+fn rule_proto(r: &kicad_domain::rules::CustomRule) -> kicad_ipc::proto::kiapi::board::CustomRule {
+    use kicad_ipc::proto::kiapi::board::{
+        custom_rule, custom_rule_constraint, CustomRuleConstraint, CustomRuleLayerMode,
+    };
+    use kicad_ipc::proto::kiapi::common::types::MinOptMax;
+    let n = |v: Option<i64>| v.map(|x| x.clamp(0, i32::MAX as i64) as i32);
+    kicad_ipc::proto::kiapi::board::CustomRule {
+        name: r.name.clone(),
+        condition: r.condition.clone(),
+        constraints: r
+            .constraints
+            .iter()
+            .map(|c| CustomRuleConstraint {
+                r#type: constraint_type(c.kind) as i32,
+                value: Some(custom_rule_constraint::Value::Numeric(MinOptMax {
+                    min: n(c.min),
+                    opt: n(c.opt),
+                    max: n(c.max),
+                })),
+                ..Default::default()
+            })
+            .collect(),
+        layer_condition: match r.layer.as_deref() {
+            Some("outer") => Some(custom_rule::LayerCondition::LayerMode(
+                CustomRuleLayerMode::CrlmOuter as i32,
+            )),
+            Some("inner") => Some(custom_rule::LayerCondition::LayerMode(
+                CustomRuleLayerMode::CrlmInner as i32,
+            )),
+            _ => None,
+        },
+        severity: r.severity.as_deref().map(severity_proto).unwrap_or(0),
+        ..Default::default()
+    }
+}
+
+/// A rule from the API, with the constraints the tools model.
+fn rule_domain(r: &kicad_ipc::proto::kiapi::board::CustomRule) -> kicad_domain::rules::CustomRule {
+    use kicad_ipc::proto::kiapi::board::custom_rule_constraint;
+    kicad_domain::rules::CustomRule {
+        name: r.name.clone(),
+        condition: r.condition.clone(),
+        layer: None,
+        constraints: r
+            .constraints
+            .iter()
+            .filter_map(|c| {
+                let kind = kicad_domain::rules::ALL_KINDS
+                    .iter()
+                    .copied()
+                    .find(|k| constraint_type(*k) as i32 == c.r#type)?;
+                match &c.value {
+                    Some(custom_rule_constraint::Value::Numeric(m)) => Some(kicad_domain::rules::RuleConstraint {
+                        kind,
+                        min: m.min.map(i64::from),
+                        opt: m.opt.map(i64::from),
+                        max: m.max.map(i64::from),
+                    }),
+                    _ => None,
+                }
+            })
+            .collect(),
+        severity: severity_name(r.severity).map(str::to_owned),
+    }
+}
 use crate::session::{lock_file, Provider};
 
 fn d(v: Nm) -> Option<Distance> {
@@ -186,7 +308,27 @@ impl BoardSession {
                         put(MaskField::PasteMargin, nm_of(&m.paste_margin));
                         state.paste_ratio = Some(m.paste_margin_ratio);
                     }
+                    for s in &r.severities {
+                        if let (Some(check), Some(sev)) = (drc_check_name(s.rule_type), severity_name(s.severity)) {
+                            state.severities.insert(check, sev.to_owned());
+                        }
+                    }
+                    if let Some(p) = &r.predefined_sizes {
+                        state.track_sizes = p.tracks.iter().filter_map(|t| nm_of(&t.width)).collect();
+                        state.via_sizes = p
+                            .vias
+                            .iter()
+                            .filter_map(|v| Some((nm_of(&v.diameter)?, nm_of(&v.drill)?)))
+                            .collect();
+                    }
                 }
+                let board_doc = ipc.document.clone();
+                let custom: kicad_ipc::proto::kiapi::board::commands::CustomRulesResponse = ipc
+                    .client
+                    .call(&kicad_ipc::proto::kiapi::board::commands::GetCustomDesignRules { board: Some(board_doc) })
+                    .await
+                    .map_err(|e| from_ipc_error(&e, false))?;
+                state.custom_rules = custom.rules.iter().map(rule_domain).collect();
                 Ok(state)
             }
             None => self.read_rules_file(),
@@ -270,7 +412,12 @@ impl BoardSession {
                         thickness_mm: total,
                         epsilon_r: weigh(&|s| s.epsilon_r, 4.5),
                         loss_tangent: weigh(&|s| s.loss_tangent, 0.02),
-                        material: l.material_name.clone(),
+                        // The material sits on the sublayers; the layer's own name is often empty.
+                        material: subs
+                            .iter()
+                            .map(|s| s.material_name.clone())
+                            .find(|m| !m.is_empty())
+                            .unwrap_or_else(|| l.material_name.clone()),
                     });
                 }
                 _ => {}
@@ -410,10 +557,58 @@ impl BoardSession {
                 .map_err(|e| from_ipc_error(&e, true))?;
         }
 
+        // Custom rules (19.3): the list KiCad has, the named rules replaced, added, or removed, the
+        // rest (kinds the tools do not model too) sent back as they are.
+        if changes
+            .iter()
+            .any(|c| matches!(c.op, RuleOp::CustomRuleSet { .. } | RuleOp::CustomRuleRemove { .. }))
+        {
+            use kicad_ipc::proto::kiapi::board::commands::{
+                CustomRulesResponse, GetCustomDesignRules, SetCustomDesignRules,
+            };
+            let current: CustomRulesResponse = client
+                .call(&GetCustomDesignRules {
+                    board: Some(document.clone()),
+                })
+                .await
+                .map_err(|e| from_ipc_error(&e, false))?;
+            let mut rules = current.rules;
+            for change in changes {
+                match &change.op {
+                    RuleOp::CustomRuleSet { rule } => {
+                        let p = rule_proto(rule);
+                        match rules.iter_mut().find(|r| r.name == rule.name) {
+                            Some(r) => *r = p,
+                            None => rules.push(p),
+                        }
+                    }
+                    RuleOp::CustomRuleRemove { name } => rules.retain(|r| &r.name != name),
+                    _ => {}
+                }
+            }
+            let r: CustomRulesResponse = client
+                .call(&SetCustomDesignRules {
+                    board: Some(document.clone()),
+                    rules,
+                })
+                .await
+                .map_err(|e| from_ipc_error(&e, true))?;
+            if r.status == kicad_ipc::proto::kiapi::board::commands::CustomRulesStatus::CrsInvalid as i32 {
+                return Err(ToolError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("KiCad refused the rules (nothing was changed): {}", r.error_text),
+                ));
+            }
+        }
         let board_rules = changes.iter().any(|c| {
             matches!(
                 c.op,
-                RuleOp::MinSet { .. } | RuleOp::MaskSet { .. } | RuleOp::PasteRatioSet { .. }
+                RuleOp::MinSet { .. }
+                    | RuleOp::MaskSet { .. }
+                    | RuleOp::PasteRatioSet { .. }
+                    | RuleOp::SeveritySet { .. }
+                    | RuleOp::TrackSizeAdd { .. }
+                    | RuleOp::ViaSizeAdd { .. }
             )
         });
         if board_rules {
@@ -455,6 +650,43 @@ impl BoardSession {
                     _ => {}
                 }
             }
+            for change in changes {
+                match &change.op {
+                    RuleOp::SeveritySet { check, severity } => {
+                        let t = drc_check_type(check).ok_or_else(|| {
+                            ToolError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("KiCad has no DRC check called {check}"),
+                            )
+                        })?;
+                        match rules.severities.iter_mut().find(|s| s.rule_type == t) {
+                            Some(s) => s.severity = severity_proto(severity),
+                            None => rules
+                                .severities
+                                .push(kicad_ipc::proto::kiapi::board::DrcSeveritySetting {
+                                    rule_type: t,
+                                    severity: severity_proto(severity),
+                                }),
+                        }
+                    }
+                    RuleOp::TrackSizeAdd { width } => {
+                        rules
+                            .predefined_sizes
+                            .get_or_insert_with(Default::default)
+                            .tracks
+                            .push(kicad_ipc::proto::kiapi::board::PresetTrackWidth { width: d(*width) });
+                    }
+                    RuleOp::ViaSizeAdd { diameter, drill } => {
+                        rules.predefined_sizes.get_or_insert_with(Default::default).vias.push(
+                            kicad_ipc::proto::kiapi::board::PresetViaDimension {
+                                diameter: d(*diameter),
+                                drill: d(*drill),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
             client
                 .call::<_, BoardDesignRulesResponse>(&SetBoardDesignRules {
                     board: Some(document),
@@ -484,7 +716,12 @@ impl BoardSession {
     }
 
     fn read_rules_file(&self) -> Result<RulesState, ToolError> {
-        Ok(rules_from_project(&self.read_project()?))
+        let mut state = rules_from_project(&self.read_project()?);
+        if let Ok(text) = std::fs::read_to_string(self.document_path.with_extension("kicad_dru")) {
+            state.custom_rules =
+                kicad_sexpr::dru::parse_dru(&text).map_err(|e| kerr(format!("the .kicad_dru file: {e}")))?;
+        }
+        Ok(state)
     }
 
     async fn apply_rules_file(&self, plan: &RulesPlan) -> Result<(), ToolError> {
@@ -597,6 +834,26 @@ impl BoardSession {
                     pro["board"]["design_settings"]["rules"][key] = mm(*value);
                 }
                 RuleOp::MaskSet { .. } | RuleOp::PasteRatioSet { .. } => unreachable!("refused above"),
+                RuleOp::SeveritySet { check, severity } => {
+                    pro["board"]["design_settings"]["rule_severities"][check] = json!(severity);
+                }
+                RuleOp::TrackSizeAdd { width } => {
+                    let list = &mut pro["board"]["design_settings"]["track_widths"];
+                    if !list.is_array() {
+                        *list = json!([0.0]);
+                    }
+                    list.as_array_mut().expect("an array").push(mm(*width));
+                }
+                RuleOp::ViaSizeAdd { diameter, drill } => {
+                    let list = &mut pro["board"]["design_settings"]["via_dimensions"];
+                    if !list.is_array() {
+                        *list = json!([{ "diameter": 0.0, "drill": 0.0 }]);
+                    }
+                    list.as_array_mut()
+                        .expect("an array")
+                        .push(json!({ "diameter": diameter.to_mm(), "drill": drill.to_mm() }));
+                }
+                RuleOp::CustomRuleSet { .. } | RuleOp::CustomRuleRemove { .. } => {}
             }
         }
 
@@ -610,10 +867,37 @@ impl BoardSession {
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).map_err(|e| kerr(format!("cannot create {}: {e}", scratch.display())))?;
         let body = serde_json::to_string_pretty(&pro).map_err(|e| kerr(e.to_string()))?;
+        // Custom rules (19.3) go into the `.kicad_dru` next to the board, edited by name.
+        let dru_path = self.document_path.with_extension("kicad_dru");
+        let sets: Vec<kicad_domain::rules::CustomRule> = plan
+            .changes
+            .iter()
+            .filter_map(|c| match &c.op {
+                RuleOp::CustomRuleSet { rule } => Some(rule.clone()),
+                _ => None,
+            })
+            .collect();
+        let removes: Vec<String> = plan
+            .changes
+            .iter()
+            .filter_map(|c| match &c.op {
+                RuleOp::CustomRuleRemove { name } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let old_dru = std::fs::read_to_string(&dru_path).ok();
+        let new_dru = if sets.is_empty() && removes.is_empty() {
+            None
+        } else {
+            Some(kicad_sexpr::dru::edit_dru(old_dru.as_deref(), &sets, &removes).map_err(kerr)?)
+        };
         let result = async {
             let name = self.document_path.file_name().expect("a board file name");
             std::fs::copy(&self.document_path, scratch.join(name)).map_err(|e| kerr(e.to_string()))?;
             std::fs::write(scratch.join(name).with_extension("kicad_pro"), &body).map_err(|e| kerr(e.to_string()))?;
+            if let Some(dru) = new_dru.as_ref().or(old_dru.as_ref()) {
+                std::fs::write(scratch.join(name).with_extension("kicad_dru"), dru).map_err(|e| kerr(e.to_string()))?;
+            }
             kicad_cli_runner::pcb::run_drc(
                 cli,
                 &scratch.join(name),
@@ -639,6 +923,15 @@ impl BoardSession {
         let tmp = path.with_extension("kicad_pro.thingsvu-tmp");
         std::fs::write(&tmp, format!("{body}\n")).map_err(|e| kerr(format!("cannot write {}: {e}", tmp.display())))?;
         std::fs::rename(&tmp, &path).map_err(|e| kerr(format!("cannot replace {}: {e}", path.display())))?;
+        if let Some(dru) = new_dru {
+            if let Some(old) = &old_dru {
+                let _ = std::fs::write(dru_path.with_extension("kicad_dru.thingsvu-bak"), old);
+            }
+            let tmp = dru_path.with_extension("kicad_dru.thingsvu-tmp");
+            std::fs::write(&tmp, dru).map_err(|e| kerr(format!("cannot write {}: {e}", tmp.display())))?;
+            std::fs::rename(&tmp, &dru_path)
+                .map_err(|e| kerr(format!("cannot replace {}: {e}", dru_path.display())))?;
+        }
         Ok(())
     }
 
@@ -688,6 +981,29 @@ pub fn rules_from_project(pro: &Value) -> RulesState {
             state.minimums.insert(*field, v);
         }
     }
+    let settings = &pro["board"]["design_settings"];
+    if let Some(map) = settings["rule_severities"].as_object() {
+        for (check, v) in map {
+            if let Some(s) = v.as_str() {
+                state.severities.insert(check.clone(), s.to_owned());
+            }
+        }
+    }
+    // The first entry of each list is KiCad's "use the net class" placeholder (0).
+    state.track_sizes = settings["track_widths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(mm)
+        .filter(|v| v.0 > 0)
+        .collect();
+    state.via_sizes = settings["via_dimensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| Some((mm(&v["diameter"])?, mm(&v["drill"])?)))
+        .filter(|(d, _)| d.0 > 0)
+        .collect();
     state
 }
 

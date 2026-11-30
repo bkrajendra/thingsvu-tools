@@ -43,6 +43,7 @@ pub mod schematic;
 pub mod sheet;
 pub mod sheet_edit;
 pub mod silkscreen;
+pub mod stackup_edit;
 pub mod stitching;
 pub mod text;
 pub mod tidy;
