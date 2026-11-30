@@ -3594,7 +3594,10 @@ layer count. The stackup is read back and compared."
             });
             f
         });
-        let control = kicad_cli_runner::RunControl { cancel: cancel_rx, on_line };
+        let control = kicad_cli_runner::RunControl {
+            cancel: cancel_rx,
+            on_line,
+        };
         let server = self.clone();
         let result = tokio::spawn(async move { server.autoroute_core(args, Some(control)).await }).await;
         watcher.abort();
@@ -3602,7 +3605,10 @@ layer count. The stackup is read back and compared."
             Ok(r) => r,
             Err(e) => envelope::error(
                 &envelope::correlation_id(),
-                &ToolError::new(ErrorCode::KicadError, format!("the autoroute stopped unexpectedly: {e}")),
+                &ToolError::new(
+                    ErrorCode::KicadError,
+                    format!("the autoroute stopped unexpectedly: {e}"),
+                ),
             ),
         }
     }

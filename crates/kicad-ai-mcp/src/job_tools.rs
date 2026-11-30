@@ -69,7 +69,11 @@ impl KicadAiServer {
             return envelope::error(&cid, &e);
         }
         let server = self.clone();
-        match self.state.jobs.start(kind, session_id, cooperative, |job| work(server, job)) {
+        match self
+            .state
+            .jobs
+            .start(kind, session_id, cooperative, |job| work(server, job))
+        {
             Ok(job) => envelope::ok_with_state(
                 &cid,
                 kicad_domain::ResultState::Partial,
@@ -101,7 +105,12 @@ impl KicadAiServer {
                 vec![],
                 vec![],
             ),
-            _ => envelope::ok(&cid, json!({ "job": job.view(), "outcome": envelope_of }), vec![], vec![]),
+            _ => envelope::ok(
+                &cid,
+                json!({ "job": job.view(), "outcome": envelope_of }),
+                vec![],
+                vec![],
+            ),
         };
         // An image the tool returned (pcb_render) comes along.
         if let Some(r) = outcome {
@@ -170,13 +179,20 @@ impl KicadAiServer {
         if !job.cancel() {
             return job_error(&ToolError::new(
                 ErrorCode::InvalidArgument,
-                format!("job {} has already finished ({:?}); job_wait returns its result", job.id, job.state()),
+                format!(
+                    "job {} has already finished ({:?}); job_wait returns its result",
+                    job.id,
+                    job.state()
+                ),
             ));
         }
         if !job.wait(Duration::from_secs(15)).await {
             return job_error(&ToolError::new(
                 ErrorCode::KicadError,
-                format!("job {} was asked to stop but has not yet; job_status shows when it does", job.id),
+                format!(
+                    "job {} was asked to stop but has not yet; job_status shows when it does",
+                    job.id
+                ),
             ));
         }
         Self::job_finished_result(&job)

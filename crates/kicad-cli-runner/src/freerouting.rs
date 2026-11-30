@@ -96,7 +96,13 @@ impl Freerouting {
     }
 
     /// Routes `dsn` and writes the session to `ses`.
-    pub async fn route(&self, dsn: &Path, ses: &Path, passes: u32, timeout: Duration) -> Result<RouterRun, RouterError> {
+    pub async fn route(
+        &self,
+        dsn: &Path,
+        ses: &Path,
+        passes: u32,
+        timeout: Duration,
+    ) -> Result<RouterRun, RouterError> {
         self.route_with(dsn, ses, passes, timeout, None).await
     }
 
@@ -130,15 +136,17 @@ impl Freerouting {
         ]);
         let launcher = self.java.clone().unwrap_or_else(|| self.program.clone());
         let started = Instant::now();
-        let out = crate::run::run_controlled(&launcher, &args, timeout, control).await.map_err(|e| match e {
-            CliError::Timeout(t) => RouterError::Timeout(t),
-            CliError::Cancelled => RouterError::Cancelled,
-            CliError::Spawn { cli, source } => RouterError::Spawn { program: cli, source },
-            other => RouterError::Failed {
-                exit_code: None,
-                log: other.to_string(),
-            },
-        })?;
+        let out = crate::run::run_controlled(&launcher, &args, timeout, control)
+            .await
+            .map_err(|e| match e {
+                CliError::Timeout(t) => RouterError::Timeout(t),
+                CliError::Cancelled => RouterError::Cancelled,
+                CliError::Spawn { cli, source } => RouterError::Spawn { program: cli, source },
+                other => RouterError::Failed {
+                    exit_code: None,
+                    log: other.to_string(),
+                },
+            })?;
         let log = format!("{}\n{}", out.stdout, out.stderr);
         let (unrouted, violations) = summary(&log);
         let log_tail: Vec<String> = log

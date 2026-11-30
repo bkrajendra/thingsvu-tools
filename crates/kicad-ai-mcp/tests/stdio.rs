@@ -8134,7 +8134,10 @@ fn freerouting_processes() -> usize {
     }
     #[cfg(not(windows))]
     {
-        let out = std::process::Command::new("pgrep").args(["-fc", "freerouting"]).output().unwrap();
+        let out = std::process::Command::new("pgrep")
+            .args(["-fc", "freerouting"])
+            .output()
+            .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
     }
 }
@@ -8162,11 +8165,20 @@ async fn live_long_operations_as_jobs() {
             json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
         )
         .await;
-    assert_eq!(apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"], true);
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
     let place = mcp
-        .call("pcb_place_plan", json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }))
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
         .await;
-    assert_eq!(apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"], true);
+    assert_eq!(
+        apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"],
+        true
+    );
     let before = freerouting_processes();
 
     // 1. A background autoroute, waited on in short steps.
@@ -8180,7 +8192,9 @@ async fn live_long_operations_as_jobs() {
     assert_eq!(started["result_state"], "partial", "{started}");
     let job = started["result"]["job"]["job_id"].clone();
     assert_eq!(started["result"]["job"]["state"], "running");
-    let busy = mcp.call("pcb_run_drc", json!({ "session_id": id, "background": true })).await;
+    let busy = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "background": true }))
+        .await;
     assert_eq!(busy["ok"], false, "one job per board: {busy}");
     let mut progress: Vec<String> = Vec::new();
     let done = loop {
@@ -8204,16 +8218,25 @@ async fn live_long_operations_as_jobs() {
     assert_eq!(plan["ok"], true, "{plan}");
     assert!(progress.len() >= 2, "progress moved: {progress:?}");
     let status = mcp.call("job_status", json!({})).await;
-    assert!(status["result"]["jobs"].to_string().contains(job.as_str().unwrap()), "{status}");
+    assert!(
+        status["result"]["jobs"].to_string().contains(job.as_str().unwrap()),
+        "{status}"
+    );
     let applied = apply_board(&mut mcp, &id, &plan, &key("routed")).await;
     assert_eq!(applied["result"]["verified"], true, "{applied}");
 
     // 2. DRC and an export in the background.
     let drc = mcp
-        .call("pcb_run_drc", json!({ "session_id": id, "background": true, "summary_only": true }))
+        .call(
+            "pcb_run_drc",
+            json!({ "session_id": id, "background": true, "summary_only": true }),
+        )
         .await;
     let w = mcp
-        .call("job_wait", json!({ "job_id": drc["result"]["job"]["job_id"], "wait_s": 50 }))
+        .call(
+            "job_wait",
+            json!({ "job_id": drc["result"]["job"]["job_id"], "wait_s": 50 }),
+        )
         .await;
     println!("JOBS drc {}", w["result"]["outcome"]["result"]);
     assert_eq!(w["result"]["job"]["state"], "done", "{w}");
@@ -8228,7 +8251,10 @@ async fn live_long_operations_as_jobs() {
         .await;
     assert_eq!(export["ok"], true, "{export}");
     let w = mcp
-        .call("job_wait", json!({ "job_id": export["result"]["job"]["job_id"], "wait_s": 50 }))
+        .call(
+            "job_wait",
+            json!({ "job_id": export["result"]["job"]["job_id"], "wait_s": 50 }),
+        )
         .await;
     println!("JOBS export {} {}", w["result"]["job"], w["result"]["outcome"]["ok"]);
     assert_ne!(w["result"]["job"]["state"], "running", "{w}");
@@ -8286,7 +8312,10 @@ async fn live_long_operations_as_jobs() {
         notes.iter().map(|n| n["message"].clone()).collect::<Vec<_>>()
     );
     assert_eq!(response["result"]["structuredContent"]["ok"], true, "{response}");
-    assert!(!notes.is_empty() && notes.iter().all(|n| n["progressToken"] == "route-1"), "{notes:?}");
+    assert!(
+        !notes.is_empty() && notes.iter().all(|n| n["progressToken"] == "route-1"),
+        "{notes:?}"
+    );
 
     // 5. In the foreground, cancelled by the client: the router ends.
     let call_id = 9_000_002u64;

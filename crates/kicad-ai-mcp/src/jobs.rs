@@ -275,7 +275,12 @@ pub fn router_progress(line: &str, passes: u32) -> Option<(String, Option<f64>)>
     });
     if let Some(i) = line.find("Auto-routing pass #") {
         let rest = &line[i + "Auto-routing pass #".len()..];
-        let pass: u32 = rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()?;
+        let pass: u32 = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()?;
         let text = match unrouted {
             Some(u) => format!("routing pass {pass} of at most {passes}: {u} connection(s) unrouted"),
             None => format!("routing pass {pass} of at most {passes}"),
@@ -313,7 +318,9 @@ mod tests {
     async fn a_job_runs_waits_and_cancels() {
         let jobs = Jobs::default();
         let job = jobs
-            .start("test", "pcb-1", false, |_| async { CallToolResult::structured(json!({ "ok": true })) })
+            .start("test", "pcb-1", false, |_| async {
+                CallToolResult::structured(json!({ "ok": true }))
+            })
             .unwrap();
         assert!(job.wait(std::time::Duration::from_secs(5)).await);
         assert_eq!(job.state(), JobState::Done);
@@ -323,7 +330,11 @@ mod tests {
                 CallToolResult::structured(json!({ "ok": true }))
             })
             .unwrap();
-        assert!(jobs.start("test", "pcb-1", false, |_| async { CallToolResult::structured(json!({})) }).is_err());
+        assert!(jobs
+            .start("test", "pcb-1", false, |_| async {
+                CallToolResult::structured(json!({}))
+            })
+            .is_err());
         assert!(!slow.wait(std::time::Duration::from_millis(50)).await);
         assert!(slow.cancel());
         assert!(slow.wait(std::time::Duration::from_secs(1)).await);
