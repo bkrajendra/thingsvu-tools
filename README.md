@@ -240,9 +240,12 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `session_status` | KiCad installs found, open sessions, what each can do, and whether the autorouter is set up |
 | `session_open` / `session_close` / `session_reload` | Open a schematic (or create one), close it again, or read it from its file again after the file changed or to drop changes (refuses with unsaved changes unless told, and lists what would be lost). `read_only: true` opens a file an editor has locked, for reading only. `session_status` says whether the file changed on disk since the session read it |
 | `session_list_documents` | Documents open in the session's KiCad |
-| `sch_list_symbols` / `sch_get_symbol_pins` | Read parts and their pins, positions, and types |
-| `sch_get_netlist` | Connectivity as KiCad's netlister sees it |
-| `sch_plan_changes` | Turn a circuit (parts and nets) into an exact, reviewable plan: parts with their fields, nets, `no_connects` on unused pins, and `power_flags` on nets a power input needs driven. Changes nothing |
+| `sch_list_symbols` / `sch_get_symbol_pins` | Read parts and their pins, positions, and types, on one sheet (`sheet`, the root by default) or every sheet (`sheet: "all"`), with each instance's references |
+| `sch_get_netlist` | Connectivity as KiCad's netlister sees it, for the whole project; names from local and hierarchical labels carry their sheet's path (`/CH1/OUT`) |
+| `sch_hierarchy` | The sheets of a hierarchical schematic: each instance's path, file, and page, the files several instances share, each sheet symbol's pins and whether a label inside matches each one. Read-only |
+| `sch_sheet_plan` | Add sub-sheets (a new file, or another instance of one in use), add or remove their pins, sync pins from the labels inside, move, resize, rename, remove, and connect a sheet pin to a net on the parent |
+| `sch_annotate_plan` | Give every part its own reference across sheets: repeated and unannotated ones by default, or all (`renumber_all`); the page times 100 (R301 on page 3) or the first free number |
+| `sch_plan_changes` | Turn a circuit (parts and nets) into an exact, reviewable plan: parts with their fields, nets, `no_connects` on unused pins, and `power_flags` on nets a power input needs driven. Changes nothing; on a sub-sheet with `sheet`, where nets marked as ports get a hierarchical or global label |
 | `sch_apply_plan` | Apply a plan you confirmed (new circuit or tidy), verify it against KiCad, and report any difference |
 | `sch_review` | Look at an existing schematic: overlapping parts, wires through parts, and whether it can be tidied. Read-only |
 | `sch_tidy_plan` | Plan a cleaner layout for an existing schematic: parts re-laid out, old wires and labels replaced, nets kept identical. Optional hints: `keep`, `place`, `near`. Changes nothing until applied |
@@ -252,7 +255,7 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `sch_pin_net_plan` | Move one pin to another net, or swap the nets of two pins, changing only those pins' wire, label, or power symbol (a short stub that names the new net); every net is read back from KiCad |
 | `sch_reconnect_plan` | Plan drawing all connections again with the parts where they are, for the circuit as it was before the moves |
 | `sch_declutter_plan` | Find text (part references and values, labels) that runs into other text, a wire, or a part, and plan moving it to a free place; `PWR_FLAG` text that has no room is hidden. Only text changes |
-| `sch_label_plan` | Add, rename, turn, or delete net labels. Refuses a label that would give a net a second name or join two nets by accident |
+| `sch_label_plan` | Add, rename, turn, or delete net labels: local, global, or hierarchical (with a shape), on any sheet; a label in a shared sheet is checked in every instance. Refuses a label that would give a net a second name or join two nets by accident |
 | `sch_draw_plan` | Draw rectangles, circles, lines, text notes, and a titled box around named parts (for example "Power supply") |
 | `sch_edit_items_plan` | Delete wires, labels, junctions, notes, and drawings by id, or move labels, notes, and drawings |
 | `bom_get` | The bill of materials as KiCad groups it, with every custom field. Read-only |
@@ -368,7 +371,8 @@ How releases are made: [releasing](docs/releasing.md).
 - **Now (also):** editing the board without touching files: ripping up, re-widening, and locking tracks, net classes and design rules, full footprint geometry, reloading a board or schematic that changed on disk, checkpoints you can diff and restore, no-connect flags, power flags, pin swaps, and symbol search, and control over what the autorouter routes and keeps
 - **Now (also):** finishing a board: page size and title block, pad and text edits, footprints updated from the library, board text and a silkscreen tidy measured as KiCad draws it, pour islands and per-pad connections, stitching vias, copper pockets per net, angled 3D renders and cropped schematic renders, IPC-2581, ODB++, and IPC-D-356 exports, and a PCBWay preset; part lookups through the pcbparts MCP
 - **Now (also):** signal integrity and layout checks: track and pair widths for an impedance from the stackup, differential pairs measured, routed together, and length-matched with meanders, and review findings for signals over ground gaps, sparse stitching, missing return vias, and tracks too narrow for their current
-- **Planned (Phases 17 to 21, [plan](docs/design-depth-plan.md)):** hierarchical schematics with sub-sheets, global and hierarchical labels, and repeated channels; real parts (symbol, footprint, 3D model) brought into a project library from a part search; writing the stackup, layer count, and custom DRC rules; long operations such as autorouting that can be waited on and cancelled; routing driven by what each net class needs (current, impedance, differential pairs); estimates of voltage drop, track heating, and routed impedance
+- **Now (also):** hierarchical schematics: sub-sheets built and edited with plans, global and hierarchical labels, sheets used several times with references per instance, read live and from the files, and boards updated from them
+- **Planned (Phases 18 to 21, [plan](docs/design-depth-plan.md)):** real parts (symbol, footprint, 3D model) brought into a project library from a part search; writing the stackup, layer count, and custom DRC rules; long operations such as autorouting that can be waited on and cancelled; routing driven by what each net class needs (current, impedance, differential pairs); estimates of voltage drop, track heating, and routed impedance
 - **Later:** 3D enclosure design driven from your PCB, so the whole embedded product comes together in one workflow
 
 ## Project status

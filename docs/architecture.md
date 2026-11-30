@@ -359,6 +359,28 @@ flowchart LR
     PLAN -->|"routing::plan_routes<br/>clearance"| APPLY["pcb_apply_plan<br/>DRC before and after"]
 ```
 
+### Hierarchical schematics (Phase 17)
+
+A project is a tree of sheet instances over sheet files (`kicad_domain::hierarchy::SheetTree`); one file can be used by several instances, each with its own references.
+
+- **Reading.** Live, every read names its sheet: without a sheet path KiCad answers with the symbols of every instance at once, so `design`, `list_symbols`, and `symbol_pins` take an instance (the root by default), and the netlist's pins are resolved per instance. From files, `kicad_sexpr::hierarchy::load` reads the root and every sheet it names, and takes each symbol's reference from its instance record. Both give the same tree, references, and netlist on KiCad's demos.
+- **Planning on a sheet.** A plan carries its `target_sheet`. Labels are planned on a view of the nets from that sheet (`sheet_view`), and `scope_plan` turns the expected nets back into KiCad's names: scoped by sheet path, repeated in every instance of a shared file, joined across the project by a global label, or through the sheet pin by a hierarchical one. Circuits on a sub-sheet (`finish_circuit_plan`) get their ports as labels.
+- **Sheet symbols** (`kicad_domain::sheet_edit`) are added, given pins, synced from the labels inside, moved, renamed, removed, and connected. KiCad does not load a sheet symbol made over the API until the document is saved and reloaded, so a live plan that adds one does that (headless only).
+- **References** (`kicad_domain::annotate`): repeated or unannotated references get new ones, by the page times 100 by default; live, each instance's symbols are updated with that instance's sheet path; in files, each symbol's instance record.
+- **Files.** The file provider stages the whole project with every changed, new, and deleted file, checks it with `kicad-cli`, and only then writes them all. Copies made for ERC and exports include every sheet (KiCad's own copy of a live document holds only the root, so the sub-sheets come from disk).
+- **Board.** The update from the schematic matches footprints by symbol path, so each instance has its footprints and a re-annotation renames them.
+
+```mermaid
+flowchart LR
+    LIVE["Live KiCad<br/>GetSchematicHierarchy,<br/>GetItems per sheet path"] --> TREE["SheetTree<br/>instances, paths,<br/>per-instance references"]
+    FILES[".kicad_sch files<br/>hierarchy::load"] --> TREE
+    TREE --> READ["sch_hierarchy,<br/>sheet on read tools,<br/>BOM over every sheet"]
+    TREE --> PLANS["sch_label_plan (kinds),<br/>sch_sheet_plan,<br/>sch_plan_changes on a sheet,<br/>sch_annotate_plan"]
+    PLANS -->|"scope_plan:<br/>names and instances"| APPLY["sch_apply_plan<br/>live: sheet path in each request,<br/>save + reload for new sheets<br/>file: stage all files, check, write"]
+    APPLY --> CHECK["read back: netlist,<br/>sheets, references"]
+    TREE --> BOARD["pcb_update_from_schematic_plan<br/>match by symbol path"]
+```
+
 ### Manufacturing outputs (Phase 13)
 
 `pcb_export` and `pcb_fab_package` work on one snapshot of the board (the live board saved as a copy, or the file itself), so the checks, the outputs, and their read-back all see the same board. What the board model leaves out (the `Edge.Cuts` shapes, silkscreen extents, drilled holes, rule areas, footprint attributes, fields, and 3D models, the board thickness) is read from that copy by `kicad-sexpr::fab`. The checks (`kicad-domain::fab`) come first; a failed one stops the export unless the user accepts it, and the acceptance is written to the checks report. The outputs are made by `kicad-cli` into a scratch folder, read back (the Gerber job file for the layer count and outline, `kicad-cli gerber info --strict` for every Gerber and drill file, the drill hits against the board's holes, the placement rows against the parts, the zips reopened) and only then copied into the project. `pcb_mechanical_info` turns the same facts into the neutral `mech-model`, which has no KiCad types, for the enclosure tools to come.
@@ -387,14 +409,12 @@ How the three providers apply it:
 | `headless` | The same two commits; refuses to start with unsaved changes | The saved file is reloaded, undoing everything |
 | `file` | The text edits go into a verified copy, which replaces the file in one step | The file is untouched |
 
-## Planned: Phases 17 to 21
+## Planned: Phases 18 to 21
 
-Not built yet. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
+Phase 17 is built (see "Hierarchical schematics" above); the rest is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
 
 | Piece | Crate and module | Fits in as |
 |---|---|---|
-| Sheet tree, instance paths, per-instance references, net naming across sheets (17.1) | `kicad-domain::hierarchy`; `kicad-sexpr` reads every sheet file; `kicad-session` reads sub-sheets by path | Every schematic read tool takes a `sheet`; the plan's operations carry the sheet they change |
-| Sheet symbols, pins, labels of every kind, multi-sheet and repeated plans (17.3 to 17.6) | `kicad-domain` (`changes`, `layout`, `reconnect`, `tidy` take sheets and labels); `kicad-sexpr::emit` writes several files | One plan, one apply: the API in two commits as now; the file provider stages every file and replaces all or none (17.7) |
 | Project library and imports (18.1 to 18.4) | `kicad-domain::library_import` (checks, naming), `kicad-sexpr` (symbol and footprint libraries, library tables), `kicad-cli-runner` (`sym upgrade`, `fp upgrade`) | A library plan of its own (`lib_import_plan`, `lib_apply_plan`), written atomically, read back through `sym_get` and `fp_get`; no network in the server (X2) |
 | Stackup and custom rules write (19.1 to 19.5) | `kicad-domain::stackup_edit` and `rules`; `kicad-sexpr::stackup` writes `(setup (stackup …))` and `.kicad_dru`; `kicad-session` writes over the API where KiCad has it | Rules through `pcb_rules_plan` as today; the stackup through the file, then a reopen or revert (X6) |
 | Jobs (19.6 to 19.10) | `kicad-ai-mcp::jobs` | A long call returns a job; the same envelope arrives when it ends; progress and cancel through job tools, MCP progress, and tasks (X7) |
@@ -403,7 +423,7 @@ Not built yet. The plan, its decisions (X1 to X10), and its risks are in [design
 
 ```mermaid
 flowchart TB
-    subgraph SCH["Schematic (Phase 17)"]
+    subgraph SCH["Schematic (Phase 17, built)"]
         TREE["hierarchy.rs<br/>sheet tree, instance paths,<br/>scoped net names"] --> SPLAN["sch_sheet_plan,<br/>multi-sheet sch_plan_changes,<br/>labels of every kind"]
     end
     subgraph LIB["Parts (Phase 18)"]

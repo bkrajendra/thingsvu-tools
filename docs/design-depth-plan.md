@@ -1,6 +1,6 @@
 # Plan: hierarchy, real parts, board setup, intent-driven routing, and estimates (Phases 17 to 21)
 
-Status: planned 30 Nov 2026, after v0.11.0; X1, X4, and X8 decided the same day; Phase 17 in progress. The task lists are in [tasks.md](tasks.md), Phases 17 to 21. This page holds the reasoning: what each feature is for, what already exists, what KiCad 11 offers, the order to build in, and the decisions that need the project owner's review (X1 to X10).
+Status: planned 30 Nov 2026, after v0.11.0; X1, X4, and X8 decided the same day; Phase 17 (v0.12.0) done on 30 Nov 2026; the rest not built yet. The task lists are in [tasks.md](tasks.md), Phases 17 to 21. This page holds the reasoning: what each feature is for, what already exists, what KiCad 11 offers, the order to build in, and the decisions that need the project owner's review (X1 to X10).
 
 ## The six features
 
