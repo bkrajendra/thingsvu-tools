@@ -218,6 +218,74 @@ impl BoardSession {
         }))
     }
 
+    /// The stackup for impedance (Phase 16.2): copper and dielectric layers, from KiCad in a live
+    /// session and from the board file in a file session; KiCad's default two-layer stackup when
+    /// the board names none (`source: default`).
+    pub async fn stackup(&self) -> Result<kicad_domain::impedance::Stackup, ToolError> {
+        use kicad_domain::impedance::{StackLayer, Stackup};
+        use kicad_ipc::proto::kiapi::board::{board_stackup_layer::Details, BoardStackupLayerType};
+        let Some(ipc) = &self.ipc else {
+            let text = std::fs::read_to_string(&self.document_path).map_err(|e| {
+                ToolError::new(
+                    ErrorCode::KicadError,
+                    format!("cannot read {}: {e}", self.document_path.display()),
+                )
+            })?;
+            return Ok(kicad_sexpr::stackup::read_stackup(&text).unwrap_or_else(Stackup::default_two_layer));
+        };
+        let r: BoardStackupResponse = {
+            let mut ipc = ipc.lock().await;
+            let document = ipc.document.clone();
+            ipc.client
+                .call(&GetBoardStackup { board: Some(document) })
+                .await
+                .map_err(|e| from_ipc_error(&e, false))?
+        };
+        let mm = |d: &Option<Distance>| d.as_ref().map_or(0.0, |d| d.value_nm as f64 / 1e6);
+        let mut layers = Vec::new();
+        for l in r.stackup.iter().flat_map(|s| s.layers.iter()).filter(|l| l.enabled) {
+            match l.r#type() {
+                BoardStackupLayerType::BsltCopper => layers.push(StackLayer::Copper {
+                    name: super::layer_name(l.layer),
+                    thickness_mm: mm(&l.thickness),
+                }),
+                BoardStackupLayerType::BsltDielectric => {
+                    let subs = match &l.details {
+                        Some(Details::Dielectric(d)) => d.layer.clone(),
+                        _ => Vec::new(),
+                    };
+                    let total: f64 = subs.iter().map(|s| mm(&s.thickness)).sum();
+                    let total = if total > 0.0 { total } else { mm(&l.thickness) };
+                    let weigh =
+                        |f: &dyn Fn(&kicad_ipc::proto::kiapi::board::BoardStackupDielectricProperties) -> f64,
+                         default: f64| {
+                            if subs.is_empty() || total <= 0.0 {
+                                default
+                            } else {
+                                subs.iter().map(|s| mm(&s.thickness) * f(s)).sum::<f64>() / total
+                            }
+                        };
+                    layers.push(StackLayer::Dielectric {
+                        name: l.user_name.clone(),
+                        thickness_mm: total,
+                        epsilon_r: weigh(&|s| s.epsilon_r, 4.5),
+                        loss_tangent: weigh(&|s| s.loss_tangent, 0.02),
+                        material: l.material_name.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if layers.iter().any(|l| matches!(l, StackLayer::Copper { .. })) {
+            Ok(Stackup {
+                layers,
+                source: "board",
+            })
+        } else {
+            Ok(Stackup::default_two_layer())
+        }
+    }
+
     /// Makes the changes of `plan`. A live session changes the rules in the open board (unsaved
     /// until `save`); a file session rewrites the project file.
     pub async fn apply_rules(&self, plan: &RulesPlan) -> Result<(), ToolError> {

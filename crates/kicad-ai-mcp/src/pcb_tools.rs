@@ -762,6 +762,48 @@ pub struct PcbConnectivityArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ClassTargetArg {
+    /// A net class name (pcb_rules lists them).
+    pub net_class: String,
+    /// The single-ended impedance its tracks should have, ohms.
+    #[serde(default)]
+    pub single_ended_ohms: Option<f64>,
+    /// The differential impedance its pairs should have (its diff pair width and gap), ohms.
+    #[serde(default)]
+    pub differential_ohms: Option<f64>,
+    /// How far off still passes, percent (default 10).
+    #[serde(default)]
+    pub tolerance_pct: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbImpedanceArgs {
+    pub session_id: String,
+    /// Copper layers to work on (default every copper layer).
+    #[serde(default)]
+    pub layers: Vec<String>,
+    /// A track width to evaluate, mm.
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    /// The gap of a pair, mm (with width_mm: its differential impedance; with diff_target_ohms:
+    /// the width that gives it).
+    #[serde(default)]
+    pub gap_mm: Option<f64>,
+    /// The width that gives this single-ended impedance, per layer.
+    #[serde(default)]
+    pub target_ohms: Option<f64>,
+    /// The width (at gap_mm, default 0.2) or, with width_mm, the gap that gives this differential
+    /// impedance, per layer.
+    #[serde(default)]
+    pub diff_target_ohms: Option<f64>,
+    /// Check net classes against targets.
+    #[serde(default)]
+    pub targets: Vec<ClassTargetArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TrackSelectArg {
     /// Only these nets.
     #[serde(default)]
@@ -2548,6 +2590,175 @@ Apply with pcb_apply_plan; the attributes are read back."
         .await;
         match result {
             Ok(body) => envelope::ok(&cid, body, board_provenance(&board), vec![]),
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
+        name = "pcb_impedance",
+        description = "Controlled impedance from the board's stackup (copper and dielectric thicknesses, εr), with \nclosed-form formulas: outer layers as microstrip (Hammerstad and Jensen), inner layers as stripline (Wheeler, \nasymmetric when the planes are not equidistant), pairs edge-coupled (IPC-2141). Gives, per layer, the impedance \nof width_mm (and of a pair with gap_mm), the width for target_ohms, and the width (or with width_mm the gap) for \ndiff_target_ohms; with nothing asked, the widths for 50 Ω and for a 90 Ω pair at 0.2 mm. targets checks net \nclasses: each class's track width against single_ended_ohms and its diff pair width and gap against \ndifferential_ohms, on every signal layer, with the width that would pass. Estimates, about ±10%, solder mask \nnot counted: not a field solver; confirm with the board house's stackup before ordering. Read only; file \nsessions read the stackup from the board file. A board with no stackup uses KiCad's default (said so)."
+    )]
+    pub async fn pcb_impedance(&self, Parameters(args): Parameters<PcbImpedanceArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            let positive = |v: Option<f64>, what: &str, lo: f64, hi: f64| -> Result<Option<f64>, ToolError> {
+                match v {
+                    Some(x) if !x.is_finite() || x < lo || x > hi => {
+                        Err(bad_arg(format!("{what} is {lo} to {hi}")))
+                    }
+                    other => Ok(other),
+                }
+            };
+            let width = positive(args.width_mm, "width_mm", 0.02, 20.0)?;
+            let gap = positive(args.gap_mm, "gap_mm", 0.02, 20.0)?;
+            let target = positive(args.target_ohms, "target_ohms", 10.0, 200.0)?;
+            let diff = positive(args.diff_target_ohms, "diff_target_ohms", 20.0, 300.0)?;
+            let stackup = board.stackup().await?;
+            let copper: Vec<String> = stackup.copper_layers().iter().map(|s| (*s).to_owned()).collect();
+            for l in &args.layers {
+                if !copper.contains(l) {
+                    return Err(bad_arg(format!(
+                        "'{l}' is not a copper layer of the stackup ({})",
+                        copper.join(", ")
+                    )));
+                }
+            }
+            let layers: Vec<String> = if args.layers.is_empty() { copper.clone() } else { args.layers.clone() };
+            use kicad_domain::impedance::{um, LineGeometry};
+            let round = |x: f64| (x * 10.0).round() / 10.0;
+            let geometry_json = |g: &LineGeometry| match *g {
+                LineGeometry::Microstrip { h, er, t } => serde_json::json!({
+                    "kind": "microstrip", "dielectric_mm": um(h), "epsilon_r": round(er * 10.0) / 10.0, "copper_mm": um(t),
+                }),
+                LineGeometry::Stripline { h1, h2, er, t } => serde_json::json!({
+                    "kind": "stripline", "above_mm": um(h1), "below_mm": um(h2), "epsilon_r": round(er * 10.0) / 10.0,
+                    "copper_mm": um(t),
+                }),
+            };
+            let nothing_asked = width.is_none() && target.is_none() && diff.is_none() && args.targets.is_empty();
+            let mut per_layer = Vec::new();
+            for l in &layers {
+                let Some(g) = stackup.geometry(l) else { continue };
+                let mut row = serde_json::json!({ "layer": l, "geometry": geometry_json(&g) });
+                if let Some(w) = width {
+                    let r = g.line(w, gap);
+                    row["width_mm"] = serde_json::json!(w);
+                    row["z0_ohms"] = serde_json::json!(round(r.z0));
+                    row["eps_eff"] = serde_json::json!((r.eps_eff * 100.0).round() / 100.0);
+                    row["delay_ps_per_mm"] = serde_json::json!((r.delay_ps_per_mm * 100.0).round() / 100.0);
+                    if let (Some(s), Some(z)) = (gap, r.zdiff) {
+                        row["gap_mm"] = serde_json::json!(s);
+                        row["zdiff_ohms"] = serde_json::json!(round(z));
+                    }
+                }
+                if let Some(t) = target {
+                    row["width_for_target_mm"] = serde_json::json!(g.width_for(t, None).map(um));
+                }
+                if let Some(d) = diff {
+                    match width {
+                        Some(w) => row["gap_for_diff_target_mm"] = serde_json::json!(g.gap_for(d, w).map(um)),
+                        None => {
+                            let s = gap.unwrap_or(0.2);
+                            row["diff_gap_mm"] = serde_json::json!(s);
+                            row["width_for_diff_target_mm"] = serde_json::json!(g.width_for(d, Some(s)).map(um));
+                        }
+                    }
+                }
+                if nothing_asked {
+                    row["width_for_50_ohms_mm"] = serde_json::json!(g.width_for(50.0, None).map(um));
+                    row["width_for_90_ohm_pair_at_0_2_mm"] = serde_json::json!(g.width_for(90.0, Some(0.2)).map(um));
+                }
+                per_layer.push(row);
+            }
+            // Net classes against targets.
+            let mut checks = Vec::new();
+            if !args.targets.is_empty() {
+                let rules = board.read_rules().await?;
+                for t in &args.targets {
+                    let tol = positive(t.tolerance_pct, "tolerance_pct", 0.0, 50.0)?.unwrap_or(10.0) / 100.0;
+                    let Some(class) = rules.class(&t.net_class) else {
+                        return Err(bad_arg(format!(
+                            "no net class '{}' (pcb_rules lists them)",
+                            t.net_class
+                        )));
+                    };
+                    if t.single_ended_ohms.is_none() && t.differential_ohms.is_none() {
+                        return Err(bad_arg(format!(
+                            "{}: give single_ended_ohms, differential_ohms, or both",
+                            t.net_class
+                        )));
+                    }
+                    let value = |f: kicad_domain::rules::ClassField| class.values.get(&f).map(|n| n.0 as f64 / 1e6);
+                    for l in &layers {
+                        let Some(g) = stackup.geometry(l) else { continue };
+                        if let Some(target) = t.single_ended_ohms {
+                            let check = match value(kicad_domain::rules::ClassField::TrackWidth) {
+                                Some(w) => {
+                                    let z = g.line(w, None).z0;
+                                    serde_json::json!({
+                                        "net_class": t.net_class, "layer": l, "kind": "single_ended",
+                                        "width_mm": w, "ohms": round(z), "target_ohms": target,
+                                        "pass": (z - target).abs() <= target * tol,
+                                        "width_that_passes_mm": g.width_for(target, None).map(um),
+                                    })
+                                }
+                                None => serde_json::json!({
+                                    "net_class": t.net_class, "layer": l, "kind": "single_ended", "pass": false,
+                                    "note": "the class sets no track width",
+                                }),
+                            };
+                            checks.push(check);
+                        }
+                        if let Some(target) = t.differential_ohms {
+                            let check = match (
+                                value(kicad_domain::rules::ClassField::DiffPairWidth),
+                                value(kicad_domain::rules::ClassField::DiffPairGap),
+                            ) {
+                                (Some(w), Some(s)) => {
+                                    let z = g.line(w, Some(s)).zdiff.unwrap_or(0.0);
+                                    serde_json::json!({
+                                        "net_class": t.net_class, "layer": l, "kind": "differential",
+                                        "width_mm": w, "gap_mm": s, "ohms": round(z), "target_ohms": target,
+                                        "pass": (z - target).abs() <= target * tol,
+                                        "width_that_passes_mm": g.width_for(target, Some(s)).map(um),
+                                        "gap_that_passes_mm": g.gap_for(target, w).map(um),
+                                    })
+                                }
+                                _ => serde_json::json!({
+                                    "net_class": t.net_class, "layer": l, "kind": "differential", "pass": false,
+                                    "note": "the class sets no diff pair width and gap (pcb_rules_plan sets them)",
+                                }),
+                            };
+                            checks.push(check);
+                        }
+                    }
+                }
+            }
+            let mut warnings = vec![
+                "estimates from closed-form formulas, about ±10%, solder mask not counted: not a field solver; confirm with the board house's stackup before ordering".to_owned(),
+            ];
+            if stackup.source == "default" {
+                warnings.push("the board names no stackup, so KiCad's default two-layer 1.6 mm FR-4 is assumed; set the real one in Board Setup > Physical Stackup".to_owned());
+            }
+            let failing = checks.iter().filter(|c| c["pass"] == false).count();
+            Ok::<_, ToolError>((
+                serde_json::json!({
+                    "stackup": stackup,
+                    "board_thickness_mm": um(stackup.thickness_mm()),
+                    "layers": per_layer,
+                    "class_checks": checks,
+                    "class_checks_failing": failing,
+                }),
+                warnings,
+            ))
+        }
+        .await;
+        match result {
+            Ok((body, warnings)) => envelope::ok(&cid, body, board_provenance(&board), warnings),
             Err(e) => envelope::error(&cid, &e),
         }
     }

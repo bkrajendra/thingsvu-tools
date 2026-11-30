@@ -21,6 +21,7 @@ pub mod footprint_edit;
 pub mod footprint_update;
 pub mod geometry;
 pub mod ids;
+pub mod impedance;
 pub mod layout;
 pub mod mechanical;
 pub mod parts;

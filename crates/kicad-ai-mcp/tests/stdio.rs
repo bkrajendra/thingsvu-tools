@@ -128,6 +128,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_footprint_edit_plan",
             "pcb_footprint_update_plan",
             "pcb_get_footprint",
+            "pcb_impedance",
             "pcb_info",
             "pcb_list_drawings",
             "pcb_list_footprints",
@@ -6006,6 +6007,139 @@ async fn live_phase15_board_is_finished_with_tools_only() {
         drc["result"]["unrouted"].as_u64().unwrap() < drc_placed["result"]["unrouted"].as_u64().unwrap(),
         "the pour and vias connect GND: {drc}"
     );
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// Phase 16.2: impedance from the stackup. A board with no stackup uses KiCad's default (and
+/// says so); a four-layer stackup in the file gives microstrip outside and stripline inside; net
+/// classes are checked against targets in a live session.
+#[tokio::test]
+async fn live_impedance_from_the_stackup() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("impedance", false);
+    let mut mcp = Mcp::start().await;
+    let layer = |r: &Value, name: &str| {
+        r["result"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["layer"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name}: {r}"))
+    };
+
+    // No stackup in the file: the default, and the usual 50 ohm width.
+    let file = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let fid = file["result"]["session_id"].clone();
+    let plain = mcp.call("pcb_impedance", json!({ "session_id": fid })).await;
+    println!("IMPEDANCE default {}", plain["result"]["layers"]);
+    assert_eq!(plain["ok"], true, "{plain}");
+    assert_eq!(plain["result"]["stackup"]["source"], "default");
+    assert!(plain["warnings"].to_string().contains("default"), "{plain}");
+    let top = layer(&plain, "F.Cu");
+    assert_eq!(top["geometry"]["kind"], "microstrip");
+    let w50 = top["width_for_50_ohms_mm"].as_f64().unwrap();
+    assert!((2.6..=3.1).contains(&w50), "{w50}");
+    for bad in [
+        json!({ "session_id": fid, "layers": ["In7.Cu"] }),
+        json!({ "session_id": fid, "width_mm": 0 }),
+        json!({ "session_id": fid, "target_ohms": 500 }),
+        json!({ "session_id": fid, "targets": [{ "net_class": "Default" }] }),
+        json!({ "session_id": fid, "targets": [{ "net_class": "Nope", "single_ended_ohms": 50 }] }),
+    ] {
+        let r = mcp.call("pcb_impedance", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    mcp.call("pcb_close", json!({ "session_id": fid })).await;
+
+    // A four-layer stackup written into a copy of the file.
+    let four = pcb.with_file_name("four-layer.kicad_pcb");
+    let text = std::fs::read_to_string(&pcb).unwrap().replacen(
+        "(setup",
+        "\t(setup\n\t\t(stackup\n\
+         \t\t\t(layer \"F.Cu\" (type \"copper\") (thickness 0.035))\n\
+         \t\t\t(layer \"dielectric 1\" (type \"prepreg\") (thickness 0.2104) (material \"7628\") (epsilon_r 4.4) (loss_tangent 0.02))\n\
+         \t\t\t(layer \"In1.Cu\" (type \"copper\") (thickness 0.0175))\n\
+         \t\t\t(layer \"dielectric 2\" (type \"core\") (thickness 1.065) (material \"FR4\") (epsilon_r 4.6) (loss_tangent 0.02))\n\
+         \t\t\t(layer \"In2.Cu\" (type \"copper\") (thickness 0.0175))\n\
+         \t\t\t(layer \"dielectric 3\" (type \"prepreg\") (thickness 0.2104) (material \"7628\") (epsilon_r 4.4) (loss_tangent 0.02))\n\
+         \t\t\t(layer \"B.Cu\" (type \"copper\") (thickness 0.035))\n\
+         \t\t)\n",
+        1,
+    );
+    std::fs::write(&four, text).unwrap();
+    let file = mcp
+        .call("pcb_open", json!({ "pcb_path": four, "provider": "file" }))
+        .await;
+    let fid = file["result"]["session_id"].clone();
+    let r = mcp
+        .call(
+            "pcb_impedance",
+            json!({ "session_id": fid, "target_ohms": 50, "diff_target_ohms": 90, "gap_mm": 0.2 }),
+        )
+        .await;
+    println!("IMPEDANCE four layers {}", r["result"]["layers"]);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["stackup"]["source"], "board");
+    let outer = layer(&r, "F.Cu");
+    let inner = layer(&r, "In1.Cu");
+    assert_eq!(outer["geometry"]["kind"], "microstrip");
+    assert_eq!(inner["geometry"]["kind"], "stripline");
+    let (wo, wi) = (
+        outer["width_for_target_mm"].as_f64().unwrap(),
+        inner["width_for_target_mm"].as_f64().unwrap(),
+    );
+    // A 0.21 mm prepreg: about 0.35 to 0.45 mm outside; stripline between planes is narrower.
+    assert!((0.3..=0.5).contains(&wo), "{wo}");
+    assert!(wi < wo, "inner {wi} outer {wo}");
+    assert!(inner["width_for_diff_target_mm"].as_f64().unwrap() > 0.0);
+    // A width given: its impedance and delay.
+    let r = mcp
+        .call(
+            "pcb_impedance",
+            json!({ "session_id": fid, "layers": ["F.Cu"], "width_mm": wo, "gap_mm": 0.2 }),
+        )
+        .await;
+    let row = layer(&r, "F.Cu");
+    assert!((row["z0_ohms"].as_f64().unwrap() - 50.0).abs() <= 0.2, "{row}");
+    assert!(row["zdiff_ohms"].as_f64().unwrap() < 100.0, "{row}");
+    assert!(row["delay_ps_per_mm"].as_f64().unwrap() > 5.0, "{row}");
+    mcp.call("pcb_close", json!({ "session_id": fid })).await;
+
+    // Live: the stackup from KiCad, and the net classes against targets.
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let r = mcp
+        .call(
+            "pcb_impedance",
+            json!({ "session_id": id, "targets": [
+                { "net_class": "Default", "single_ended_ohms": 50, "differential_ohms": 90 }
+            ] }),
+        )
+        .await;
+    println!(
+        "IMPEDANCE live classes {} stackup {}",
+        r["result"]["class_checks"], r["result"]["stackup"]["source"]
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let checks = r["result"]["class_checks"].as_array().unwrap();
+    let se = checks
+        .iter()
+        .find(|c| c["kind"] == "single_ended" && c["layer"] == "F.Cu")
+        .unwrap();
+    // A 0.2 mm track on 1.5 mm of FR-4 is far above 50 ohms; the check fails and says what passes.
+    assert_eq!(se["pass"], false, "{se}");
+    assert!(se["ohms"].as_f64().unwrap() > 100.0, "{se}");
+    assert!(se["width_that_passes_mm"].as_f64().unwrap() > 2.0, "{se}");
+    assert!(checks.iter().any(|c| c["kind"] == "differential"), "{r}");
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }
