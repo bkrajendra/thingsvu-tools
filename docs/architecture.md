@@ -429,14 +429,31 @@ How the three providers apply it:
 | `headless` | The same two commits; refuses to start with unsaved changes | The saved file is reloaded, undoing everything |
 | `file` | The text edits go into a verified copy, which replaces the file in one step | The file is untouched |
 
-## Planned: Phases 19 to 21
+### Board setup and long work (Phase 19)
 
-Phases 17 and 18 are built (see "Hierarchical schematics" and "Parts into the project library" above); the rest is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
+**The stackup** (`pcb_stackup_plan`): `kicad_domain::stackup_edit` turns a preset or changes into the stackup wanted and the changes layer by layer. KiCad's API does not write a stackup (`UpdateBoardStackup` is unhandled, 19.0), so `kicad-session::board::stackup` changes the layer count over the API (`SetBoardEnabledLayers`), saves, writes `(setup (stackup …))` into the file (`kicad_sexpr::stackup::write_stackup`), reloads, and reads back (X6). A file session writes its file; the editor's board is refused. **Rules**: custom rules go through `SetCustomDesignRules` live and `kicad_sexpr::dru` (edits by rule name, every other byte kept) on a file; severities and predefined sizes through `SetBoardDesignRules` or `.kicad_pro`.
+
+**Jobs** (`kicad-ai-mcp::jobs`): a long tool called with `background: true` runs itself in a task and returns a job; `job_wait` hands back the tool's own result. The autorouter takes a `RunControl` (a cancel signal and a line handler) down to the process, so progress comes from Freerouting's log and a cancel ends its process tree; a foreground call wires the same control to MCP progress notifications and `notifications/cancelled`.
+
+```mermaid
+flowchart LR
+    CALL["pcb_autoroute_plan<br/>background: true"] --> JOB["jobs.rs<br/>one per board,<br/>state, progress, result"]
+    FG["pcb_autoroute_plan<br/>(foreground)"] -->|"progress token,<br/>notifications/cancelled"| CTRL
+    JOB --> CTRL["RunControl<br/>cancel + line handler"]
+    CTRL --> FR["Freerouting<br/>route_with"]
+    FR -->|"log lines"| PROG["router_progress<br/>pass N of M, unrouted"]
+    PROG --> JOB
+    PROG -->|"notifications/progress"| CLIENT["MCP client"]
+    JOB --> TOOLS["job_status / job_wait /<br/>job_cancel"]
+    CTRL -->|"cancel: end the<br/>process tree"| FR
+```
+
+## Planned: Phases 20 and 21
+
+Phases 17 to 19 are built (see "Hierarchical schematics", "Parts into the project library", and "Board setup and long work" above); the rest is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
 
 | Piece | Crate and module | Fits in as |
 |---|---|---|
-| Stackup and custom rules write (19.1 to 19.5) | `kicad-domain::stackup_edit` and `rules`; `kicad-sexpr::stackup` writes `(setup (stackup …))` and `.kicad_dru`; `kicad-session` writes over the API where KiCad has it | Rules through `pcb_rules_plan` as today; the stackup through the file, then a reopen or revert (X6) |
-| Jobs (19.6 to 19.10) | `kicad-ai-mcp::jobs` | A long call returns a job; the same envelope arrives when it ends; progress and cancel through job tools, MCP progress, and tasks (X7) |
 | Intent (20.1 to 20.5) | `kicad-domain::intent`; stored in `.thingsvu/intent.json` plus KiCad's net classes and `thingsvu:` custom rules (X1) | Derives a rules plan; drives the autorouter's order; adds findings to `pcb_review` |
 | Estimates (21.1 to 21.5) | `kicad-domain::estimates` (resistance network, nodal solve, IPC-2221, impedance as routed) | Read only: `pcb_estimate` and a `pcb_review` block |
 
@@ -451,7 +468,7 @@ flowchart TB
     end
     PLIB --> SPLAN
     SPLAN -->|"update by symbol path"| BOARD["Board"]
-    subgraph SETUP["Board setup (Phase 19)"]
+    subgraph SETUP["Board setup (Phase 19, built)"]
         STK["pcb_stackup_plan<br/>layers, dielectrics, copper"]
         RUL["pcb_rules_plan<br/>+ custom rules, severities"]
     end

@@ -117,6 +117,9 @@ async fn lists_tools_and_returns_envelopes() {
             "checkpoint_restore",
             "fp_get",
             "fp_search",
+            "job_cancel",
+            "job_status",
+            "job_wait",
             "lib_apply_plan",
             "lib_check",
             "lib_import_plan",
@@ -8113,4 +8116,191 @@ async fn live_board_setup_from_plans() {
         .unwrap()
         .contains("thingsvu:clear"));
     mcp.call("pcb_close", json!({ "session_id": id })).await;
+}
+
+/// Freerouting processes still running (by command line), for the cancel checks.
+fn freerouting_processes() -> usize {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "@(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'freerouting' -and $_.Name -notmatch 'powershell' }).Count",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("pgrep").args(["-fc", "freerouting"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    }
+}
+
+/// Phase 19.6 to 19.10: the autoroute, DRC, and an export as background jobs with progress; a job
+/// is waited on in steps and its plan applied; a second job on the board is refused while one runs;
+/// a cancelled autoroute leaves no Freerouting process and no plan; a foreground autoroute reports
+/// MCP progress to a client that gives a progress token, and a client's cancel ends the router.
+#[tokio::test]
+async fn live_long_operations_as_jobs() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") || !freerouting_configured() {
+        eprintln!("skipped: set KICAD_LIVE=1 and set up Freerouting");
+        return;
+    }
+    let pcb = board_fixture("jobs", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-jobs-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"], true);
+    let place = mcp
+        .call("pcb_place_plan", json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }))
+        .await;
+    assert_eq!(apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"], true);
+    let before = freerouting_processes();
+
+    // 1. A background autoroute, waited on in short steps.
+    let started = mcp
+        .call(
+            "pcb_autoroute_plan",
+            json!({ "session_id": id, "background": true, "passes": 20, "time_limit_s": 180 }),
+        )
+        .await;
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["result_state"], "partial", "{started}");
+    let job = started["result"]["job"]["job_id"].clone();
+    assert_eq!(started["result"]["job"]["state"], "running");
+    let busy = mcp.call("pcb_run_drc", json!({ "session_id": id, "background": true })).await;
+    assert_eq!(busy["ok"], false, "one job per board: {busy}");
+    let mut progress: Vec<String> = Vec::new();
+    let done = loop {
+        let w = mcp.call("job_wait", json!({ "job_id": job, "wait_s": 1 })).await;
+        assert_eq!(w["ok"], true, "{w}");
+        let state = w["result"]["job"]["state"].as_str().unwrap().to_owned();
+        if let Some(p) = w["result"]["job"]["progress"].as_str() {
+            if progress.last().map(String::as_str) != Some(p) {
+                progress.push(p.to_owned());
+            }
+        }
+        if state != "running" {
+            break w;
+        }
+    };
+    println!("JOBS progress {progress:?}");
+    println!("JOBS done {}", done["result"]["job"]);
+    assert_eq!(done["result"]["job"]["state"], "done", "{done}");
+    assert_eq!(done["result"]["job"]["fraction"], 1.0);
+    let plan = done["result"]["outcome"].clone();
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert!(progress.len() >= 2, "progress moved: {progress:?}");
+    let status = mcp.call("job_status", json!({})).await;
+    assert!(status["result"]["jobs"].to_string().contains(job.as_str().unwrap()), "{status}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("routed")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+
+    // 2. DRC and an export in the background.
+    let drc = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "background": true, "summary_only": true }))
+        .await;
+    let w = mcp
+        .call("job_wait", json!({ "job_id": drc["result"]["job"]["job_id"], "wait_s": 50 }))
+        .await;
+    println!("JOBS drc {}", w["result"]["outcome"]["result"]);
+    assert_eq!(w["result"]["job"]["state"], "done", "{w}");
+    assert_eq!(w["result"]["outcome"]["ok"], true, "{w}");
+    let out = pcb.parent().unwrap().join("jobs-fab");
+    let export = mcp
+        .call(
+            "pcb_export",
+            json!({ "session_id": id, "background": true, "outputs": ["step"], "output_dir": out,
+                    "accept_problems": true, "acceptance_note": "test" }),
+        )
+        .await;
+    assert_eq!(export["ok"], true, "{export}");
+    let w = mcp
+        .call("job_wait", json!({ "job_id": export["result"]["job"]["job_id"], "wait_s": 50 }))
+        .await;
+    println!("JOBS export {} {}", w["result"]["job"], w["result"]["outcome"]["ok"]);
+    assert_ne!(w["result"]["job"]["state"], "running", "{w}");
+
+    // 3. A cancelled autoroute: no Freerouting left, no plan.
+    let started = mcp
+        .call(
+            "pcb_autoroute_plan",
+            json!({ "session_id": id, "background": true, "keep_existing": false, "passes": 200, "time_limit_s": 300 }),
+        )
+        .await;
+    let job = started["result"]["job"]["job_id"].clone();
+    for _ in 0..100 {
+        let s = mcp.call("job_status", json!({ "job_id": job })).await;
+        let p = s["result"]["job"]["progress"].as_str().unwrap_or_default().to_owned();
+        if p.contains("routing pass") || p.contains("optimizing") || s["result"]["job"]["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let cancelled = mcp.call("job_cancel", json!({ "job_id": job })).await;
+    println!("JOBS cancel {}", cancelled["result"]["job"]);
+    if cancelled["ok"] == true {
+        assert_eq!(cancelled["result"]["job"]["state"], "cancelled", "{cancelled}");
+        assert_eq!(cancelled["result"]["outcome"]["ok"], false, "no plan: {cancelled}");
+    } else {
+        println!("JOBS the router finished before the cancel: {cancelled}");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(freerouting_processes(), before, "no Freerouting process is left");
+
+    // 4. In the foreground with a progress token: MCP progress notifications arrive.
+    let call_id = 9_000_001u64;
+    mcp.send(json!({ "jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+                     "params": { "name": "pcb_autoroute_plan", "_meta": { "progressToken": "route-1" },
+                                 "arguments": { "session_id": id, "keep_existing": false, "passes": 20, "time_limit_s": 180 } } }))
+        .await;
+    let mut notes = Vec::new();
+    let response = loop {
+        let line = tokio::time::timeout(Duration::from_secs(240), mcp.stdout.next_line())
+            .await
+            .expect("response timeout")
+            .unwrap()
+            .expect("server closed stdout");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" {
+            notes.push(message["params"].clone());
+        } else if message["id"] == json!(call_id) {
+            break message;
+        }
+    };
+    println!(
+        "JOBS progress notifications {}: {:?}",
+        notes.len(),
+        notes.iter().map(|n| n["message"].clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(response["result"]["structuredContent"]["ok"], true, "{response}");
+    assert!(!notes.is_empty() && notes.iter().all(|n| n["progressToken"] == "route-1"), "{notes:?}");
+
+    // 5. In the foreground, cancelled by the client: the router ends.
+    let call_id = 9_000_002u64;
+    mcp.send(json!({ "jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+                     "params": { "name": "pcb_autoroute_plan",
+                                 "arguments": { "session_id": id, "keep_existing": false, "passes": 200, "time_limit_s": 300 } } }))
+        .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    mcp.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": call_id, "reason": "test" } }))
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let s = mcp.call("job_status", json!({})).await;
+    assert_eq!(s["ok"], true, "the server still answers: {s}");
+    assert_eq!(freerouting_processes(), before, "the client's cancel ended Freerouting");
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
 }

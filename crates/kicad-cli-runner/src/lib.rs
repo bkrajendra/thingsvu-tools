@@ -18,4 +18,4 @@ pub mod pcb;
 mod run;
 
 pub use install::{discover, InstallSource, KicadInstall, KicadVersion};
-pub use run::{CliError, CliOutput};
+pub use run::{CliError, CliOutput, LineHandler, RunControl};

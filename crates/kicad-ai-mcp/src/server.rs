@@ -24,6 +24,10 @@ use crate::plans::{plan_view, PlanStore, StoredPlan};
 mod checkpoint_tools;
 #[path = "fab_tools.rs"]
 mod fab_tools;
+#[path = "job_tools.rs"]
+mod job_tools;
+#[path = "jobs.rs"]
+mod jobs;
 #[path = "library_tools.rs"]
 mod library_tools;
 #[path = "pcb_tools.rs"]
@@ -56,11 +60,14 @@ zone connection; reference and value text), pcb_footprint_update_plan (a footpri
 or another library footprint, nets kept; mismatched: true for every lib_footprint_mismatch), pcb_silk_plan (board \
 text on silkscreen or copper), pcb_silk_tidy_plan (moves references off pads, parts, other text, and the edge), \
 pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off), pcb_impedance (track and pair widths for an impedance, from the stackup), pcb_diff_pairs (pair lengths, mismatch, gap), pcb_diff_pair_plan (route a pair together), pcb_length_match_plan (meander to match lengths); pcb_rules \
-and pcb_rules_plan read and change net classes, assignments, and minimums; pcb_route_plan draws the \
+and pcb_rules_plan read and change net classes, assignments, minimums, custom rules, severities, and \
+predefined sizes; pcb_stackup_plan sets the layer count and stackup (presets, dielectrics, finish); pcb_route_plan draws the \
 tracks you name, pcb_autoroute_plan routes with Freerouting (whole board, chosen nets, or all but \
 some); pcb_track_edit_plan rips up, re-widths, locks, and unlocks tracks and vias that exist; \
 pcb_list_tracks, pcb_list_footprints (detail: full), pcb_list_drawings, and pcb_list_nets read the \
-board; pcb_run_drc, pcb_review, and pcb_render check it. Sessions and safety: pcb_info and \
+board; pcb_run_drc, pcb_review, and pcb_render check it. Long work (pcb_autoroute_plan, pcb_run_drc, \
+pcb_export, pcb_fab_package, pcb_render) takes background: true and returns a job: job_wait (up to 50 s \
+a call) returns its result, job_status its progress, job_cancel stops it. Sessions and safety: pcb_info and \
 session_status say when the file changed on disk or the editor has unsaved changes; pcb_reload and \
 session_reload read the file again; checkpoint_create, checkpoint_diff, and checkpoint_restore keep \
 and restore copies of the project's files. To order a board: bom_review lists what the parts need \
@@ -98,6 +105,8 @@ struct State {
     pending_updates: Mutex<BTreeMap<String, pcb_tools::PendingUpdate>>,
     /// Library imports planned and applied (Phase 18).
     lib_plans: Mutex<library_tools::LibPlans>,
+    /// Background jobs (Phase 19.6).
+    jobs: jobs::Jobs,
 }
 
 #[derive(Clone)]
@@ -1027,12 +1036,14 @@ impl KicadAiServer {
                 boards: Mutex::new(BTreeMap::new()),
                 pending_updates: Mutex::new(BTreeMap::new()),
                 lib_plans: Mutex::new(Default::default()),
+                jobs: jobs::Jobs::default(),
             }),
             tool_router: Self::tool_router()
                 + Self::pcb_router()
                 + Self::fab_router()
                 + Self::checkpoint_router()
-                + Self::library_router(),
+                + Self::library_router()
+                + Self::job_router(),
         }
     }
 

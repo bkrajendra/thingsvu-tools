@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::run::{run, CliError};
+use crate::run::CliError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Freerouting {
@@ -47,6 +47,8 @@ pub enum RouterError {
     Timeout(Duration),
     #[error("Freerouting exited with {exit_code:?} and wrote no session: {log}")]
     Failed { exit_code: Option<i32>, log: String },
+    #[error("the routing was cancelled; Freerouting and everything it started were ended, and nothing was routed")]
+    Cancelled,
 }
 
 impl Freerouting {
@@ -94,12 +96,19 @@ impl Freerouting {
     }
 
     /// Routes `dsn` and writes the session to `ses`.
-    pub async fn route(
+    pub async fn route(&self, dsn: &Path, ses: &Path, passes: u32, timeout: Duration) -> Result<RouterRun, RouterError> {
+        self.route_with(dsn, ses, passes, timeout, None).await
+    }
+
+    /// As [`Freerouting::route`], with progress and cancelling (Phase 19.8): each log line goes
+    /// to the control's `on_line`, and a cancel ends the router and its helpers.
+    pub async fn route_with(
         &self,
         dsn: &Path,
         ses: &Path,
         passes: u32,
         timeout: Duration,
+        control: Option<crate::run::RunControl>,
     ) -> Result<RouterRun, RouterError> {
         let mut args: Vec<OsString> = Vec::new();
         if self.java.is_some() {
@@ -121,8 +130,9 @@ impl Freerouting {
         ]);
         let launcher = self.java.clone().unwrap_or_else(|| self.program.clone());
         let started = Instant::now();
-        let out = run(&launcher, &args, timeout).await.map_err(|e| match e {
+        let out = crate::run::run_controlled(&launcher, &args, timeout, control).await.map_err(|e| match e {
             CliError::Timeout(t) => RouterError::Timeout(t),
+            CliError::Cancelled => RouterError::Cancelled,
             CliError::Spawn { cli, source } => RouterError::Spawn { program: cli, source },
             other => RouterError::Failed {
                 exit_code: None,

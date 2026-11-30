@@ -26,6 +26,111 @@ pub enum CliError {
     BadReport { path: PathBuf, detail: String },
     #[error("unexpected kicad-cli output: {0}")]
     Unparseable(String),
+    /// Cancelled by the caller (Phase 19.6); the process and everything it started were ended.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+/// Receives each line a controlled process writes.
+pub type LineHandler = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What a caller can do with a running process (Phase 19.6): cancel it (the whole process tree is
+/// ended), and read each line of its output as it comes.
+#[derive(Clone)]
+pub struct RunControl {
+    /// Set to true to cancel.
+    pub cancel: tokio::sync::watch::Receiver<bool>,
+    pub on_line: Option<LineHandler>,
+}
+
+/// As [`run`], with a [`RunControl`]: output is read line by line (each line also given to
+/// `on_line`), and a cancel ends the process tree.
+pub(crate) async fn run_controlled(
+    cli: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    control: Option<RunControl>,
+) -> Result<CliOutput, CliError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let Some(mut control) = control else {
+        return run(cli, args, timeout).await;
+    };
+    let mut command = tokio::process::Command::new(cli);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|source| CliError::Spawn {
+        cli: cli.to_owned(),
+        source,
+    })?;
+    let pid = child.id();
+    let reader = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>, on_line: Option<LineHandler>| {
+        tokio::spawn(async move {
+            let mut text = String::new();
+            if let Some(s) = stream {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(f) = &on_line {
+                        f(&line);
+                    }
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+            text
+        })
+    };
+    let out = reader(
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        control.on_line.clone(),
+    );
+    let err = reader(
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        control.on_line.clone(),
+    );
+    if *control.cancel.borrow() {
+        if let Some(pid) = pid {
+            end_process_tree(pid).await;
+        }
+        return Err(CliError::Cancelled);
+    }
+    let status = tokio::select! {
+        status = child.wait() => status.map_err(|source| CliError::Spawn { cli: cli.to_owned(), source })?,
+        _ = tokio::time::sleep(timeout) => {
+            if let Some(pid) = pid {
+                end_process_tree(pid).await;
+            }
+            return Err(CliError::Timeout(timeout));
+        }
+        _ = async {
+            while control.cancel.changed().await.is_ok() {
+                if *control.cancel.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await
+        } => {
+            if let Some(pid) = pid {
+                end_process_tree(pid).await;
+            }
+            return Err(CliError::Cancelled);
+        }
+    };
+    Ok(CliOutput {
+        exit_code: status.code(),
+        stdout: out.await.unwrap_or_default(),
+        stderr: err.await.unwrap_or_default(),
+    })
 }
 
 /// Runs `cli` with `args`, capturing output. When the deadline passes, the child and every

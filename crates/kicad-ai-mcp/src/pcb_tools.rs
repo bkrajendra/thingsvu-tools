@@ -15,7 +15,8 @@ use kicad_domain::{ErrorCode, Origin, Point, Provenance, Rect, ToolError};
 use kicad_session::{BoardSession, Provider};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
-use rmcp::{tool, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_router, RoleServer};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -112,6 +113,10 @@ pub struct PcbTracksArgs {
 #[serde(deny_unknown_fields)]
 pub struct PcbDrcArgs {
     pub session_id: String,
+    /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
+    /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
+    #[serde(default)]
+    pub background: bool,
     /// Also compare the board with its schematic (parts, footprints, and nets that differ).
     #[serde(default)]
     pub schematic_parity: bool,
@@ -137,6 +142,10 @@ pub struct PcbDrcArgs {
 #[serde(deny_unknown_fields)]
 pub struct PcbRenderArgs {
     pub session_id: String,
+    /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
+    /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
+    #[serde(default)]
+    pub background: bool,
     /// top (default), bottom, left, right, front, or back.
     #[serde(default)]
     pub side: Option<String>,
@@ -417,6 +426,12 @@ pub struct PadConnectionArg {
 #[serde(deny_unknown_fields)]
 pub struct PcbAutorouteArgs {
     pub session_id: String,
+    /// Run in the background (Phase 19.8): returns a job at once, whose progress (the routing pass
+    /// and connections left) job_status and job_wait show; job_wait returns the plan when it is
+    /// done, and job_cancel ends the router. Without it, the call waits for the router and reports
+    /// progress to clients that ask for it (an MCP progress token); a client's cancel ends the router.
+    #[serde(default)]
+    pub background: bool,
     /// Most routing passes (default 20, 1 to 200).
     #[serde(default)]
     pub passes: Option<u32>,
@@ -1341,6 +1356,8 @@ impl KicadAiServer {
             Ok(b) => b,
             Err(e) => return envelope::error(&cid, &e),
         };
+        // Jobs on this board end with it.
+        self.state.jobs.cancel_session(&args.session_id);
         match board.close(args.discard_unsaved).await {
             Ok(discarded) => {
                 self.state.boards.lock().await.remove(&args.session_id);
@@ -1679,6 +1696,19 @@ impl KicadAiServer {
         description = "Run the design rules check on the board as it is now (through kicad-cli, on a \\nsnapshot of a live board, with the zones refilled first unless refill_zones is false) and return the \\ncounts by type and severity, the violations, and the missing connections (unrouted). A big board can \\nhave hundreds of violations: summary_only gives the counts alone, and severity, types, and limit narrow \\nthe list (the counts stay whole and say how many were left out). With schematic_parity, also the \\ndifferences from the schematic. The board's own rules are used. Read-only."
     )]
     pub async fn pcb_run_drc(&self, Parameters(args): Parameters<PcbDrcArgs>) -> CallToolResult {
+        if args.background {
+            let session = args.session_id.clone();
+            return self
+                .start_job("pcb_run_drc", &session, false, move |server, job| {
+                    job.progress("running DRC", None);
+                    Box::pin(async move {
+                        let mut a = args;
+                        a.background = false;
+                        server.pcb_run_drc(Parameters(a)).await
+                    })
+                })
+                .await;
+        }
         let cid = envelope::correlation_id();
         let board = match self.board(&args.session_id).await {
             Ok(b) => b,
@@ -1710,6 +1740,19 @@ impl KicadAiServer {
     )]
     pub async fn pcb_render(&self, Parameters(args): Parameters<PcbRenderArgs>) -> CallToolResult {
         use base64::Engine;
+        if args.background {
+            let session = args.session_id.clone();
+            return self
+                .start_job("pcb_render", &session, false, move |server, job| {
+                    job.progress("rendering", None);
+                    Box::pin(async move {
+                        let mut a = args;
+                        a.background = false;
+                        server.pcb_render(Parameters(a)).await
+                    })
+                })
+                .await;
+        }
         let cid = envelope::correlation_id();
         let board = match self.board(&args.session_id).await {
             Ok(b) => b,
@@ -3500,7 +3543,78 @@ layer count. The stackup is read back and compared."
         name = "pcb_autoroute_plan",
         description = "Plan routing the board with Freerouting, the optional external autorouter \\n(only when configured: install.ps1 -WithFreerouting, or --freerouting <path>; the server never downloads it).\\nThe live board is exported as Specctra DSN (its net classes and rules go with it), routed in a separate \\nheadless process with a pass and time limit (default 20 passes, 120 s; no network calls), and the session \\nis summarized: per net the segments, vias, length, layers, and narrowest track, Freerouting's own unrouted \\nand violation counts, and the unlocked tracks and vias the import will replace (locked ones are kept). \\nA wire the router draws narrower than the board's minimum track width is widened to it (the plan says how many), \\nand vias that join fewer than two layers are removed after the import. Nothing changes. Apply with pcb_apply_plan: KiCad imports the session, and the board is read back and \\nchecked with DRC before and after; no footprint may move. \\nnets routes only those nets and exclude_nets leaves some alone (their tracks stay); keep_existing (default true) keeps every track and via already drawn and routes what is left, false rips up the unlocked ones of the nets it routes first (locked tracks always stay); net classes (pcb_rules_plan) give nets their widths; the time limit ends the router and everything it started. \\nThis is the tool for complex routing: multi-pad nets and anything that must find a way around parts. session_status says whether Freerouting is configured."
     )]
-    pub async fn pcb_autoroute_plan(&self, Parameters(args): Parameters<PcbAutorouteArgs>) -> CallToolResult {
+    pub async fn pcb_autoroute_plan(
+        &self,
+        Parameters(args): Parameters<PcbAutorouteArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let passes = args.passes.unwrap_or(20);
+        if args.background {
+            let session = args.session_id.clone();
+            return self
+                .start_job("pcb_autoroute_plan", &session, true, move |server, job| {
+                    job.progress("exporting the board for the router", Some(0.0));
+                    let progress_job = job.clone();
+                    let on_line: kicad_cli_runner::LineHandler = Arc::new(move |line: &str| {
+                        if let Some((text, fraction)) = super::jobs::router_progress(line, passes) {
+                            progress_job.progress(text, fraction);
+                        }
+                    });
+                    let control = job.control(Some(on_line));
+                    Box::pin(async move { server.autoroute_core(args, Some(control)).await })
+                })
+                .await;
+        }
+        // In the foreground: the client's cancel ends the router, and progress goes to a client
+        // that gave a progress token. The work runs in its own task so a cancel still ends the
+        // router's processes even when the request itself is dropped.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ct = context.ct.clone();
+        let watcher = tokio::spawn(async move {
+            ct.cancelled().await;
+            let _ = cancel_tx.send(true);
+        });
+        let on_line: Option<kicad_cli_runner::LineHandler> = context.meta.get_progress_token().map(|token| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, f64)>();
+            let peer = context.peer.clone();
+            tokio::spawn(async move {
+                let mut last = 0.0f64;
+                while let Some((text, fraction)) = rx.recv().await {
+                    last = last.max(fraction * 100.0);
+                    let note = rmcp::model::ProgressNotificationParam::new(token.clone(), last)
+                        .with_total(100.0)
+                        .with_message(text);
+                    let _ = peer.notify_progress(note).await;
+                }
+            });
+            let f: kicad_cli_runner::LineHandler = Arc::new(move |line: &str| {
+                if let Some((text, fraction)) = super::jobs::router_progress(line, passes) {
+                    let _ = tx.send((text, fraction.unwrap_or(0.0)));
+                }
+            });
+            f
+        });
+        let control = kicad_cli_runner::RunControl { cancel: cancel_rx, on_line };
+        let server = self.clone();
+        let result = tokio::spawn(async move { server.autoroute_core(args, Some(control)).await }).await;
+        watcher.abort();
+        match result {
+            Ok(r) => r,
+            Err(e) => envelope::error(
+                &envelope::correlation_id(),
+                &ToolError::new(ErrorCode::KicadError, format!("the autoroute stopped unexpectedly: {e}")),
+            ),
+        }
+    }
+
+    /// The autoroute itself (Phase 19.8): plans a route of the board with Freerouting, which the
+    /// control can cancel and whose log lines it receives.
+    pub(crate) async fn autoroute_core(
+        &self,
+        args: PcbAutorouteArgs,
+        control: Option<kicad_cli_runner::RunControl>,
+    ) -> CallToolResult {
+        let cancelled = control.as_ref().map(|c| c.cancel.clone());
         let cid = envelope::correlation_id();
         let board = match self.board(&args.session_id).await {
             Ok(b) => b,
@@ -3592,9 +3706,15 @@ layer count. The stackup is read back and compared."
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {e}", dsn.display())))?;
             let scope = (routed, left_alone, keep_existing, ripped);
             let run = router
-                .route(&dsn, &ses, passes, Duration::from_secs(limit))
+                .route_with(&dsn, &ses, passes, Duration::from_secs(limit), control)
                 .await
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
+            if cancelled.as_ref().is_some_and(|c| *c.borrow()) {
+                return Err(ToolError::new(
+                    ErrorCode::KicadError,
+                    "the routing was cancelled; nothing was planned and the board is as it was",
+                ));
+            }
             let read_ses = || {
                 std::fs::read_to_string(&ses)
                     .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot read the session: {e}")))

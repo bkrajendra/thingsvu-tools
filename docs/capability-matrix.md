@@ -67,14 +67,21 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Save (`pcb_save`) | ipc | ipc | not applicable |
 
 
-## Planned capabilities (Phases 19 to 21)
+## Board setup and jobs (Phase 19)
+
+| Capability | Headless | GUI | File |
+|---|---|---|---|
+| Stackup and layer count (`pcb_stackup_plan`) | ipc (`SetBoardEnabledLayers`), then project_file: saved, stackup written, reloaded (`UpdateBoardStackup` is unhandled); no unsaved changes | unavailable: the reload would drop the editor's work | project_file; the layer count cannot change |
+| Custom rules (`pcb_rules_plan` `custom_rules`) | ipc (`SetCustomDesignRules`; KiCad checks the condition) | ipc | project_file (`.kicad_dru`, checked by kicad_cli DRC on a copy) |
+| Severities and predefined sizes | ipc (`SetBoardDesignRules`) | ipc | project_file (`.kicad_pro`) |
+| Jobs (`background: true`, `job_status`, `job_wait`, `job_cancel`) | server | server | server |
+| MCP progress and cancel (foreground `pcb_autoroute_plan`) | server | server | not applicable (needs a live board) |
+
+## Planned capabilities (Phases 20 and 21)
 
 Not built yet; see [design-depth-plan.md](design-depth-plan.md). Each is probed before it is reported, as now.
 
 | Capability | Headless | GUI | File |
 |---|---|---|---|
-| `pcb.stackup_write` (19.2) | project_file, then reopen (`UpdateBoardStackup` is unimplemented) | project_file and revert, only with no unsaved changes | project_file |
-| `pcb.custom_rules` (19.3) | ipc (`SetCustomDesignRules`) | ipc | project_file (`.kicad_dru`) |
-| `jobs`: wait and cancel long calls (19.6 to 19.10) | server | server | server |
 | `pcb.intent` (20.2) | project_file (`.thingsvu/intent.json`) + ipc rules | same | project_file |
 | `pcb.estimate` (21.5) | ipc board model | ipc | project_file |

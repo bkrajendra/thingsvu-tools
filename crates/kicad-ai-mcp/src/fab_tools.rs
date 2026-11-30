@@ -58,6 +58,10 @@ pub enum ExportKind {
 #[serde(deny_unknown_fields)]
 pub struct PcbExportArgs {
     pub session_id: String,
+    /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
+    /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
+    #[serde(default)]
+    pub background: bool,
     /// What to write (default gerbers, drill, positions).
     #[serde(default)]
     pub outputs: Option<Vec<ExportKind>>,
@@ -84,6 +88,10 @@ fn jlcpcb() -> BomPreset {
 #[serde(deny_unknown_fields)]
 pub struct PcbFabPackageArgs {
     pub session_id: String,
+    /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
+    /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
+    #[serde(default)]
+    pub background: bool,
     /// jlcpcb (default): JLCPCB's BOM and placement (CPL) columns. generic: KiCad's columns.
     #[serde(default = "jlcpcb")]
     pub preset: BomPreset,
@@ -646,6 +654,19 @@ reader) and only then copied into the project. A checks report (<board>-checks.j
 Nothing is uploaded."
     )]
     pub async fn pcb_export(&self, Parameters(args): Parameters<PcbExportArgs>) -> CallToolResult {
+        if args.background {
+            let session = args.session_id.clone();
+            return self
+                .start_job("pcb_export", &session, false, move |server, job| {
+                    job.progress("exporting", None);
+                    Box::pin(async move {
+                        let mut a = args;
+                        a.background = false;
+                        server.pcb_export(Parameters(a)).await
+                    })
+                })
+                .await;
+        }
         let cid = envelope::correlation_id();
         if let Err(e) = self.refuse_if_read_only() {
             return envelope::error(&cid, &e);
@@ -747,6 +768,19 @@ first, with the same accept_problems rule. The schematic file on disk is used fo
 Every file is read back before it is copied into the project. Nothing is uploaded. Run bom_review first to find parts with no footprint or part number; use pcb_export when only one kind of file is wanted."
     )]
     pub async fn pcb_fab_package(&self, Parameters(args): Parameters<PcbFabPackageArgs>) -> CallToolResult {
+        if args.background {
+            let session = args.session_id.clone();
+            return self
+                .start_job("pcb_fab_package", &session, false, move |server, job| {
+                    job.progress("building the fab package", None);
+                    Box::pin(async move {
+                        let mut a = args;
+                        a.background = false;
+                        server.pcb_fab_package(Parameters(a)).await
+                    })
+                })
+                .await;
+        }
         let cid = envelope::correlation_id();
         if let Err(e) = self.refuse_if_read_only() {
             return envelope::error(&cid, &e);
