@@ -825,6 +825,19 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
         }
     }
 
+    if edits
+        .iter()
+        .any(|e| matches!(e, SheetEdit::Add { new_file: false, .. }))
+    {
+        // The new instance repeats the references of the first until annotated, so the netlist
+        // cannot be compared part by part; the sheets are checked, and sch_annotate_plan follows.
+        plan.expected_nets.clear();
+        findings.push(warn(
+            "SHEET_NEEDS_ANNOTATION",
+            "the new instance starts with the references of the sheet it copies; run sch_annotate_plan after applying"
+                .into(),
+        ));
+    }
     if edits.is_empty() && plan.operations.is_empty() && !crate::validation::has_errors(&findings) {
         findings.push(warn("NOTHING_TO_CHANGE", "the plan changes nothing".into()));
     }

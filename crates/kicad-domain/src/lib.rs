@@ -4,6 +4,7 @@
 //! Nothing here depends on how KiCad is reached (IPC, files, or CLI). Backends translate between
 //! these types and KiCad's own representations.
 
+pub mod annotate;
 pub mod arrange;
 pub mod board;
 pub mod board_detail;

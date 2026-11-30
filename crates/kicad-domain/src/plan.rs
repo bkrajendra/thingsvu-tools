@@ -235,6 +235,9 @@ pub struct OperationPlan {
     /// Sheet symbols added, changed, or removed on the target sheet (Phase 17.4).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sheet_edits: Vec<crate::sheet_edit::SheetEdit>,
+    /// References changed per sheet instance (Phase 17.6); nothing else is in such a plan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reference_changes: Vec<crate::annotate::ReferenceChange>,
     pub expected_nets: Vec<ExpectedNet>,
     /// Component logical id → planned reference.
     pub references: BTreeMap<LogicalId, String>,

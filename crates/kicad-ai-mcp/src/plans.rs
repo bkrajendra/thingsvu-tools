@@ -175,6 +175,7 @@ pub fn plan_view(plan_id: &str, plan: &OperationPlan) -> Value {
         "operations": plan.operations.iter().map(operation_view).collect::<Vec<_>>(),
         "target_sheet": plan.target_sheet.as_ref().map(|t| t.path.clone()),
         "sheet_edits": plan.sheet_edits,
+        "reference_changes": plan.reference_changes,
         "expected_nets": plan.expected_nets,
     })
 }

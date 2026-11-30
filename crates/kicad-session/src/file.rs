@@ -660,6 +660,71 @@ impl FileSession {
         Ok((verification, vec![], backup_paths.first().cloned()))
     }
 
+    /// Sets references per instance (Phase 17.6) in every file concerned, checked together.
+    async fn apply_references_file(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
+        let sheets = self.sheets()?;
+        let stem = self
+            .document_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut by_file: BTreeMap<String, Vec<&kicad_domain::annotate::ReferenceChange>> = BTreeMap::new();
+        for c in &plan.reference_changes {
+            let inst = sheets.tree.by_ids(&c.ids).ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::StalePlan,
+                    format!("sheet {} is gone; make a new plan", c.sheet),
+                )
+            })?;
+            by_file.entry(inst.file.clone()).or_default().push(c);
+        }
+        let mut changes = BTreeMap::new();
+        for (file, list) in by_file {
+            let (path, doc) = &sheets.files[&file];
+            let project = doc.project_name().map(str::to_owned).unwrap_or_else(|| stem.clone());
+            let root_file = *path == self.document_path;
+            let edits: Vec<(String, String, String)> = list
+                .iter()
+                .map(|c| {
+                    (
+                        c.symbol_id.clone(),
+                        kicad_domain::hierarchy::uuid_path(&c.ids),
+                        c.to.clone(),
+                    )
+                })
+                .collect();
+            let text = kicad_sexpr::set_instance_references(doc, &edits, &project, root_file)
+                .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot set references in {file}: {e}")))?;
+            changes.insert(path.clone(), Some(text));
+        }
+        let (verification, _, backup_path) = self
+            .commit_files(plan, &changes, |staged| {
+                let (left, _) = kicad_domain::annotate::plan_annotation(
+                    &staged.tree,
+                    &staged.designs(),
+                    kicad_domain::annotate::Scheme::FirstFree,
+                );
+                left.iter()
+                    .map(|c| format!("{} on {} is still repeated", c.from, c.sheet))
+                    .collect()
+            })
+            .await?;
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: 0,
+            labels_created: 0,
+            undo_steps: 0,
+            verification,
+            verified: true,
+            backup_path,
+            moved: 0,
+            removed: 0,
+            fields_changed: plan.reference_changes.len(),
+            placements_checked: 0,
+            placement_problems: vec![],
+        })
+    }
+
     /// Applies sheet edits (Phase 17.4) to the plan's sheet file, with the labels that connect
     /// pins, new files written, and removed files deleted, all checked together.
     async fn apply_sheet_edits_file(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
@@ -1098,6 +1163,9 @@ impl FileSession {
         }
         if !plan.sheet_edits.is_empty() {
             return self.apply_sheet_edits_file(plan).await;
+        }
+        if !plan.reference_changes.is_empty() {
+            return self.apply_references_file(plan).await;
         }
         if let Some(target) = plan.target_sheet.as_ref().filter(|t| !t.is_root()) {
             return self.apply_on_sheet(plan, target).await;

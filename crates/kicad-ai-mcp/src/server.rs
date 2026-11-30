@@ -46,7 +46,8 @@ fp_search and fp_get find footprints; sch_run_erc and sch_render check the resul
 schematics: sch_hierarchy lists the sheets (paths such as /CH1/), their pins and labels; pass a sheet as \
 `sheet` to sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, sch_review, and sch_label_plan \
 (kind: global or hierarchical); sch_sheet_plan adds, syncs, connects, moves, renames, and removes \
-sub-sheets (each instance of a shared sheet has its own references). Board: \
+sub-sheets (each instance of a shared sheet has its own references; sch_annotate_plan makes repeated \
+ones unique). Board: \
 pcb_update_from_schematic_plan brings the schematic in; pcb_outline_plan, pcb_place_plan, \
 pcb_move_plan, pcb_footprint_attrs_plan (DNP, BOM, position-file flags), pcb_footprint_edit_plan (pad hole, size, \
 zone connection; reference and value text), pcb_footprint_update_plan (a footprint from the library again, \
@@ -153,6 +154,23 @@ pub struct CloseArgs {
 #[serde(deny_unknown_fields)]
 pub struct SessionArgs {
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotateArgs {
+    pub session_id: String,
+    /// `sheet_x100` (default: the sheet's page number times 100, so page 3's parts are R301,
+    /// C302, …) or `first_free` (the lowest number not in use).
+    #[serde(default)]
+    pub scheme: Option<AnnotateSchemeArg>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotateSchemeArg {
+    SheetX100,
+    FirstFree,
 }
 
 /// A pin of a sheet symbol in `sch_sheet_plan`.
@@ -1891,6 +1909,46 @@ sheet); in the editor it is refused. Every sheet and net is read back after sch_
                 pin_points: &pin_points,
             };
             Ok::<_, ToolError>(kicad_domain::sheet_edit::plan_sheets(&input, &request))
+        }
+        .await;
+        self.store_and_reply(&cid, &session, plan).await
+    }
+
+    #[tool(
+        name = "sch_annotate_plan",
+        description = "Give every part in the project its own reference. A sheet used several times gives \
+each instance its own references, but a new instance, or a part placed in a shared sheet, starts with \
+another instance's: those repeated references, and unannotated ones (R?), get new ones, the first instance \
+(by page) keeping its own. scheme: sheet_x100 (default; page 3's parts become R301, C302, …) or first_free. \
+Units of one part are renamed together. Checked after applying: no reference is repeated. Returns a plan_id."
+    )]
+    pub async fn sch_annotate_plan(&self, Parameters(args): Parameters<AnnotateArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let plan = async {
+            let (tree, designs) = self.all_sheets(&session).await?;
+            let scheme = match args.scheme {
+                Some(AnnotateSchemeArg::FirstFree) => kicad_domain::annotate::Scheme::FirstFree,
+                _ => kicad_domain::annotate::Scheme::SheetTimes100,
+            };
+            let (changes, mut findings) = kicad_domain::annotate::plan_annotation(&tree, &designs, scheme);
+            if changes.is_empty() {
+                findings.push(kicad_domain::Finding {
+                    severity: kicad_domain::Severity::Warning,
+                    code: "NOTHING_TO_CHANGE",
+                    message: "every part already has its own reference".into(),
+                    objects: vec![],
+                });
+            }
+            Ok::<_, ToolError>(OperationPlan {
+                circuit: "annotate".into(),
+                reference_changes: changes,
+                findings,
+                ..Default::default()
+            })
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await

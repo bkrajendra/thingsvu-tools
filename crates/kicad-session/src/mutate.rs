@@ -369,6 +369,9 @@ impl Session {
         if !plan.sheet_edits.is_empty() {
             return self.apply_sheet_edits(plan).await;
         }
+        if !plan.reference_changes.is_empty() {
+            return self.apply_references(plan).await;
+        }
 
         if !plan.moves.is_empty()
             || !plan.removals.is_empty()

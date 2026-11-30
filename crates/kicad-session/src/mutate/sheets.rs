@@ -385,6 +385,116 @@ impl Session {
         Ok(report)
     }
 
+    /// Sets references per instance (Phase 17.6): each symbol updated with its new reference in a
+    /// request made on that instance's sheet path, which changes that instance only (17.0). Read
+    /// back by planning the annotation again, which must find nothing repeated.
+    pub(super) async fn apply_references(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
+        use kicad_ipc::proto::kiapi::schematic::types::SchematicSymbolInstance;
+        let tree = self.hierarchy().await?;
+        let mut by_instance: std::collections::BTreeMap<Vec<String>, Vec<&kicad_domain::annotate::ReferenceChange>> =
+            Default::default();
+        for c in &plan.reference_changes {
+            by_instance.entry(c.ids.clone()).or_default().push(c);
+        }
+        let use_commit = self.capabilities().is_available(Capability::Commits);
+        let mut docs = Vec::new();
+        for (ids, list) in &by_instance {
+            let inst = tree.by_ids(ids).ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::StalePlan,
+                    format!("sheet {} is gone; make a new plan", list[0].sheet),
+                )
+            })?;
+            let sheet = if inst.is_root() { None } else { Some(inst) };
+            docs.push((self.doc_for(sheet).await?, list.clone()));
+        }
+        let header0 = || {
+            Some(ItemHeader {
+                document: Some(self.document.clone()),
+                ..Default::default()
+            })
+        };
+        let mut inner = self.inner.lock().await;
+        let client = &mut inner.client;
+        let commit = begin_commit(client, use_commit, &header0).await?;
+        let step = async {
+            for (doc, list) in &docs {
+                let header = Some(ItemHeader {
+                    document: Some(doc.clone()),
+                    ..Default::default()
+                });
+                let r: GetItemsResponse = client
+                    .call(&GetItems {
+                        header: header.clone(),
+                        types: vec![KiCadObjectType::KotSchSymbol as i32],
+                    })
+                    .await
+                    .map_err(|e| from_ipc_error(&e, true))?;
+                let mut items = Vec::new();
+                for any in r
+                    .items
+                    .iter()
+                    .filter(|a| a.type_url == SchematicSymbolInstance::type_url())
+                {
+                    let Ok(mut s) = any.to_msg::<SchematicSymbolInstance>() else {
+                        continue;
+                    };
+                    let id = s.id.as_ref().map(|k| k.value.to_ascii_lowercase()).unwrap_or_default();
+                    if let Some(c) = list.iter().find(|c| c.symbol_id.eq_ignore_ascii_case(&id)) {
+                        if let Some(t) = s.reference_field.as_mut().and_then(|f| f.text.as_mut()) {
+                            t.text = c.to.clone();
+                        }
+                        items.push(encode(&s)?);
+                    }
+                }
+                if items.len() != list.len() {
+                    return Err(ToolError::new(
+                        ErrorCode::StalePlan,
+                        "some symbols of the plan are no longer on their sheet; make a new plan",
+                    ));
+                }
+                let _: UpdateItemsResponse = client
+                    .call(&UpdateItems { header, items })
+                    .await
+                    .map_err(|e| from_ipc_error(&e, true))?;
+            }
+            Ok::<_, ToolError>(())
+        }
+        .await;
+        if let Err(err) = step {
+            let _ = end_commit(client, commit, false, "", &header0).await;
+            return Err(err.with_mutation_state(MutationState::Unknown));
+        }
+        end_commit(client, commit, true, "AI: annotate", &header0).await?;
+        drop(inner);
+        let tree = self.hierarchy().await?;
+        let mut designs = std::collections::BTreeMap::new();
+        for i in tree.instances() {
+            let sheet = if i.is_root() { None } else { Some(i) };
+            designs.insert(i.path.clone(), self.design_on(sheet).await?);
+        }
+        let (left, _) =
+            kicad_domain::annotate::plan_annotation(&tree, &designs, kicad_domain::annotate::Scheme::FirstFree);
+        let problems: Vec<String> = left
+            .iter()
+            .map(|c| format!("{} on {} is still repeated", c.from, c.sheet))
+            .collect();
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: 0,
+            labels_created: 0,
+            undo_steps: if use_commit { 1 } else { 0 },
+            verification: vec![],
+            verified: problems.is_empty(),
+            backup_path: None,
+            moved: 0,
+            removed: 0,
+            fields_changed: plan.reference_changes.len(),
+            placements_checked: plan.reference_changes.len(),
+            placement_problems: problems,
+        })
+    }
+
     /// The sheet edits read back: each sheet there (or gone) with its name and pins.
     async fn check_sheets(&self, plan: &OperationPlan) -> Result<Vec<String>, ToolError> {
         let design = self.design_on(plan.target_sheet.as_ref()).await?;

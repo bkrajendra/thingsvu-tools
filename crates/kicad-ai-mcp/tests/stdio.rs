@@ -156,6 +156,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_track_edit_plan",
             "pcb_update_from_schematic_plan",
             "pcb_zone_plan",
+            "sch_annotate_plan",
             "sch_apply_plan",
             "sch_arrange_plan",
             "sch_create_demo_circuit",
@@ -7457,6 +7458,137 @@ async fn live_sheet_plans() {
         if provider == "headless" {
             mcp.call("sch_save", json!({ "session_id": id })).await;
         }
+        mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+            .await;
+    }
+}
+
+/// Phase 17.6: a fifth channel as another instance of the channel sheet, then references made
+/// unique per instance, headless and file.
+#[tokio::test]
+async fn live_repeated_sheet_annotated() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    for provider in ["headless", "file"] {
+        let Some(dir) = demo_copy("multichannel", &format!("annotate-{provider}")) else {
+            return;
+        };
+        let root = dir.join("multichannel_mixer.kicad_sch");
+        let mut mcp = Mcp::start().await;
+        if provider == "file" {
+            // The demo is in KiCad 9's format; a headless save brings it to the current one.
+            let o = mcp
+                .call(
+                    "session_open",
+                    json!({ "schematic_path": root, "provider": "headless" }),
+                )
+                .await;
+            let id = o["result"]["session_id"].clone();
+            mcp.call("sch_save", json!({ "session_id": id })).await;
+            mcp.call("session_close", json!({ "session_id": id })).await;
+        }
+        let opened = mcp
+            .call("session_open", json!({ "schematic_path": root, "provider": provider }))
+            .await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["result"]["session_id"].clone();
+        let key = |n: &str| format!("annotate-{provider}-{n}-{}", std::process::id());
+        let plan = mcp
+            .call(
+                "sch_sheet_plan",
+                json!({ "session_id": id, "add": [{ "name": "CH5", "file": "channel_strip.kicad_sch", "x_mm": 74.93, "y_mm": 100,
+                        "width_mm": 40.64, "height_mm": 5.08, "pins": [{ "name": "OUT", "shape": "output" }] }] }),
+            )
+            .await;
+        assert!(plan.to_string().contains("SHEET_NEEDS_ANNOTATION"), "{plan}");
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("add")).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let ch5 = mcp
+            .call("sch_list_symbols", json!({ "session_id": id, "sheet": "CH5" }))
+            .await;
+        let ch1 = mcp
+            .call("sch_list_symbols", json!({ "session_id": id, "sheet": "CH1" }))
+            .await;
+        let refs = |v: &Value| -> std::collections::BTreeSet<String> {
+            v["result"]["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["reference"].as_str().unwrap().to_owned())
+                .filter(|r| !r.starts_with('#'))
+                .collect()
+        };
+        println!(
+            "ANNOTATE {provider} CH5 before {:?}",
+            refs(&ch5).iter().take(5).collect::<Vec<_>>()
+        );
+        let _ = &ch1;
+        let all = refs(
+            &mcp.call("sch_list_symbols", json!({ "session_id": id, "sheet": "all" }))
+                .await,
+        );
+        let mut others = std::collections::BTreeSet::new();
+        for ch in ["CH1", "CH2", "CH3", "CH4"] {
+            others.extend(refs(
+                &mcp.call("sch_list_symbols", json!({ "session_id": id, "sheet": ch }))
+                    .await,
+            ));
+        }
+        let _ = all;
+        assert!(
+            !refs(&ch5).is_disjoint(&others),
+            "a new instance repeats another's references"
+        );
+
+        let plan = mcp.call("sch_annotate_plan", json!({ "session_id": id })).await;
+        let changes = plan["result"]["reference_changes"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        println!(
+            "ANNOTATE {provider} plan: {changes} changes, first {}",
+            plan["result"]["reference_changes"][0]
+        );
+        assert!(changes > 20, "{plan}");
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("annotate")).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let ch5 = refs(
+            &mcp.call("sch_list_symbols", json!({ "session_id": id, "sheet": "CH5" }))
+                .await,
+        );
+        println!(
+            "ANNOTATE {provider} CH5 after {:?}",
+            ch5.iter().take(6).collect::<Vec<_>>()
+        );
+        let mut others = std::collections::BTreeSet::new();
+        for ch in ["CH1", "CH2", "CH3", "CH4", "/"] {
+            others.extend(refs(
+                &mcp.call("sch_list_symbols", json!({ "session_id": id, "sheet": ch }))
+                    .await,
+            ));
+        }
+        assert!(ch5.is_disjoint(&others), "{ch5:?}");
+        assert!(
+            ch5.iter().all(|r| r.chars().any(|c| c == '6')),
+            "page 6 numbers: {ch5:?}"
+        );
+        let again = mcp.call("sch_annotate_plan", json!({ "session_id": id })).await;
+        assert!(again.to_string().contains("NOTHING_TO_CHANGE"), "{again}");
+        let nets = mcp.call("sch_get_netlist", json!({ "session_id": id })).await;
+        assert!(
+            !nets["result"]["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["name"].as_str().unwrap().ends_with("_1")),
+            "no net is named twice once references are unique"
+        );
+        let erc = mcp.call("sch_run_erc", json!({ "session_id": id })).await;
+        println!("ANNOTATE {provider} erc {}", erc["result"]["summary"]);
         mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
             .await;
     }

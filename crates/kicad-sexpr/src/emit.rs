@@ -941,6 +941,108 @@ fn sheet_node(
     item("sheet", args)
 }
 
+/// Sets symbols' references for one instance (Phase 17.6): `(symbol uuid, instance uuid path,
+/// reference)`. The symbol's instance record for that path is changed, or added when it has none;
+/// on the root instance the `Reference` property is set too.
+pub fn set_instance_references(
+    doc: &Document,
+    changes: &[(String, String, String)],
+    project: &str,
+    root_instance: bool,
+) -> Result<String, EmitError> {
+    let text = doc.text();
+    let mut edits = Vec::new();
+    for (uuid, path, reference) in changes {
+        let node = doc
+            .item("symbol", uuid)
+            .ok_or_else(|| EmitError::ItemNotFound("symbol", uuid.clone()))?;
+        let record = node
+            .child("instances")
+            .into_iter()
+            .flat_map(|i| i.children("project"))
+            .flat_map(|p| p.children("path"))
+            .find(|p| p.arg_text(0).is_some_and(|a| a.eq_ignore_ascii_case(path)));
+        match record.and_then(|r| r.child("reference")) {
+            Some(r) => edits.push(Edit {
+                range: r.span.clone(),
+                text: format!("(reference {})", crate::node::quote(reference)),
+            }),
+            None => {
+                let unit = node.child_text("unit").unwrap_or("1");
+                let lines = format!(
+                    "				(path {}
+					(reference {})
+					(unit {unit})
+				)
+",
+                    crate::node::quote(path),
+                    crate::node::quote(reference)
+                );
+                let project_node = node
+                    .child("instances")
+                    .into_iter()
+                    .flat_map(|i| i.children("project"))
+                    .next();
+                match (project_node, node.child("instances")) {
+                    (Some(p), _) => {
+                        let (pos, t) = before_close(text, p, &lines);
+                        edits.push(Edit {
+                            range: pos..pos,
+                            text: t,
+                        });
+                    }
+                    (None, Some(i)) => {
+                        let block = format!(
+                            "			(project {}
+{lines}			)
+",
+                            crate::node::quote(project)
+                        );
+                        let (pos, t) = before_close(text, i, &block);
+                        edits.push(Edit {
+                            range: pos..pos,
+                            text: t,
+                        });
+                    }
+                    (None, None) => {
+                        let block = format!(
+                            "		(instances
+			(project {}
+{lines}			)
+		)
+",
+                            crate::node::quote(project)
+                        );
+                        let (pos, t) = before_close(text, node, &block);
+                        edits.push(Edit {
+                            range: pos..pos,
+                            text: t,
+                        });
+                    }
+                }
+            }
+        }
+        if root_instance {
+            if let Some(value) = node
+                .children("property")
+                .find(|p| p.arg_text(0) == Some("Reference"))
+                .and_then(|p| p.arg(1))
+            {
+                edits.push(Edit {
+                    range: value.span.clone(),
+                    text: crate::node::quote(reference),
+                });
+            }
+        }
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start, e.range.end)));
+    let mut out = text.to_owned();
+    for edit in edits {
+        out.replace_range(edit.range, &edit.text);
+    }
+    Ok(out)
+}
+
 /// Writes sheet edits (Phase 17.4) into a sheet's text: new sheet symbols before the sheet's
 /// instance list, pins added and removed, sheets moved (their pins and fields with them),
 /// resized, renamed, and removed. `parent_instance` is the instance path the new sheets' page
