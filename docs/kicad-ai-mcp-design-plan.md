@@ -717,7 +717,7 @@ Exit: all Tier 2 acceptance criteria.
 **Phase 11 (v0.6.0).** Board sessions (`pcb_open` for headless, gui, and file), `pcb_info`, `pcb_list_footprints`, `pcb_get_footprint`, `pcb_list_nets`, `pcb_list_tracks`, `pcb_run_drc`, `pcb_render`, `pcb_review`, and `pcb_update_from_schematic_plan` with `pcb_apply_plan` (KiCad's netlist import, dry run first, read back and checked against the netlist). Details: docs/tasks.md, Phase 11.
 
 ### Later
-PCB tools and BOM/part tooling are planned in [pcb-and-bom-plan.md](pcb-and-bom-plan.md) (Phases 10 to 13). Also later: hierarchical sheets, multi-unit symbols, design-review checks, simulation hand-off, MCP prompts/resources and a bundled skill with KiCad conventions, on-demand tool groups, enclosure integration (§16.1).
+PCB tools and BOM/part tooling are planned in [pcb-and-bom-plan.md](pcb-and-bom-plan.md) (Phases 10 to 13). Hierarchical sheets, real parts into a project library, stackup and rules write, long operations, intent-driven routing, and electrical estimates are planned in [design-depth-plan.md](design-depth-plan.md) (Phases 17 to 21). Also later: multi-unit symbols, design-review checks, simulation hand-off, MCP prompts/resources and a bundled skill with KiCad conventions, on-demand tool groups, enclosure integration (§16.1).
 
 ---
 

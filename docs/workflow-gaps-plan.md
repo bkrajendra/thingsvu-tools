@@ -89,7 +89,7 @@ Not from the ESP32-S3 list: open items from Phases 9 to 13 that the project owne
 Left where they are, and why:
 - **A router of our own**: no. Freerouting does the complex routing (W6); `pcb_route_plan` stays an explicit-track tool and its path finder is not extended. Phase 14 makes the autorouter easier to steer (row 20) instead.
 - **Text placement on the board (silkscreen)**: already row 17 (Phase 15).
-- **KiCad 10 board editing (12.9)**: only if asked. **Hierarchical sheets, global labels, multi-unit symbols**, boxes that follow their parts, the two unexplained tidy removals, and the re-pin to KiCad 11.0: not scheduled, as before.
+- **KiCad 10 board editing (12.9)**: only if asked. **Hierarchical sheets and global labels** are now Phase 17 ([design-depth-plan.md](design-depth-plan.md)). **Multi-unit symbols**, boxes that follow their parts, the two unexplained tidy removals, and the re-pin to KiCad 11.0: not scheduled, as before.
 
 ## Phases
 

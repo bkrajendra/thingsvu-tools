@@ -64,3 +64,18 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Mechanical model (`pcb_mechanical_info`) | project_file (`kicad-sexpr`) on a snapshot | same | project_file |
 | Save (`pcb_save`) | ipc | ipc | not applicable |
 
+
+## Planned capabilities (Phases 17 to 21)
+
+Not built yet; see [design-depth-plan.md](design-depth-plan.md). Each is probed before it is reported, as now.
+
+| Capability | Headless | GUI | File |
+|---|---|---|---|
+| `sch.read_hierarchy` (17.1) | ipc, every sheet by path | ipc | project_file: every sheet file the root names (today: unavailable) |
+| `sch.edit_hierarchy`: sheet symbols, pins, global and hierarchical labels, repeated instances (17.3 to 17.6) | ipc, if 17.0 finds the calls handled; otherwise save, file edit, reopen | ipc, if handled | project_file: every changed file staged, checked with kicad_cli, all or none |
+| `lib.import`: project library parts (18.1 to 18.4) | project_file (library files and tables) | project_file; the editor may need its libraries reloaded (18.0) | project_file |
+| `pcb.stackup_write` (19.2) | project_file, then reopen (`UpdateBoardStackup` is unimplemented) | project_file and revert, only with no unsaved changes | project_file |
+| `pcb.custom_rules` (19.3) | ipc (`SetCustomDesignRules`) | ipc | project_file (`.kicad_dru`) |
+| `jobs`: wait and cancel long calls (19.6 to 19.10) | server | server | server |
+| `pcb.intent` (20.2) | project_file (`.thingsvu/intent.json`) + ipc rules | same | project_file |
+| `pcb.estimate` (21.5) | ipc board model | ipc | project_file |

@@ -387,6 +387,48 @@ How the three providers apply it:
 | `headless` | The same two commits; refuses to start with unsaved changes | The saved file is reloaded, undoing everything |
 | `file` | The text edits go into a verified copy, which replaces the file in one step | The file is untouched |
 
+## Planned: Phases 17 to 21
+
+Not built yet. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
+
+| Piece | Crate and module | Fits in as |
+|---|---|---|
+| Sheet tree, instance paths, per-instance references, net naming across sheets (17.1) | `kicad-domain::hierarchy`; `kicad-sexpr` reads every sheet file; `kicad-session` reads sub-sheets by path | Every schematic read tool takes a `sheet`; the plan's operations carry the sheet they change |
+| Sheet symbols, pins, labels of every kind, multi-sheet and repeated plans (17.3 to 17.6) | `kicad-domain` (`changes`, `layout`, `reconnect`, `tidy` take sheets and labels); `kicad-sexpr::emit` writes several files | One plan, one apply: the API in two commits as now; the file provider stages every file and replaces all or none (17.7) |
+| Project library and imports (18.1 to 18.4) | `kicad-domain::library_import` (checks, naming), `kicad-sexpr` (symbol and footprint libraries, library tables), `kicad-cli-runner` (`sym upgrade`, `fp upgrade`) | A library plan of its own (`lib_import_plan`, `lib_apply_plan`), written atomically, read back through `sym_get` and `fp_get`; no network in the server (X2) |
+| Stackup and custom rules write (19.1 to 19.5) | `kicad-domain::stackup_edit` and `rules`; `kicad-sexpr::stackup` writes `(setup (stackup …))` and `.kicad_dru`; `kicad-session` writes over the API where KiCad has it | Rules through `pcb_rules_plan` as today; the stackup through the file, then a reopen or revert (X6) |
+| Jobs (19.6 to 19.10) | `kicad-ai-mcp::jobs` | A long call returns a job; the same envelope arrives when it ends; progress and cancel through job tools, MCP progress, and tasks (X7) |
+| Intent (20.1 to 20.5) | `kicad-domain::intent`; stored in `.thingsvu/intent.json` plus KiCad's net classes and `thingsvu:` custom rules (X1) | Derives a rules plan; drives the autorouter's order; adds findings to `pcb_review` |
+| Estimates (21.1 to 21.5) | `kicad-domain::estimates` (resistance network, nodal solve, IPC-2221, impedance as routed) | Read only: `pcb_estimate` and a `pcb_review` block |
+
+```mermaid
+flowchart TB
+    subgraph SCH["Schematic (Phase 17)"]
+        TREE["hierarchy.rs<br/>sheet tree, instance paths,<br/>scoped net names"] --> SPLAN["sch_sheet_plan,<br/>multi-sheet sch_plan_changes,<br/>labels of every kind"]
+    end
+    subgraph LIB["Parts (Phase 18)"]
+        PP["pcbparts MCP<br/>(through the assistant)"] --> IMP["lib_import_plan<br/>checks: pins vs pads,<br/>package, 3D box"]
+        IMP --> PLIB["project library<br/>thingsvu.kicad_sym / .pretty /<br/>.3dshapes + lib tables"]
+    end
+    PLIB --> SPLAN
+    SPLAN -->|"update by symbol path"| BOARD["Board"]
+    subgraph SETUP["Board setup (Phase 19)"]
+        STK["pcb_stackup_plan<br/>layers, dielectrics, copper"]
+        RUL["pcb_rules_plan<br/>+ custom rules, severities"]
+    end
+    subgraph INTENT["Intent (Phase 20)"]
+        INT["intent.rs<br/>power, impedance,<br/>diff pair, length, plane"] -->|"derives"| RUL
+        STK -->|"εr, thickness"| INT
+        INT -->|"order and widths"| AR["pcb_autoroute_plan by_intent<br/>(a job: wait, cancel)"]
+    end
+    RUL --> BOARD
+    STK --> BOARD
+    AR --> BOARD
+    BOARD --> EST["estimates.rs (Phase 21)<br/>resistance, drop,<br/>heat, routed Z0"]
+    INT -->|"sources, loads, targets"| EST
+    EST --> REV["pcb_review / pcb_estimate"]
+```
+
 ## Releases
 
 ```mermaid

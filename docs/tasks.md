@@ -465,7 +465,7 @@ Known limits (Phase 13b): the export demo and the editor's undo steps are not tr
 
 ### Carried over, not scheduled
 
-- Boxes that follow their parts; the two unexplained tidy removals; 7.10 re-pin to KiCad 11.0 when released; hierarchical sheets, global labels, and multi-unit symbols for the schematic tools; 12.9 KiCad 10 board editing (only if asked); a KiCad 10 board export; re-testing Freerouting's native Windows build on each of its releases.
+- Boxes that follow their parts; the two unexplained tidy removals; 7.10 re-pin to KiCad 11.0 when released; multi-unit symbols for the schematic tools (hierarchical sheets and global labels are now Phase 17); 12.9 KiCad 10 board editing (only if asked); a KiCad 10 board export; re-testing Freerouting's native Windows build on each of its releases.
 
 ## Phases 14 to 16 — Closing the gaps found in a full board session (done)
 
@@ -586,3 +586,76 @@ Exit criteria: for the regulator board (and a two-pair test board), the tools sa
   - **Review:** (1) The exit criteria, each by a live test: widths for 50 Ω and a 90 Ω pair per layer and net classes checked against targets (`live_impedance_from_the_stackup`); a signal over a ground gap, sparse stitching, a layer change with no return via, and a power track too narrow for its current (`live_review_finds_layout_problems`); a pair's two lengths, gap, and mismatch, a pair routed at its class's gap, and its mismatch removed with a meander, each applied with DRC before and after (`live_differential_pairs`). The "two-pair test board" is the one-pair fixture plus the eight-pair StickHub demo. (2) The whole suite with `KICAD_LIVE=1`, one thread: no failures. (3) Docs: README tool rows and roadmap, an architecture section and diagram for Phase 16, the capability matrix, the API notes (stackup, pairs and Specctra), the gaps plan's status. Install steps unchanged. (4) Version 0.11.0.
 
 Not planned: #23 (the separate Freerouting MCP server is another project) and #31 (a third-party parts-search server's unit bug; report it to its maintainers).
+
+## Phases 17 to 21 — Hierarchy, real parts, board setup, intent-driven routing, estimates (planned)
+
+Planned 30 Nov 2026, after v0.11.0. The reasoning, what KiCad offers, exit criteria in full, decisions X1 to X10, and risks are in [design-depth-plan.md](design-depth-plan.md). Phases 18 and 19 do not depend on 17; 20 needs 19; 21 reads 20's intent.
+
+### Phase 17 — Hierarchical sheets and scoped nets (planned, v0.12.0)
+
+Exit criteria: the `complex_hierarchy` and `multichannel` demos read, with netlists matching `kicad-cli`'s net for net; one plan builds a root, a power sheet, and a channel sheet used twice, ERC clean and read back; a pin added to the channel file is synced and wired on both sheet symbols; the board has one footprint per instance and survives re-annotation; the same on KiCad 10 through the file provider, all files or none.
+
+- [ ] **17.0 API probe** — the demos' hierarchy, `GetItems` on a sub-sheet, per-instance references, creating sheet symbols (new and existing file), sheet pins, global and hierarchical labels, netlist names per kind of connection, the file's instance records, headless save of every changed file.
+- [ ] **17.1 Read model** — `kicad_domain::hierarchy` (sheet tree, instance paths, per-instance references), KiCad's net naming across sheets tested against the demos; the file provider reads every sheet file.
+- [ ] **17.2 Read tools** — `sch_hierarchy`; `sheet` on every schematic read tool (root by default); scoped names in `sch_get_netlist`; `sch_review` per sheet and across sheets (`SHEET_PIN_UNMATCHED`, `HIER_LABEL_UNUSED`, `GLOBAL_LABEL_SINGLE`, `NET_NAME_CONFLICT`).
+- [ ] **17.3 Labels of every kind** — `kind: local | global | hierarchical` and shapes in the label and draw plans; the reconnect router and the tidy take labels and sheet symbols instead of refusing them.
+- [ ] **17.4 `sch_sheet_plan`** — add, move, resize, rename, and remove sub-sheets; add, remove, and move sheet pins; sync pins from the child's hierarchical labels; wire a pin on the parent.
+- [ ] **17.5 Multi-sheet circuit plans** — `sheets` with `components`, `nets`, and `ports` in `sch_plan_changes`, `global_nets`, the root laid out as blocks, the part limit per sheet, the whole netlist read back.
+- [ ] **17.6 Repeated instances** — `instances` on a sheet entry, annotation per instance (X4), plans that edit a shared file list every instance (X5), per-instance fields, `make_unique`.
+- [ ] **17.7 File provider, many files** — staged, checked with `kicad-cli` on the root, all replaced or none, each with a backup.
+- [ ] **17.8 Board side** — the board update matches footprints by symbol path; scoped net names in board tools; per-instance references in the BOM; checkpoints take every sheet file.
+- [ ] **17.9 Tests, docs, release** — v0.12.0.
+
+### Phase 18 — Real parts into the project (planned, v0.13.0)
+
+Exit criteria: an ESP32-S3 module, a USB-C connector, and a regulator imported from pcbparts answers into the project library, checked, placed by a circuit plan, on the board, in a 3D render, and in the BOM with their part numbers; a footprint with a missing pad refused with a finding.
+
+- [ ] **18.0 Probe** — `cse_get_kicad` and `jlc_get_part` answers for three parts (few calls: shared daily limits), `kicad-cli sym upgrade` and `fp upgrade` on them, whether a running editor sees a new project library.
+- [ ] **18.1 Project library** — `<project>/libraries/thingsvu.*` made on first use and registered in the project's library tables with `${KIPRJMOD}` paths (X3).
+- [ ] **18.2 `lib_import_plan` / `lib_apply_plan`** — symbol and footprint text or files in, upgraded, named, fields set, symbol linked to footprint, `replace: true` to change an entry, atomic writes.
+- [ ] **18.3 Checks and `lib_check`** — pins against pads, pin types, courtyard, fab and silk layers, pad sizes for the package, pin 1, the 3D box over the pads; `accept_findings` to import anyway.
+- [ ] **18.4 3D models** (X2) — a saved file, KiCad's 3D library by package, or a VRML placeholder box marked as one.
+- [ ] **18.5 Use in plans and reviews** — project parts first in searches, in circuit and footprint plans, in `bom_review`; `parts_lookup` adds the import step; `pcb_review` warns about placeholder models.
+- [ ] **18.6 Tests, docs, release** — saved pcbparts answers as fixtures (no network in CI); v0.13.0.
+
+### Phase 19 — Stackup and rules write, and long operations (planned, v0.14.0)
+
+Exit criteria: the regulator board goes from two to four layers with a 1.6 mm stackup, read back and DRC clean; a custom length rule and a severity change written, read back, and seen in DRC; the same on a closed board through the file provider; an autoroute in the background reports progress and is waited on in steps, and a second is cancelled with no process left and nothing applied.
+
+- [ ] **19.0 API probe** — `SetCustomDesignRules` with real rules, severities, exclusions, and predefined sizes in `SetBoardDesignRules`, `SetBoardEnabledLayers`, `UpdateBoardStackup` (still unimplemented?), the file write and reopen or revert path (X6).
+- [ ] **19.1 Stackup model** — `kicad_domain::stackup_edit`: layer count, thicknesses, εr, loss tangent, copper weight, finish, mask; checks; presets as data.
+- [ ] **19.2 `pcb_stackup_plan`** — the change layer by layer with impedances before and after, applied by X6, read back, layers with content kept unless named, impedance rules marked stale, a checkpoint first.
+- [ ] **19.3 Custom rules** — `custom_rules` and `remove_custom_rules` in `pcb_rules_plan`, live and through `.kicad_dru`, conditions checked by KiCad, `thingsvu:` names for rules we derive.
+- [ ] **19.4 Severities, exclusions, predefined sizes** — in `pcb_rules_plan`.
+- [ ] **19.5 Read-back** — `pcb_rules` lists all of it; checkpoint diffs include the stackup and custom rules.
+- [ ] **19.6 Job registry** — `kicad-ai-mcp::jobs`: state, progress, deadline, final envelope, cancel token, one job per board, processes in a kill-on-close job object.
+- [ ] **19.7 `job_status`, `job_wait`, `job_cancel`** — `job_wait` at most 50 s per call.
+- [ ] **19.8 Background autoroute** — `background: true` on `pcb_autoroute_plan`, progress from Freerouting's output, the plan bound to the board's revision.
+- [ ] **19.9 MCP protocol** (X7) — progress notifications, `notifications/cancelled`, SEP-2663 tasks when the client supports them.
+- [ ] **19.10 Other long calls** — DRC, `pcb_fab_package`, STEP export, renders as jobs.
+- [ ] **19.11 Tests, docs, release** — v0.14.0.
+
+### Phase 20 — Intent-driven routing (planned, v0.15.0)
+
+Exit criteria: on a four-layer board with a 2 A rail, a 50 Ω signal, and a 90 Ω USB pair, one intent plan gives per-layer widths and custom rules that DRC reads; routing by intent routes the pair together, the rail at its width, and the rest; `pcb_review` has no intent findings; a stackup change marks the impedance rules stale and a new intent plan fixes them.
+
+- [ ] **20.0 Probe** — KiCad DRC with the custom rules intent writes; Freerouting with per-class rules; a pair routed as one wide track and split (X8).
+- [ ] **20.1 Intent model** — `kicad_domain::intent`: `power`, `impedance`, `diff_pair`, `length`, `plane`, `default`; assignment, validation, derivation with formulas shown; stored per X1.
+- [ ] **20.2 `pcb_intent_plan` and `pcb_intent`** — derived rules per layer, applied through the rules plan, read back, stale rules reported.
+- [ ] **20.3 Intent from the schematic** — net class directive labels and `class` / `intent` on plan nets, carried by the board update.
+- [ ] **20.4 Routing by intent** — `by_intent: true` on `pcb_autoroute_plan`: pairs, then power, then the rest, then length groups meandered; one plan, DRC before and after; a job (19.6).
+- [ ] **20.5 Checks by intent** — `INTENT_WIDTH`, `INTENT_IMPEDANCE`, `INTENT_SKEW`, `INTENT_UNCOUPLED`, `INTENT_LENGTH`, `INTENT_VIAS` in `pcb_review`.
+- [ ] **20.6 Tool guidance** (X9) — descriptions and server instructions lead with intent; the 16.1 and 16.2 tools described as lower-level.
+- [ ] **20.7 Tests, docs, release** — v0.15.0.
+
+### Phase 21 — Electrical and thermal estimates, first version (planned, v0.16.0)
+
+Exit criteria: for the regulator board, each power rail's drop to each load and its hottest segment, within 5% of hand calculations; a narrowed track reported too hot and too lossy; each controlled net's routed Z0 with any step.
+
+- [ ] **21.1 Resistance** — tracks and vias from the stackup's copper (plating 25 µm unless given); a net as a resistor network; pours reported as not estimated.
+- [ ] **21.2 Voltage drop** — a nodal solve from the source to each load, segment currents, worst path.
+- [ ] **21.3 Heat** — I²R per segment and via, IPC-2221 rise per segment.
+- [ ] **21.4 Impedance as routed** — Z0 per segment for nets with impedance or pair intent, and where it steps.
+- [ ] **21.5 `pcb_estimate`** — and an `estimates` block in `pcb_review` (`DROP_TOO_HIGH`, `TRACK_HOT`, `IMPEDANCE_STEP`).
+- [ ] **21.6 Tests, docs, release** — hand-worked unit tests; v0.16.0.
+- [~] **21b Full estimates** (later, planned on its own) — pours as resistor grids, part heat from power and θJA, via arrays, crosstalk, a SPICE or field-solver hand-off.
