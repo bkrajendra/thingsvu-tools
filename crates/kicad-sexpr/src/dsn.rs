@@ -207,9 +207,67 @@ pub fn without_pins_of(text: &str, nets: &[String]) -> (String, usize) {
     (out, emptied)
 }
 
+/// The text with the router told to keep the nets of `class` on `layers` (Phase 20.4): a
+/// `(use_layer …)` in the class's `(circuit …)`. Returns the text and whether the class was found.
+pub fn with_class_layers(text: &str, class: &str, layers: &[String]) -> (String, bool) {
+    let Some(start) = text.find("(network") else {
+        return (text.to_owned(), false);
+    };
+    let end = close_of(text, start);
+    let quote = |s: &str| {
+        if s.chars().any(|c| c.is_whitespace() || c == '(' || c == ')' || c == '"') {
+            format!("\"{}\"", s.replace('"', ""))
+        } else {
+            s.to_owned()
+        }
+    };
+    let use_layer = format!(
+        "(use_layer {})",
+        layers.iter().map(|l| quote(l)).collect::<Vec<_>>().join(" ")
+    );
+    let mut at = start + "(network".len();
+    while at < end {
+        let Some(next) = text[at..end].find('(') else { break };
+        let open = at + next;
+        let close = close_of(text, open);
+        if text[open..].starts_with("(class ") {
+            let (name, _) = token(&text[open + "(class ".len()..]);
+            if name == class {
+                let body = &text[open..close];
+                let (insert_at, insert) = match body.find("(circuit") {
+                    Some(c) => {
+                        let circuit_close = close_of(text, open + c);
+                        (circuit_close - 1, format!(" {use_layer}"))
+                    }
+                    None => (close - 1, format!(" (circuit {use_layer})")),
+                };
+                let mut out = String::with_capacity(text.len() + insert.len());
+                out.push_str(&text[..insert_at]);
+                out.push_str(&insert);
+                out.push_str(&text[insert_at..]);
+                return (out, true);
+            }
+        }
+        at = close;
+    }
+    (text.to_owned(), false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_is_kept_on_layers() {
+        let text = "(pcb x (network (net A (pins U1-1)) (class Power A (circuit (use_via V)) (rule (width 800))) (class \"Two words\" B (rule (width 200)))))";
+        let (out, found) = with_class_layers(text, "Power", &["F.Cu".into(), "B.Cu".into()]);
+        assert!(found);
+        assert!(out.contains("(circuit (use_via V) (use_layer F.Cu B.Cu))"), "{out}");
+        let (out, found) = with_class_layers(&out, "Two words", &["F.Cu".into()]);
+        assert!(found);
+        assert!(out.contains("(rule (width 200)) (circuit (use_layer F.Cu)))"), "{out}");
+        assert!(!with_class_layers(text, "Nope", &[]).1);
+    }
 
     const DSN: &str = r#"(pcb board.dsn
   (resolution um 10)

@@ -117,7 +117,13 @@ fn rule_proto(r: &kicad_domain::rules::CustomRule) -> kicad_ipc::proto::kiapi::b
             Some("inner") => Some(custom_rule::LayerCondition::LayerMode(
                 CustomRuleLayerMode::CrlmInner as i32,
             )),
-            _ => None,
+            // One named layer (Phase 20: a width per layer).
+            Some(name) => kicad_ipc::proto::kiapi::board::types::BoardLayer::from_str_name(&format!(
+                "BL_{}",
+                name.replace('.', "_")
+            ))
+            .map(|l| custom_rule::LayerCondition::SingleLayer(l as i32)),
+            None => None,
         },
         severity: r.severity.as_deref().map(severity_proto).unwrap_or(0),
         ..Default::default()
@@ -130,7 +136,19 @@ fn rule_domain(r: &kicad_ipc::proto::kiapi::board::CustomRule) -> kicad_domain::
     kicad_domain::rules::CustomRule {
         name: r.name.clone(),
         condition: r.condition.clone(),
-        layer: None,
+        layer: match &r.layer_condition {
+            Some(kicad_ipc::proto::kiapi::board::custom_rule::LayerCondition::SingleLayer(l)) => {
+                Some(super::layer_name(*l)).filter(|n| !n.is_empty())
+            }
+            Some(kicad_ipc::proto::kiapi::board::custom_rule::LayerCondition::LayerMode(m)) => {
+                match kicad_ipc::proto::kiapi::board::CustomRuleLayerMode::try_from(*m) {
+                    Ok(kicad_ipc::proto::kiapi::board::CustomRuleLayerMode::CrlmOuter) => Some("outer".into()),
+                    Ok(kicad_ipc::proto::kiapi::board::CustomRuleLayerMode::CrlmInner) => Some("inner".into()),
+                    _ => None,
+                }
+            }
+            None => None,
+        },
         constraints: r
             .constraints
             .iter()

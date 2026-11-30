@@ -480,12 +480,31 @@ impl BoardSession {
                     .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot copy the board: {e}")))?;
             }
         }
-        // A project file next to the board lets the CLI use the board's rules.
-        if let Some(folder) = self.document_path.parent() {
-            if let Some(stem) = self.document_path.file_stem() {
-                let pro = folder.join(format!("{}.kicad_pro", stem.to_string_lossy()));
-                if pro.is_file() {
-                    let _ = std::fs::copy(&pro, dir.join(format!("{}.kicad_pro", stem.to_string_lossy())));
+        // A project file next to the board lets the CLI use the board's rules. KiCad writes one
+        // with the copy (holding the live net classes, which may not be saved yet); only when it
+        // did not is the saved one copied.
+        if let (Some(folder), Some(stem)) = (self.document_path.parent(), self.document_path.file_stem()) {
+            let stem = stem.to_string_lossy();
+            let pro = folder.join(format!("{stem}.kicad_pro"));
+            let copy_pro = dir.join(format!("{stem}.kicad_pro"));
+            if pro.is_file() && !copy_pro.is_file() {
+                let _ = std::fs::copy(&pro, &copy_pro);
+            }
+            // The custom rules: KiCad does not write them with a copy, so a live board's are
+            // written from what it holds now (Phase 20); a file session's file is copied.
+            let dru = folder.join(format!("{stem}.kicad_dru"));
+            let copy_dru = dir.join(format!("{stem}.kicad_dru"));
+            if !copy_dru.is_file() {
+                if self.ipc.is_some() {
+                    if let Ok(state) = self.read_rules().await {
+                        if !state.custom_rules.is_empty() {
+                            if let Ok(text) = kicad_sexpr::dru::edit_dru(None, &state.custom_rules, &[]) {
+                                let _ = std::fs::write(&copy_dru, text);
+                            }
+                        }
+                    }
+                } else if dru.is_file() {
+                    let _ = std::fs::copy(&dru, &copy_dru);
                 }
             }
         }

@@ -138,6 +138,8 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_get_footprint",
             "pcb_impedance",
             "pcb_info",
+            "pcb_intent",
+            "pcb_intent_plan",
             "pcb_length_match_plan",
             "pcb_list_drawings",
             "pcb_list_footprints",
@@ -234,6 +236,7 @@ async fn lists_tools_and_returns_envelopes() {
         "pcb_autoroute_plan",
         "pcb_track_edit_plan",
         "pcb_rules_plan",
+        "pcb_intent_plan",
         "sch_set_fields_plan",
         "sch_pin_net_plan",
         "bom_review",
@@ -8330,6 +8333,471 @@ async fn live_long_operations_as_jobs() {
     let s = mcp.call("job_status", json!({})).await;
     assert_eq!(s["ok"], true, "the server still answers: {s}");
     assert_eq!(freerouting_processes(), before, "the client's cancel ended Freerouting");
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// Phase 20.0a: a part's zip as a vendor site gives it (KiCad, Altium, and 3D folders) imported:
+/// its KiCad symbol, footprint, and STEP model taken; a legacy (KiCad 5) symbol library upgraded;
+/// a zip with two footprints refused until one is named; a zip with no KiCad files refused.
+#[tokio::test]
+async fn live_part_imported_from_a_vendor_zip() {
+    use std::io::Write;
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-libzip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let make_zip = |name: &str, entries: &[(&str, String)]| -> std::path::PathBuf {
+        let p = dir.join(name);
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        for (n, text) in entries {
+            w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(text.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        p
+    };
+    let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".to_owned();
+    let vendor = make_zip(
+        "TV-LDO33.zip",
+        &[
+            ("TV-LDO33/KiCad/TV-LDO33.kicad_sym", part_fixture("tv-ldo33.kicad_sym")),
+            (
+                "TV-LDO33/KiCad/SOT95P280X110-5N.kicad_mod",
+                part_fixture("tv-ldo33.kicad_mod"),
+            ),
+            ("TV-LDO33/Altium/TV-LDO33.SchLib", "not kicad".into()),
+            ("TV-LDO33/3D/SOT95P280X110-5N.stp", step.clone()),
+            ("TV-LDO33/How-to-import.htm", "<html></html>".into()),
+        ],
+    );
+    let legacy = make_zip(
+        "TV-LDO33-LEGACY.zip",
+        &[
+            ("KiCad/TV-LDO33-LEGACY.lib", part_fixture("tv-ldo33-legacy.lib")),
+            (
+                "KiCad/TV-LDO33-LEGACY.dcm",
+                "EESchema-DOCLIB  Version 2.0\n#End Doc Library\n".into(),
+            ),
+            ("KiCad/SOT95P280X110-5N.kicad_mod", part_fixture("tv-ldo33.kicad_mod")),
+        ],
+    );
+    let two = make_zip(
+        "two.zip",
+        &[
+            ("a/TV-LDO33.kicad_sym", part_fixture("tv-ldo33.kicad_sym")),
+            ("a/SOT95P280X110-5N.kicad_mod", part_fixture("tv-ldo33.kicad_mod")),
+            ("a/OTHER.kicad_mod", part_fixture("tv-broken.kicad_mod")),
+        ],
+    );
+    let none = make_zip("none.zip", &[("Altium/x.SchLib", "b".into())]);
+
+    let project = dir.join("gadget.kicad_pro");
+    let mut mcp = Mcp::start().await;
+    let refused = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "project_path": project, "parts": [{ "mpn": "X", "zip_path": none }] }),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    let refused = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "project_path": project, "parts": [{ "mpn": "TV-LDO33", "zip_path": two }] }),
+        )
+        .await;
+    println!("ZIP two footprints: {}", refused["error"]["message"]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]["message"].as_str().unwrap().contains("zip_footprint"),
+        "{refused}"
+    );
+    let chosen = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "project_path": project, "parts": [{ "mpn": "TV-LDO33", "zip_path": two, "zip_footprint": "SOT95" }] }),
+        )
+        .await;
+    assert_eq!(chosen["result"]["can_apply"], true, "{chosen}");
+
+    let plan = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "project_path": project, "parts": [
+                { "mpn": "TV-LDO33", "zip_path": vendor, "manufacturer": "Thingsvu Test Parts" },
+                { "mpn": "TV-LDO33-LEGACY", "zip_path": legacy } ] }),
+        )
+        .await;
+    println!("ZIP picks {}", plan["result"]["zips"]);
+    println!("ZIP same footprint twice: {}", plan["error"]["message"]);
+    assert_eq!(plan["ok"], false, "two parts bring the same footprint name: {plan}");
+    let plan = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "project_path": project, "parts": [
+                { "mpn": "TV-LDO33", "zip_path": vendor, "manufacturer": "Thingsvu Test Parts" },
+                { "mpn": "TV-LDO33-LEGACY", "zip_path": legacy, "footprint_name": "SOT95P280X110-5N-L", "height_mm": 1.1 } ] }),
+        )
+        .await;
+    assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+    let zips = &plan["result"]["zips"];
+    assert_eq!(zips[0]["from_zip"]["symbol"], "TV-LDO33/KiCad/TV-LDO33.kicad_sym");
+    assert_eq!(zips[0]["from_zip"]["model"], "TV-LDO33/3D/SOT95P280X110-5N.stp");
+    assert_eq!(zips[1]["from_zip"]["symbol"], "KiCad/TV-LDO33-LEGACY.lib");
+    let parts = plan["result"]["plan"]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["model"]["kind"], "file", "{plan}");
+    assert_eq!(parts[1]["model"]["kind"], "placeholder", "{plan}");
+    let applied = mcp
+        .call(
+            "lib_apply_plan",
+            json!({ "plan_id": plan["result"]["plan_id"], "confirm": true, "idempotency_key": format!("lib-zip-{}", std::process::id()) }),
+        )
+        .await;
+    println!("ZIP applied {}", applied["result"]);
+    assert_eq!(applied["ok"], true, "{applied}");
+    let lib = dir.join("libraries");
+    let symbols = std::fs::read_to_string(lib.join("thingsvu.kicad_sym")).unwrap();
+    assert!(
+        symbols.contains("\"TV-LDO33\"") && symbols.contains("\"TV-LDO33-LEGACY\""),
+        "{symbols}"
+    );
+    assert!(lib.join("thingsvu.3dshapes").read_dir().unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".stp")));
+}
+
+/// The regulator board with a USB pair added (the pair board's two connectors, renamed J10 and
+/// J11, on /USB_D+ and /USB_D-), below where the regulator's parts are placed.
+fn intent_fixture(name: &str) -> std::path::PathBuf {
+    let pcb = board_fixture(name, false);
+    let pair = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/v11/pair-board/pair.kicad_pcb"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while let Some(i) = pair[at..].find("\t(footprint ") {
+        let start = at + i;
+        let (mut depth, mut end) = (0i32, start);
+        for (k, c) in pair[start..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + k + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        blocks.push(pair[start..end].to_owned());
+        at = end;
+    }
+    assert_eq!(blocks.len(), 2);
+    let moved: Vec<String> = blocks
+        .iter()
+        .map(|b| {
+            b.replace("(at 105 110)", "(at 104 118)")
+                .replace("(at 125 115)", "(at 150 118)")
+                .replace("\"J1\"", "\"J10\"")
+                .replace("\"J2\"", "\"J11\"")
+                .replace("\"/D+\"", "\"/USB_D+\"")
+                .replace("\"/D-\"", "\"/USB_D-\"")
+        })
+        .collect();
+    let board = std::fs::read_to_string(&pcb).unwrap().replace("\r\n", "\n");
+    let last = board.rfind(')').unwrap();
+    let text = format!("{}{}\n{}", &board[..last], moved.join("\n"), &board[last..]);
+    std::fs::write(&pcb, text).unwrap();
+    pcb
+}
+
+/// Phase 20 exit criteria: on a four-layer board with a 2 A rail, a 50 Ω signal, and a 90 Ω USB
+/// pair, one intent plan gives widths per layer and custom rules that DRC reads; routing by intent
+/// is refused until the pair is routed and locked, then routes the rest (the rail at its width on
+/// the outer layers); pcb_review has no intent findings; a stackup change makes the derived rules
+/// stale, and planning the intent again fixes them. Needs Freerouting.
+#[tokio::test]
+async fn live_routing_by_intent() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") || !freerouting_configured() {
+        eprintln!("skipped: set KICAD_LIVE=1 and set up Freerouting");
+        return;
+    }
+    let pcb = intent_fixture("intent");
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-intent-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
+    let place = mcp
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "keep": ["J10", "J11"], "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
+        .await;
+    assert_eq!(place["ok"], true, "{place}");
+    assert_eq!(
+        apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"],
+        true
+    );
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 56, "height_mm": 44, "origin": { "x_mm": 100, "y_mm": 80 }, "replace": true }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline2")).await["result"]["verified"],
+        true
+    );
+    mcp.call("pcb_save", json!({ "session_id": id })).await;
+    let stackup = mcp
+        .call(
+            "pcb_stackup_plan",
+            json!({ "session_id": id, "preset": "four_layer_1_6" }),
+        )
+        .await;
+    let applied = apply_board(&mut mcp, &id, &stackup, &key("stackup")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+
+    // No intent yet.
+    let none = mcp.call("pcb_intent", json!({ "session_id": id })).await;
+    assert_eq!(none["result"]["intent"], json!([]), "{none}");
+    let refused = mcp
+        .call("pcb_autoroute_plan", json!({ "session_id": id, "by_intent": true }))
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    // Refusals: a pair with one side, a net in two intents, a value of another kind.
+    for bad in [
+        json!([{ "class": "USB", "kind": "diff_pair", "nets": ["/USB_D+"], "zdiff_ohm": 90 }]),
+        json!([{ "class": "A", "kind": "power", "nets": ["+5V"], "amps": 1 }, { "class": "B", "kind": "power", "nets": ["+5V"], "amps": 1 }]),
+        json!([{ "class": "A", "kind": "power", "nets": ["+5V"], "amps": 1, "z0_ohm": 50 }]),
+    ] {
+        let r = mcp
+            .call("pcb_intent_plan", json!({ "session_id": id, "classes": bad }))
+            .await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+
+    // One intent plan.
+    let plan = mcp
+        .call(
+            "pcb_intent_plan",
+            json!({ "session_id": id, "classes": [
+                { "class": "Power", "kind": "power", "nets": ["+5V"], "amps": 2 },
+                { "class": "RF", "kind": "impedance", "nets": ["Net-(D2-A)"], "z0_ohm": 50 },
+                { "class": "USB", "kind": "diff_pair", "patterns": ["/USB_D*"], "zdiff_ohm": 90, "max_skew_mm": 0.15, "max_uncoupled_mm": 6 } ] }),
+        )
+        .await;
+    println!("INTENT derived {}", plan["result"]["derived"]);
+    println!(
+        "INTENT rule changes {}",
+        plan["result"]["rule_changes"].as_array().map(|a| a.len()).unwrap_or(0)
+    );
+    assert_eq!(plan["ok"], true, "{plan}");
+    let derived = plan["result"]["derived"].as_array().unwrap();
+    assert_eq!(
+        derived[0]["layers"].as_array().unwrap().len(),
+        4,
+        "a width per layer: {plan}"
+    );
+    assert!(derived[0]["layers"][0]["formula"]
+        .as_str()
+        .unwrap()
+        .contains("IPC-2221"));
+    let usb_w = derived[2]["layers"][0]["width_mm"].as_f64().unwrap();
+    let applied = apply_board(&mut mcp, &id, &plan, &key("intent")).await;
+    println!(
+        "INTENT applied verified {} problems {}",
+        applied["result"]["verified"], applied["result"]["problems"]
+    );
+    assert_eq!(applied["result"]["kind"], "intent", "{applied}");
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert!(pcb.parent().unwrap().join(".thingsvu/intent.json").is_file());
+    let rules = mcp.call("pcb_rules", json!({ "session_id": id })).await;
+    let names = rules["result"]["custom_rules"].to_string();
+    assert!(
+        names.contains("thingsvu:Power:width:In1.Cu") && names.contains("thingsvu:USB:skew"),
+        "{names}"
+    );
+    let inner = rules["result"]["custom_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "thingsvu:Power:width:In1.Cu")
+        .unwrap()
+        .clone();
+    println!("INTENT inner rule {inner}");
+    assert_eq!(inner["layer"], "In1.Cu", "KiCad keeps a rule's layer: {inner}");
+
+    let intent = mcp.call("pcb_intent", json!({ "session_id": id })).await;
+    println!(
+        "INTENT read stale {} pairs {}",
+        intent["result"]["stale"], intent["result"]["pairs"]
+    );
+    assert_eq!(intent["result"]["stale"], json!([]), "{intent}");
+    assert_eq!(intent["result"]["pairs"][0]["routed"], false);
+
+    // Routing by intent waits for the pair.
+    let refused = mcp
+        .call("pcb_autoroute_plan", json!({ "session_id": id, "by_intent": true }))
+        .await;
+    println!("INTENT refused {}", refused["error"]["message"]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]["message"].as_str().unwrap().contains("/USB_D"),
+        "{refused}"
+    );
+    let pair = mcp
+        .call(
+            "pcb_diff_pair_plan",
+            json!({ "session_id": id, "pair": "/USB_D", "start": ["J10.1", "J10.2"], "end": ["J11.1", "J11.2"],
+                    "waypoints": [{ "x_mm": 110, "y_mm": 118 }, { "x_mm": 144, "y_mm": 118 }], "locked": true }),
+        )
+        .await;
+    println!(
+        "INTENT pair width {} gap {}",
+        pair["result"]["width_mm"], pair["result"]["gap_mm"]
+    );
+    assert_eq!(pair["ok"], true, "{pair}");
+    assert!(
+        (pair["result"]["width_mm"].as_f64().unwrap() - usb_w).abs() < 0.002,
+        "the class width from intent: {pair}"
+    );
+    let applied = apply_board(&mut mcp, &id, &pair, &key("pair")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let routed = mcp
+        .call(
+            "pcb_autoroute_plan",
+            json!({ "session_id": id, "by_intent": true, "passes": 30, "time_limit_s": 240 }),
+        )
+        .await;
+    println!("INTENT by intent {}", routed["result"]["by_intent"]);
+    assert_eq!(routed["ok"], true, "{routed}");
+    assert!(
+        routed["result"]["routes"]["left_alone"].to_string().contains("/USB_D+"),
+        "{routed}"
+    );
+    let applied = apply_board(&mut mcp, &id, &routed, &key("route")).await;
+    println!(
+        "INTENT routed: verified {} drc {}",
+        applied["result"]["verified"], applied["result"]["drc"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+
+    // The rail at its width, on the outer layers only.
+    let tracks = mcp
+        .call("pcb_list_tracks", json!({ "session_id": id, "net": "+5V" }))
+        .await;
+    let rail: Vec<&Value> = tracks["result"]["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["net"] == "+5V")
+        .collect();
+    println!("INTENT rail tracks {}", rail.len());
+    assert!(!rail.is_empty(), "{tracks}");
+    for t in &rail {
+        assert!(t["width"].as_f64().unwrap() >= 0.78, "{t}");
+        assert!(t["layer"] == "F.Cu" || t["layer"] == "B.Cu", "{t}");
+    }
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let issues: Vec<&Value> = review["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["code"].as_str().unwrap_or_default().starts_with("INTENT_"))
+        .collect();
+    println!("INTENT review findings {issues:?}");
+    println!("INTENT review drc {}", review["result"]["drc"]["by_type"]);
+    assert_eq!(review["result"]["layout_checks"]["intent_checked"], true, "{review}");
+    assert!(issues.is_empty(), "no intent findings: {issues:?}");
+
+    // A thinner top dielectric: the impedance and pair widths go stale.
+    mcp.call("pcb_save", json!({ "session_id": id })).await;
+    let stackup = mcp
+        .call(
+            "pcb_stackup_plan",
+            json!({ "session_id": id, "dielectrics": [{ "index": 0, "thickness_mm": 0.15 }] }),
+        )
+        .await;
+    let applied = apply_board(&mut mcp, &id, &stackup, &key("thinner")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let intent = mcp.call("pcb_intent", json!({ "session_id": id })).await;
+    println!("INTENT stale after the stackup change {}", intent["result"]["stale"]);
+    let stale = intent["result"]["stale"].to_string();
+    assert!(
+        stale.contains("RF") && stale.contains("USB") && stale.contains("stackup"),
+        "{intent}"
+    );
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    assert!(
+        review["result"]["issues"].to_string().contains("INTENT_STALE"),
+        "{review}"
+    );
+    let again = mcp.call("pcb_intent_plan", json!({ "session_id": id })).await;
+    assert_eq!(again["ok"], true, "{again}");
+    let applied = apply_board(&mut mcp, &id, &again, &key("again")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let intent = mcp.call("pcb_intent", json!({ "session_id": id })).await;
+    assert_eq!(intent["result"]["stale"], json!([]), "fixed: {intent}");
+    // DRC reads the derived rules: the rail made narrower on the outer layers breaks its width rule
+    // there, and nothing else (the inner layers' wider rule stays on the inner layers).
+    let narrow = mcp
+        .call(
+            "pcb_track_edit_plan",
+            json!({ "session_id": id, "select": { "nets": ["+5V"] }, "action": "set_width", "width_mm": 0.5 }),
+        )
+        .await;
+    assert_eq!(narrow["ok"], true, "{narrow}");
+    let applied = apply_board(&mut mcp, &id, &narrow, &key("narrow")).await;
+    let drc = mcp
+        .call("pcb_run_drc", json!({ "session_id": id, "types": ["track_width"] }))
+        .await;
+    println!("INTENT narrow rail DRC {}", drc["result"]["by_type"]);
+    let new = applied["result"]["drc"]["new_violations"].to_string();
+    println!(
+        "INTENT narrow rail apply {} verified {}",
+        applied["result"]["drc"]["new_violations_total"], applied["result"]["verified"]
+    );
+    assert!(
+        new.contains("thingsvu:Power:width:"),
+        "the rail breaks its layer's rule, so the change is refused: {applied}"
+    );
+    assert!(
+        !new.contains(":width:In"),
+        "the inner layers' rule stays inside: {applied}"
+    );
+    let violations = drc["result"]["violations"].as_array().unwrap();
+    // The pair, routed for the old stackup, breaks the new pair rule: it is routed again for the new one.
+    assert!(
+        violations.iter().any(|v| v["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("thingsvu:USB:pair:")),
+        "{drc}"
+    );
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }

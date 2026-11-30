@@ -448,13 +448,30 @@ flowchart LR
     CTRL -->|"cancel: end the<br/>process tree"| FR
 ```
 
-## Planned: Phases 20 and 21
+### Routing by intent (Phase 20)
 
-Phases 17 to 19 are built (see "Hierarchical schematics", "Parts into the project library", and "Board setup and long work" above); the rest is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
+`kicad_domain::intent` holds what each net class needs and derives, from the stackup, a width per layer (IPC-2221 for power, the 16.2 formulas for impedance and pairs) with its formula, the class values, and custom rules named `thingsvu:<class>:…` (a width per layer as KiCad's single-layer condition, pair gap, skew, uncoupled length, length). `pcb_intent_plan` turns that into a rules plan, applied as any rules plan, and keeps the intent with what was derived in `.thingsvu/intent.json` (X1); comparing a fresh derivation with it shows what is stale. Routing by intent checks that every pair is routed and locked, leaves pairs and plane nets alone, and adds `(use_layer …)` to the DSN class of power and impedance classes so Freerouting keeps them where their widths hold. `pcb_review` measures the routing against the intent. The board snapshot that DRC and the router read now carries the live net classes and custom rules.
+
+```mermaid
+flowchart LR
+    ASK["pcb_intent_plan<br/>power, impedance, diff_pair,<br/>length, plane"] --> DER["intent.rs derive<br/>width per layer + formula"]
+    STK["stackup"] --> DER
+    DER --> RULES["net classes, assignments,<br/>thingsvu: custom rules"]
+    DER --> FILE[".thingsvu/intent.json<br/>intent + what was derived"]
+    RULES --> BOARD["board (KiCad's DRC<br/>reads the rules)"]
+    PAIR["pcb_diff_pair_plan<br/>locked"] --> BOARD
+    BOARD --> AR["pcb_autoroute_plan by_intent<br/>pairs, planes left alone;<br/>use_layer per class"]
+    AR --> BOARD
+    BOARD --> REV["pcb_review<br/>INTENT_* findings"]
+    FILE -->|"stale?"| REV
+```
+
+## Planned: Phase 21
+
+Phases 17 to 20 are built (see the sections above); Phase 21 is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
 
 | Piece | Crate and module | Fits in as |
 |---|---|---|
-| Intent (20.1 to 20.5) | `kicad-domain::intent`; stored in `.thingsvu/intent.json` plus KiCad's net classes and `thingsvu:` custom rules (X1) | Derives a rules plan; drives the autorouter's order; adds findings to `pcb_review` |
 | Estimates (21.1 to 21.5) | `kicad-domain::estimates` (resistance network, nodal solve, IPC-2221, impedance as routed) | Read only: `pcb_estimate` and a `pcb_review` block |
 
 ```mermaid
@@ -472,7 +489,7 @@ flowchart TB
         STK["pcb_stackup_plan<br/>layers, dielectrics, copper"]
         RUL["pcb_rules_plan<br/>+ custom rules, severities"]
     end
-    subgraph INTENT["Intent (Phase 20)"]
+    subgraph INTENT["Intent (Phase 20, built)"]
         INT["intent.rs<br/>power, impedance,<br/>diff pair, length, plane"] -->|"derives"| RUL
         STK -->|"εr, thickness"| INT
         INT -->|"order and widths"| AR["pcb_autoroute_plan by_intent<br/>(a job: wait, cancel)"]

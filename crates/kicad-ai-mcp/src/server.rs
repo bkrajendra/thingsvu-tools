@@ -32,6 +32,8 @@ mod jobs;
 mod library_tools;
 #[path = "pcb_tools.rs"]
 mod pcb_tools;
+#[path = "vendor_zip.rs"]
+mod vendor_zip;
 
 const INSTRUCTIONS: &str =
     "KiCad schematic and board tools. Start with session_status to see the KiCad installs and what each \
@@ -59,7 +61,7 @@ pcb_move_plan, pcb_footprint_attrs_plan (DNP, BOM, position-file flags), pcb_foo
 zone connection; reference and value text), pcb_footprint_update_plan (a footprint from the library again, \
 or another library footprint, nets kept; mismatched: true for every lib_footprint_mismatch), pcb_silk_plan (board \
 text on silkscreen or copper), pcb_silk_tidy_plan (moves references off pads, parts, other text, and the edge), \
-pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off), pcb_impedance (track and pair widths for an impedance, from the stackup), pcb_diff_pairs (pair lengths, mismatch, gap), pcb_diff_pair_plan (route a pair together), pcb_length_match_plan (meander to match lengths); pcb_rules \
+pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off). Routing starts from intent: pcb_intent_plan says what each net class needs (power: amps; impedance: Z0; diff_pair: Zdiff, skew, \nuncoupled length; length; plane) and derives widths per layer and DRC rules from the stackup; pcb_intent reads it and what is stale; \nroute each pair with pcb_diff_pair_plan (locked), then pcb_autoroute_plan with by_intent; pcb_review checks the routing against the \nintent. Lower-level tools it builds on: pcb_impedance (widths for an impedance), pcb_diff_pairs (pair lengths, mismatch, gap), \npcb_length_match_plan (meanders); pcb_rules \
 and pcb_rules_plan read and change net classes, assignments, minimums, custom rules, severities, and \
 predefined sizes; pcb_stackup_plan sets the layer count and stackup (presets, dielectrics, finish); pcb_route_plan draws the \
 tracks you name, pcb_autoroute_plan routes with Freerouting (whole board, chosen nets, or all but \
@@ -74,7 +76,7 @@ and restore copies of the project's files. To order a board: bom_review lists wh
 (footprints, values, MPN, supplier numbers), parts_lookup turns that into the calls to make on the \
 pcbparts MCP (a separate server the assistant has; the installer offers to add it), a part with no \
 KiCad library symbol is brought into the project library with lib_import_plan and lib_apply_plan (from \
-cse_get_kicad's symbol and footprint text, checked; lib_check checks any library part), \
+cse_get_kicad's symbol and footprint text, or a vendor zip the user downloaded (zip_path), checked; lib_check checks any library part), \
 sch_set_fields_plan records the answers, bom_export writes the BOM, and pcb_fab_package makes the Gerber, drill, BOM, and placement files for a board \
 house (pcb_export for a single kind of file). Save with sch_save or pcb_save (a file session is \
 saved whenever a plan is applied). Close sessions with session_close or pcb_close when done.";
@@ -1043,7 +1045,8 @@ impl KicadAiServer {
                 + Self::fab_router()
                 + Self::checkpoint_router()
                 + Self::library_router()
-                + Self::job_router(),
+                + Self::job_router()
+                + Self::intent_router(),
         }
     }
 

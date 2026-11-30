@@ -140,6 +140,7 @@ pub async fn plan_import(
     let mut files = std::collections::BTreeSet::new();
     let mut plan_findings = Vec::new();
     let mut seen_symbols = std::collections::BTreeSet::new();
+    let mut seen_footprints = std::collections::BTreeSet::new();
     for (k, req) in parts.iter().enumerate() {
         let mpn = req.mpn.trim();
         if mpn.is_empty() {
@@ -155,15 +156,16 @@ pub async fn plan_import(
         // The symbol, in the install's format.
         let symbol_in = text_of(&req.symbol_text, &req.symbol_path, "symbol")?
             .ok_or_else(|| err(format!("{mpn}: give symbol_text or symbol_path")))?;
-        std::fs::write(work.join("in.kicad_sym"), &symbol_in).map_err(|e| kerr(e.to_string()))?;
-        kicad_cli_runner::library::upgrade_symbols(
-            cli,
-            &work.join("in.kicad_sym"),
-            &work.join("out.kicad_sym"),
-            timeout,
-        )
-        .await
-        .map_err(|e| err(format!("{mpn}: KiCad cannot read the symbol library: {e}")))?;
+        // A legacy (KiCad 5) library is read by its extension.
+        let input = if symbol_in.starts_with("EESchema-LIBRARY") {
+            work.join("in.lib")
+        } else {
+            work.join("in.kicad_sym")
+        };
+        std::fs::write(&input, &symbol_in).map_err(|e| kerr(e.to_string()))?;
+        kicad_cli_runner::library::upgrade_symbols(cli, &input, &work.join("out.kicad_sym"), timeout)
+            .await
+            .map_err(|e| err(format!("{mpn}: KiCad cannot read the symbol library: {e}")))?;
         let symbol_lib = std::fs::read_to_string(work.join("out.kicad_sym")).map_err(|e| kerr(e.to_string()))?;
         if version.is_empty() {
             version = kicad_sexpr::library::version_of(&symbol_lib).unwrap_or_else(|| "20260306".into());
@@ -232,6 +234,13 @@ pub async fn plan_import(
                 (String::new(), None, None, None)
             }
         };
+        if let Some(name) = &fp_name {
+            if !seen_footprints.insert(name.clone()) {
+                return Err(err(format!(
+                    "{mpn}: another part in this request also brings a footprint named {name}; give one of them footprint_name"
+                )));
+            }
+        }
         // Fields.
         let mut fields: Vec<(String, String, bool)> = vec![
             (

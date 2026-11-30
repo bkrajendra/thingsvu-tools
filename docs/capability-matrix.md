@@ -77,11 +77,19 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Jobs (`background: true`, `job_status`, `job_wait`, `job_cancel`) | server | server | server |
 | MCP progress and cancel (foreground `pcb_autoroute_plan`) | server | server | not applicable (needs a live board) |
 
-## Planned capabilities (Phases 20 and 21)
+## Intent (Phase 20)
+
+| Capability | Headless | GUI | File |
+|---|---|---|---|
+| Intent (`pcb_intent_plan`, `pcb_intent`) | project_file (`.thingsvu/intent.json`) + ipc rules | same | project_file (`.thingsvu/intent.json`, `.kicad_pro`, `.kicad_dru`) |
+| Routing by intent (`pcb_autoroute_plan` `by_intent`) | ipc + Freerouting | ipc + Freerouting | unavailable (needs a live board) |
+| Checks by intent (`pcb_review`) | ipc board model | ipc | project_file |
+| Parts from a vendor zip (`lib_import_plan` `zip_path`) | project_file | project_file | project_file |
+
+## Planned capabilities (Phase 21)
 
 Not built yet; see [design-depth-plan.md](design-depth-plan.md). Each is probed before it is reported, as now.
 
 | Capability | Headless | GUI | File |
 |---|---|---|---|
-| `pcb.intent` (20.2) | project_file (`.thingsvu/intent.json`) + ipc rules | same | project_file |
 | `pcb.estimate` (21.5) | ipc board model | ipc | project_file |

@@ -264,3 +264,11 @@ Observed 1 Dec 2026 on the regulator board, headless (`live_probe19.rs`).
 | `SetBoardEnabledLayers` | 2 to 4 copper layers: In1.Cu and In2.Cu appear, with KiCad's default 0.48 mm dielectrics in the stackup |
 | `UpdateBoardStackup` | `AS_UNHANDLED` |
 | A stackup written into the file | Inserted into `(setup …)` of the saved board, then `RevertDocument`: `GetBoardStackup` reads every thickness, material, εr, and the finish back; the next save keeps them. KiCad reads a dielectric's material from its sublayer and gives its name back empty |
+
+## Phase 20: custom rules on one layer, and board copies
+
+Found while routing by intent, on 10.99, headless:
+
+- `SetCustomDesignRules` takes a rule on one named layer as `single_layer` (a `BoardLayer`), and `GetCustomDesignRules` gives it back the same way. Phase 19 sent a rule on a named layer with no layer condition, so it applied on every layer; fixed. (19.0 found the `outer` and `inner` modes not echoed; a single layer is.)
+- `SaveCopyOfDocument` writes the copy's `.kicad_pro` with the live net classes and assignments, unsaved ones included, and writes no `.kicad_dru`. The tools that work on a copy (DRC, the router's DSN export, exports) now keep KiCad's project file instead of copying the saved one over it, and write the live custom rules next to the copy.
+- Freerouting takes `(use_layer …)` in a class's `(circuit …)` of the DSN and keeps that class's nets on those layers.

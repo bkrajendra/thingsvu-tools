@@ -22,6 +22,9 @@ use serde::Deserialize;
 
 use super::{envelope, provider_name, round2, KicadAiServer, ProviderArg};
 
+#[path = "intent_tools.rs"]
+mod intent_tools;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbOpenArgs {
@@ -432,6 +435,12 @@ pub struct PcbAutorouteArgs {
     /// progress to clients that ask for it (an MCP progress token); a client's cancel ends the router.
     #[serde(default)]
     pub background: bool,
+    /// Route by the board's intent (Phase 20.4, pcb_intent_plan): every differential pair with
+    /// intent must already be routed (pcb_diff_pair_plan) and locked, or the plan is refused with
+    /// the pairs to route; pairs and plane nets are left alone, the rest routed at its classes'
+    /// widths; length classes are named for pcb_length_match_plan afterwards.
+    #[serde(default)]
+    pub by_intent: bool,
     /// Most routing passes (default 20, 1 to 200).
     #[serde(default)]
     pub passes: Option<u32>,
@@ -473,6 +482,8 @@ pub enum PendingWork {
     Rules(Box<rules::RulesPlan>),
     /// A new stackup (19.2).
     Stackup(Box<kicad_domain::stackup_edit::StackupTarget>),
+    /// Intent and the rules it implies (20.2).
+    Intent(Box<intent_tools::IntentPending>),
 }
 
 /// A board plan waiting to be applied.
@@ -1960,6 +1971,19 @@ impl KicadAiServer {
                 let copper = |l: &str| stackup.copper_thickness_mm(l).unwrap_or(0.035);
                 issues.extend(lc::current(&data, &limits, &copper));
             }
+            // Checks by intent (Phase 20.5).
+            let intent_checked = match self.intent_findings(&board, &data).await? {
+                Some(found) => {
+                    issues.extend(found);
+                    true
+                }
+                None => false,
+            };
+            let layout = {
+                let mut l = layout;
+                l["intent_checked"] = intent_checked.into();
+                l
+            };
             let drc = self.run_drc(&cid, &board, false, true).await.ok();
             Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p), layout))
         }
@@ -3009,7 +3033,7 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_impedance",
-        description = "Controlled impedance from the board's stackup (copper and dielectric thicknesses, εr), with \nclosed-form formulas: outer layers as microstrip (Hammerstad and Jensen), inner layers as stripline (Wheeler, \nasymmetric when the planes are not equidistant), pairs edge-coupled (IPC-2141). Gives, per layer, the impedance \nof width_mm (and of a pair with gap_mm), the width for target_ohms, and the width (or with width_mm the gap) for \ndiff_target_ohms; with nothing asked, the widths for 50 Ω and for a 90 Ω pair at 0.2 mm. targets checks net \nclasses: each class's track width against single_ended_ohms and its diff pair width and gap against \ndifferential_ohms, on every signal layer, with the width that would pass. Estimates, about ±10%, solder mask \nnot counted: not a field solver; confirm with the board house's stackup before ordering. Read only; file \nsessions read the stackup from the board file. A board with no stackup uses KiCad's default (said so)."
+        description = "Controlled impedance from the board's stackup (copper and dielectric thicknesses, εr), with \nclosed-form formulas: outer layers as microstrip (Hammerstad and Jensen), inner layers as stripline (Wheeler, \nasymmetric when the planes are not equidistant), pairs edge-coupled (IPC-2141). Gives, per layer, the impedance \nof width_mm (and of a pair with gap_mm), the width for target_ohms, and the width (or with width_mm the gap) for \ndiff_target_ohms; with nothing asked, the widths for 50 Ω and for a 90 Ω pair at 0.2 mm. targets checks net \nclasses: each class's track width against single_ended_ohms and its diff pair width and gap against \ndifferential_ohms, on every signal layer, with the width that would pass. Estimates, about ±10%, solder mask \nnot counted: not a field solver; confirm with the board house's stackup before ordering. Read only; file \nsessions read the stackup from the board file. A board with no stackup uses KiCad's default (said so). Lower-level tool: for most boards set the need once with pcb_intent_plan, which uses this."
     )]
     pub async fn pcb_impedance(&self, Parameters(args): Parameters<PcbImpedanceArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3238,7 +3262,7 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_diff_pair_plan",
-        description = "Plan routing a differential pair together: from its start pads [P, N] to its end pads [P, N], two \ntracks offset from one centre line (through the waypoints given, turns of 90° or less, corners mitred) at the \nnet class's diff pair width and gap (or width_mm, gap_mm), with short fan-outs into the pads, on one layer. P keeps \nthe side its start pad is on; pads that swap sides between the ends are refused (the tracks would cross). Every \nsegment is checked for clearance against other nets as pcb_route_plan does. The plan gives both lengths and the \nmismatch. Needs a live KiCad 11 session. Apply with pcb_apply_plan (DRC before and after); match the lengths with \npcb_length_match_plan."
+        description = "Plan routing a differential pair together: from its start pads [P, N] to its end pads [P, N], two \ntracks offset from one centre line (through the waypoints given, turns of 90° or less, corners mitred) at the \nnet class's diff pair width and gap (or width_mm, gap_mm), with short fan-outs into the pads, on one layer. P keeps \nthe side its start pad is on; pads that swap sides between the ends are refused (the tracks would cross). Every \nsegment is checked for clearance against other nets as pcb_route_plan does. The plan gives both lengths and the \nmismatch. Needs a live KiCad 11 session. Apply with pcb_apply_plan (DRC before and after); match the lengths with \npcb_length_match_plan. Lower-level tool: for most boards set the need once with pcb_intent_plan, which uses this."
     )]
     pub async fn pcb_diff_pair_plan(&self, Parameters(args): Parameters<PcbDiffPairPlanArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3380,7 +3404,7 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_length_match_plan",
-        description = "Plan a meander (trombone) that lengthens a track: for a pair, on the shorter side until both are \nequally long; for one net, up to target_length_mm. The meander replaces the shorter net's longest straight run \nthat has room, its bumps on the side away from the partner, no taller than max_amplitude_mm (default 1.0), \npitch_mm apart, at the track's own width and layer; checked for clearance against other nets as pcb_route_plan \ndoes, the other side tried when one has no room. The plan gives the length before and after. Needs a live KiCad 11 \nsession. Apply with pcb_apply_plan (DRC before and after)."
+        description = "Plan a meander (trombone) that lengthens a track: for a pair, on the shorter side until both are \nequally long; for one net, up to target_length_mm. The meander replaces the shorter net's longest straight run \nthat has room, its bumps on the side away from the partner, no taller than max_amplitude_mm (default 1.0), \npitch_mm apart, at the track's own width and layer; checked for clearance against other nets as pcb_route_plan \ndoes, the other side tried when one has no room. The plan gives the length before and after. Needs a live KiCad 11 \nsession. Apply with pcb_apply_plan (DRC before and after). Lower-level tool: for most boards set the need once with pcb_intent_plan, which uses this."
     )]
     pub async fn pcb_length_match_plan(&self, Parameters(args): Parameters<PcbLengthMatchArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3617,9 +3641,11 @@ layer count. The stackup is read back and compared."
     /// control can cancel and whose log lines it receives.
     pub(crate) async fn autoroute_core(
         &self,
-        args: PcbAutorouteArgs,
+        mut args: PcbAutorouteArgs,
         control: Option<kicad_cli_runner::RunControl>,
     ) -> CallToolResult {
+        let mut intent_info: Option<serde_json::Value> = None;
+        let mut class_layers: Vec<(String, Vec<String>)> = Vec::new();
         let cancelled = control.as_ref().map(|c| c.cancel.clone());
         let cid = envelope::correlation_id();
         let board = match self.board(&args.session_id).await {
@@ -3641,6 +3667,11 @@ layer count. The stackup is read back and compared."
                 return Err(bad_arg("passes is 1 to 200 and time_limit_s 10 to 900"));
             }
             let data = board.read().await?;
+            if args.by_intent {
+                let (info, layers) = self.intent_route_scope(&board, &data, &mut args).await?;
+                intent_info = Some(info);
+                class_layers = layers;
+            }
             let rules = board.routing_rules(&data.nets).await?;
             let dir = self.scratch_dir(board.id(), "autoroute", &cid)?;
             let (dsn, ses) = (dir.join("board.dsn"), dir.join("board.ses"));
@@ -3691,6 +3722,9 @@ layer count. The stackup is read back and compared."
             }
             let left_alone: Vec<String> = in_dsn.iter().filter(|n| !routed.contains(n)).cloned().collect();
             dsn_text = kicad_sexpr::dsn::without_pins_of(&dsn_text, &left_alone).0;
+            for (class, layers) in &class_layers {
+                dsn_text = kicad_sexpr::dsn::with_class_layers(&dsn_text, class, layers).0;
+            }
             let keep_existing = args.keep_existing.unwrap_or(true);
             let mut ripped = (0usize, 0usize);
             if !keep_existing {
@@ -3788,6 +3822,7 @@ layer count. The stackup is read back and compared."
             "router": run,
             "session": summary,
             "minimum_width": { "mm": min_width, "wires_widened": widened },
+            "by_intent": intent_info,
             "routes": {
                 "nets": routed_nets,
                 "left_alone": left_alone,
@@ -3914,7 +3949,19 @@ layer count. The stackup is read back and compared."
             if let PendingWork::Rules(rules_plan) = &plan.work {
                 let (fp, rules_plan) = (plan.fingerprint.clone(), rules_plan.clone());
                 drop(pending);
-                return self.apply_rules_plan(&cid, &board, &args, &fp, &rules_plan).await;
+                return self.apply_rules_plan(&cid, &board, &args, &fp, &rules_plan, None).await;
+            }
+            if let PendingWork::Intent(p) = &plan.work {
+                let (fp, rules_plan, file, path) = (
+                    plan.fingerprint.clone(),
+                    p.rules.clone(),
+                    p.file.clone(),
+                    p.path.clone(),
+                );
+                drop(pending);
+                return self
+                    .apply_rules_plan(&cid, &board, &args, &fp, &rules_plan, Some((&path, &file)))
+                    .await;
             }
             if let PendingWork::Stackup(target) = &plan.work {
                 let (fp, target) = (plan.fingerprint.clone(), target.clone());
@@ -3922,7 +3969,9 @@ layer count. The stackup is read back and compared."
                 return self.apply_stackup_plan(&cid, &board, &args, &fp, &target).await;
             }
             let work = match &plan.work {
-                PendingWork::Rules(_) | PendingWork::Stackup(_) => unreachable!("handled above"),
+                PendingWork::Rules(_) | PendingWork::Stackup(_) | PendingWork::Intent(_) => {
+                    unreachable!("handled above")
+                }
                 PendingWork::Update { netlist, schematic } => Err((netlist.clone(), schematic.clone())),
                 PendingWork::Edit(edit) => Ok(Ok(edit.clone())),
                 PendingWork::Autoroute(s) => Ok(Err((s.ses.clone(), s.dir.clone(), s.nets.clone()))),
@@ -4186,6 +4235,7 @@ impl KicadAiServer {
         args: &PcbApplyArgs,
         fp: &str,
         plan: &rules::RulesPlan,
+        intent: Option<(&Path, &kicad_domain::intent::IntentFile)>,
     ) -> CallToolResult {
         let result = async {
             let before = board.read_rules().await?;
@@ -4196,7 +4246,14 @@ impl KicadAiServer {
                 ));
             }
             let drc_before = self.run_drc(cid, board, false, true).await.ok();
-            board.apply_rules(plan).await?;
+            if !plan.changes.is_empty() {
+                board.apply_rules(plan).await?;
+            }
+            // The intent is kept once its rules are on the board (Phase 20.2).
+            if let Some((path, file)) = intent {
+                intent_tools::write_intent(path, file)
+                    .map_err(|e| e.with_mutation_state(kicad_domain::MutationState::Applied))?;
+            }
             let after = board.read_rules().await?;
             let drc_after = self.run_drc(cid, board, false, true).await.ok();
             Ok::<_, ToolError>((after, drc_before, drc_after))
@@ -4233,7 +4290,8 @@ impl KicadAiServer {
         let body = serde_json::json!({
             "applied": true,
             "verified": verified,
-            "kind": "rules",
+            "kind": if intent.is_some() { "intent" } else { "rules" },
+            "intent_file": intent.map(|(p, _)| p.display().to_string()),
             "changes": plan.changes.len(),
             "problems": problems,
             "drc": drc,

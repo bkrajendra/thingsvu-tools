@@ -25,6 +25,19 @@ use super::{envelope, KicadAiServer};
 pub struct LibPartArgs {
     /// The manufacturer part number; the symbol is named by it.
     pub mpn: String,
+    /// A part's zip as the user downloaded it from a vendor site (SnapMagic/SnapEDA, Ultra
+    /// Librarian, Component Search Engine, a manufacturer), absolute path. Its KiCad symbol
+    /// (.kicad_sym, or a legacy .lib), footprint (.kicad_mod), and 3D model (.step/.stp, else .wrl)
+    /// are taken, unless given otherwise here. The zip is read, not unpacked.
+    #[serde(default)]
+    pub zip_path: Option<String>,
+    /// When the zip has several symbols, footprints, or models: part of the name of the one to take.
+    #[serde(default)]
+    pub zip_symbol: Option<String>,
+    #[serde(default)]
+    pub zip_footprint: Option<String>,
+    #[serde(default)]
+    pub zip_model: Option<String>,
     /// A symbol library's text (any KiCad format: `cse_get_kicad`'s `kicad_symbol`), or
     /// symbol_path to a .kicad_sym file.
     #[serde(default)]
@@ -204,7 +217,9 @@ place them as thingsvu:MPN. Per part: the symbol and footprint as text or files 
 the pcbparts MCP's cse_get_kicad returns: kicad_symbol and kicad_footprint), or use_footprint for a \
 library footprint; the fields to set (Value, MPN, Manufacturer, LCSC, Datasheet, Description); and a 3D \
 model: a saved STEP/WRL file, a KiCad library footprint's model, or a placeholder box from the courtyard \
-and the height (the symbol's Height field, or height_mm), marked as a placeholder. Everything is upgraded \
+and the height. Or zip_path: the part's zip as the user downloaded it from a vendor site (SnapMagic/SnapEDA, \
+Ultra Librarian, Component Search Engine), whose KiCad symbol, footprint, and 3D model are taken (the server \
+downloads nothing; ask the user to download the KiCad format and give the zip's path); and the height (the symbol's Height field, or height_mm), marked as a placeholder. Everything is upgraded \
 with kicad-cli and checked: symbol pins against footprint pads, courtyard, fab and silkscreen layers, pad \
 sizes and drills, pin 1. Nothing is written; returns a plan_id for lib_apply_plan."
     )]
@@ -216,10 +231,15 @@ sizes and drills, pin 1. Nothing is written; returns a plan_id for lib_apply_pla
                 .await?;
             let cli = self.newest_cli().await?;
             let footprints = self.footprint_libraries_in(Some(&project)).await;
-            let parts: Vec<PartRequest> = args
-                .parts
-                .iter()
-                .map(|p| PartRequest {
+            // Models taken from zips live here until the plan is applied (or the server ends).
+            let model_dir =
+                std::env::temp_dir()
+                    .join("thingsvu")
+                    .join(format!("zip-models-{}-{}", std::process::id(), cid));
+            let mut picks = Vec::new();
+            let mut parts: Vec<PartRequest> = Vec::new();
+            for p in &args.parts {
+                let mut req = PartRequest {
                     mpn: p.mpn.clone(),
                     symbol_text: p.symbol_text.clone(),
                     symbol_path: p.symbol_path.as_ref().map(PathBuf::from),
@@ -237,24 +257,55 @@ sizes and drills, pin 1. Nothing is written; returns a plan_id for lib_apply_pla
                     model_path: p.model_path.as_ref().map(PathBuf::from),
                     model_from_footprint: p.model_from_footprint.clone(),
                     height_mm: p.height_mm,
-                })
-                .collect();
+                };
+                if let Some(z) = &p.zip_path {
+                    let z = PathBuf::from(z);
+                    if !z.is_absolute() {
+                        return Err(bad("zip_path must be absolute"));
+                    }
+                    let choice = super::vendor_zip::ZipChoice {
+                        symbol: p.zip_symbol.clone(),
+                        footprint: p.zip_footprint.clone(),
+                        model: p.zip_model.clone(),
+                    };
+                    let mut pick = super::vendor_zip::read_vendor_zip(&z, &choice, &model_dir, &p.mpn)?;
+                    // What is given explicitly wins over the zip.
+                    if req.symbol_text.is_none() && req.symbol_path.is_none() {
+                        req.symbol_text = pick.symbol_text.take();
+                    } else {
+                        pick.symbol = None;
+                    }
+                    if req.footprint_text.is_none() && req.footprint_path.is_none() && req.use_footprint.is_none() {
+                        req.footprint_text = pick.footprint_text.take();
+                    } else {
+                        pick.footprint = None;
+                    }
+                    if req.model_path.is_none() && req.model_from_footprint.is_none() {
+                        req.model_path = pick.model_path.take();
+                    } else {
+                        pick.model = None;
+                    }
+                    picks.push(serde_json::json!({ "mpn": p.mpn, "from_zip": pick }));
+                }
+                parts.push(req);
+            }
             let scratch =
                 std::env::temp_dir()
                     .join("thingsvu")
                     .join(format!("lib-import-{}-{}", std::process::id(), cid));
             let plan = plan_import(&project, &cli, &footprints, &parts, args.replace, &scratch).await;
             let _ = std::fs::remove_dir_all(&scratch);
-            plan
+            plan.map(|p| (p, picks))
         }
         .await;
         match result {
-            Ok(plan) => {
+            Ok((plan, picks)) => {
                 let plan_id = self.next_pcb_plan_id().replace("pcbplan", "libplan");
                 let body = serde_json::json!({
                     "plan_id": plan_id,
                     "library": LIBRARY,
                     "can_apply": !plan.has_errors(),
+                    "zips": picks,
                     "plan": plan,
                     "note": "Show the plan to the user; then lib_apply_plan with confirm: true. Errors stop the apply unless accept_findings.",
                 });

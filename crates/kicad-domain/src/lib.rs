@@ -25,6 +25,7 @@ pub mod geometry;
 pub mod hierarchy;
 pub mod ids;
 pub mod impedance;
+pub mod intent;
 pub mod layout;
 pub mod layout_checks;
 pub mod library_import;
