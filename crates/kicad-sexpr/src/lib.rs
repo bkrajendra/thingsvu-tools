@@ -7,6 +7,7 @@ pub mod dsn;
 pub mod emit;
 pub mod fab;
 pub mod fp;
+pub mod hierarchy;
 pub mod node;
 pub mod pcb;
 pub mod pcb_detail;

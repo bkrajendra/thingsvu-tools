@@ -158,6 +158,48 @@ impl AnySession {
         }
     }
 
+    /// The project's sheet tree (Phase 17).
+    pub async fn hierarchy(&self) -> Result<kicad_domain::hierarchy::SheetTree, ToolError> {
+        match self {
+            Self::Ipc(s) => s.hierarchy().await,
+            Self::File(s) => s.hierarchy().await,
+        }
+    }
+
+    /// The design of one sheet instance; `None` is the root.
+    pub async fn design_on(
+        &self,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<kicad_domain::SchematicDesign, ToolError> {
+        match self {
+            Self::Ipc(s) => s.design_on(sheet).await,
+            Self::File(s) => s.design_on(sheet).await,
+        }
+    }
+
+    /// The symbols of one sheet instance, with its references.
+    pub async fn list_symbols_on(
+        &self,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<Vec<kicad_domain::SymbolInfo>, ToolError> {
+        match self {
+            Self::Ipc(s) => s.list_symbols_on(sheet).await,
+            Self::File(s) => s.list_symbols_on(sheet).await,
+        }
+    }
+
+    /// One symbol's pins on one sheet instance.
+    pub async fn symbol_pins_on(
+        &self,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+        selector: &str,
+    ) -> Result<kicad_domain::SymbolPins, ToolError> {
+        match self {
+            Self::Ipc(s) => s.symbol_pins_on(sheet, selector).await,
+            Self::File(s) => s.symbol_pins_on(sheet, selector).await,
+        }
+    }
+
     /// Changes the value or footprint of one part (an id, or a reference matching one part).
     pub async fn set_field(
         &self,

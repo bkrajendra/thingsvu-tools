@@ -167,6 +167,7 @@ async fn lists_tools_and_returns_envelopes() {
             "sch_footprint_plan",
             "sch_get_netlist",
             "sch_get_symbol_pins",
+            "sch_hierarchy",
             "sch_label_plan",
             "sch_list_symbols",
             "sch_page_plan",
@@ -6995,4 +6996,142 @@ async fn page_flow(provider: &str) {
     let erc = mcp.call("sch_run_erc", json!({ "session_id": id })).await;
     assert_eq!(erc["ok"], true, "{erc}");
     mcp.call("session_close", json!({ "session_id": id })).await;
+}
+
+/// A copy of one of KiCad's demo projects, or None when the install does not have it.
+fn demo_copy(demo: &str, tag: &str) -> Option<std::path::PathBuf> {
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let source = std::path::Path::new(r"D:\Program Files\KiCad\10.99\share\kicad\demos").join(demo);
+    if !source.is_dir() {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-demo-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&source, &dir);
+    Some(dir)
+}
+
+/// Phase 17.2: the sheets of the multichannel demo, read per sheet.
+#[tokio::test]
+async fn live_hierarchy_read_tools() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let Some(dir) = demo_copy("multichannel", "read") else {
+        return;
+    };
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": dir.join("multichannel_mixer.kicad_sch"), "provider": "headless" }),
+        )
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+
+    let h = mcp.call("sch_hierarchy", json!({ "session_id": id })).await;
+    assert_eq!(h["ok"], true, "{h}");
+    let r = &h["result"];
+    println!(
+        "HIER sheets {} shared {} findings {}",
+        r["sheets"], r["shared_files"], r["findings"]
+    );
+    assert_eq!(r["hierarchical"], true);
+    assert_eq!(r["count"], 5);
+    assert_eq!(r["sheets"][1]["path"], "/CH1/");
+    assert_eq!(
+        r["shared_files"]["channel_strip.kicad_sch"].as_array().unwrap().len(),
+        4
+    );
+    let pins = &r["sheet_symbols"][0]["pins"];
+    assert_eq!(pins[0]["name"], "OUT", "{h}");
+    assert_eq!(pins[0]["has_label"], true, "{h}");
+
+    let root = mcp.call("sch_list_symbols", json!({ "session_id": id })).await;
+    let ch2 = mcp
+        .call("sch_list_symbols", json!({ "session_id": id, "sheet": "CH2" }))
+        .await;
+    let all = mcp
+        .call("sch_list_symbols", json!({ "session_id": id, "sheet": "all" }))
+        .await;
+    let count = |v: &Value| v["result"]["count"].as_u64().unwrap();
+    println!(
+        "HIER symbols: root {} CH2 {} all {}",
+        count(&root),
+        count(&ch2),
+        count(&all)
+    );
+    assert_eq!(count(&all), count(&root) + 4 * count(&ch2));
+    assert!(ch2["result"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["sheet_path"] == "/CH2/"));
+    let first = ch2["result"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| !s["reference"].as_str().unwrap().starts_with('#'))
+        .unwrap()
+        .clone();
+    let pins = mcp
+        .call(
+            "sch_get_symbol_pins",
+            json!({ "session_id": id, "sheet": "/CH2/", "symbol": first["reference"] }),
+        )
+        .await;
+    assert_eq!(pins["ok"], true, "{pins}");
+    let wrong = mcp
+        .call(
+            "sch_get_symbol_pins",
+            json!({ "session_id": id, "symbol": first["reference"] }),
+        )
+        .await;
+    assert_eq!(wrong["ok"], false, "CH2's reference is not on the root: {wrong}");
+    let bad = mcp
+        .call("sch_list_symbols", json!({ "session_id": id, "sheet": "CH9" }))
+        .await;
+    assert_eq!(bad["ok"], false);
+    assert!(bad["error"]["message"].as_str().unwrap().contains("/CH1/"), "{bad}");
+
+    let layout = mcp
+        .call("sch_describe_layout", json!({ "session_id": id, "sheet": "/CH3/" }))
+        .await;
+    assert_eq!(layout["ok"], true, "{layout}");
+    let review = mcp
+        .call("sch_review", json!({ "session_id": id, "sheet": "/CH3/" }))
+        .await;
+    assert_eq!(review["ok"], true, "{review}");
+    println!(
+        "HIER review of CH3: parts {} tidy {} hierarchy {}",
+        review["result"]["parts"], review["result"]["tidy"]["possible"], review["result"]["hierarchy"]
+    );
+    assert_eq!(review["result"]["sheet"], "/CH3/");
+    assert_eq!(review["result"]["tidy"]["possible"], false);
+    assert_eq!(review["result"]["hierarchy"]["sheets"], 5);
+    let nets = mcp.call("sch_get_netlist", json!({ "session_id": id })).await;
+    let names: Vec<String> = nets["result"]["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "/CH1/OUT"),
+        "a net named by the channels' hierarchical label: {names:?}"
+    );
+    mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
 }

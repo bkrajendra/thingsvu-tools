@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reading a `.kicad_sch` file: what is placed, and which symbol definitions it carries.
 
-use kicad_domain::schematic::{DesignField, DesignShape, DesignText, ShapeKind};
+use kicad_domain::schematic::{
+    DesignField, DesignPortLabel, DesignShape, DesignSheet, DesignSheetPin, DesignText, LabelShape, ShapeKind,
+    SheetSide,
+};
 use kicad_domain::text::{HAlign, VAlign};
 use kicad_domain::{
     DesignJunction, DesignLabel, DesignNoConnect, DesignSymbol, DesignWire, Dir, Nm, Orientation, Point,
@@ -127,10 +130,26 @@ impl Document {
             .find(|n| n.child_text("uuid").is_some_and(|u| u.eq_ignore_ascii_case(uuid)))
     }
 
-    /// Everything on the sheet that the review and tidy tools look at.
+    /// Everything on the sheet that the review and tidy tools look at, with each symbol's
+    /// reference as the file's own `Reference` property gives it.
     pub fn design(&self) -> SchematicDesign {
+        self.design_at(None)
+    }
+
+    /// The design as one instance of this sheet sees it (Phase 17): each symbol's reference and
+    /// unit from its instance record for `instance` (`/root-uuid/sheet-uuid`), where it has one,
+    /// and each sheet symbol's page for that instance.
+    pub fn design_for_instance(&self, instance: &str) -> SchematicDesign {
+        self.design_at(Some(instance))
+    }
+
+    fn design_at(&self, instance: Option<&str>) -> SchematicDesign {
         let mut design = SchematicDesign::default();
-        for s in self.symbols() {
+        for mut s in self.symbols() {
+            if let Some((reference, unit)) = instance.and_then(|i| self.instance_reference(&s.uuid, i)) {
+                s.reference = reference;
+                s.unit = unit;
+            }
             let fields = self
                 .item("symbol", &s.uuid)
                 .map(|node| {
@@ -229,9 +248,31 @@ impl Document {
                         design.no_connects.push(DesignNoConnect { id, position });
                     }
                 }
+                "global_label" | "hierarchical_label" => {
+                    *design.unsupported.entry(head.to_owned()).or_default() += 1;
+                    if let (Some(text), Some(position)) = (item.arg_text(0), item.child("at").and_then(point)) {
+                        let label = DesignPortLabel {
+                            id,
+                            text: text.to_owned(),
+                            position,
+                            direction: direction(angle(item.child("at").and_then(|a| a.arg_f64(2)))),
+                            shape: LabelShape::from_file_word(item.child_text("shape").unwrap_or_default()),
+                        };
+                        if head == "global_label" {
+                            design.global_labels.push(label);
+                        } else {
+                            design.hier_labels.push(label);
+                        }
+                    }
+                }
+                "sheet" => {
+                    *design.unsupported.entry(head.to_owned()).or_default() += 1;
+                    if let Some(sheet) = sheet_symbol(item, instance) {
+                        design.sheets.push(sheet);
+                    }
+                }
                 // Things a person drew with and a tidy cannot redraw around.
-                "bus" | "bus_entry" | "sheet" | "global_label" | "hierarchical_label" | "directive_label"
-                | "netclass_flag" | "rule_area" | "table" | "group" => {
+                "bus" | "bus_entry" | "directive_label" | "netclass_flag" | "rule_area" | "table" | "group" => {
                     *design.unsupported.entry(head.to_owned()).or_default() += 1;
                 }
                 // Notes and graphics stay where they are.
@@ -303,6 +344,94 @@ impl Document {
         }
         design
     }
+}
+
+impl Document {
+    /// A symbol's reference and unit for one instance path, from its `(instances …)` record.
+    pub fn instance_reference(&self, symbol_uuid: &str, instance: &str) -> Option<(String, u32)> {
+        let node = self.item("symbol", symbol_uuid)?;
+        let record = node
+            .child("instances")?
+            .children("project")
+            .flat_map(|p| p.children("path"))
+            .find(|p| p.arg_text(0).is_some_and(|a| a.eq_ignore_ascii_case(instance)))?;
+        Some((
+            record.child_text("reference")?.to_owned(),
+            record.child_text("unit").and_then(|u| u.parse().ok()).unwrap_or(1),
+        ))
+    }
+
+    /// The sheet symbols on this sheet, with each one's page for the parent instance `instance`
+    /// (or its first recorded page).
+    pub fn sheet_symbols(&self, instance: Option<&str>) -> Vec<DesignSheet> {
+        self.root
+            .children("sheet")
+            .filter_map(|n| sheet_symbol(n, instance))
+            .collect()
+    }
+}
+
+fn direction(angle: u16) -> Dir {
+    match angle {
+        90 => Dir::Up,
+        180 => Dir::Left,
+        270 => Dir::Down,
+        _ => Dir::Right,
+    }
+}
+
+fn sheet_symbol(node: &Node, instance: Option<&str>) -> Option<DesignSheet> {
+    let point = |n: &Node| {
+        Some(Point::new(
+            Nm((n.arg_f64(0)? * 1e6).round() as i64),
+            Nm((n.arg_f64(1)? * 1e6).round() as i64),
+        ))
+    };
+    let property = |name: &str| {
+        node.children("property")
+            .find(|p| p.arg_text(0) == Some(name))
+            .and_then(|p| p.arg_text(1))
+            .map(str::to_owned)
+    };
+    let pages: Vec<(&str, &str)> = node
+        .child("instances")
+        .into_iter()
+        .flat_map(|i| i.children("project"))
+        .flat_map(|p| p.children("path"))
+        .filter_map(|p| Some((p.arg_text(0)?, p.child_text("page")?)))
+        .collect();
+    let page = instance
+        .and_then(|i| pages.iter().find(|(path, _)| path.eq_ignore_ascii_case(i)))
+        .or(pages.first())
+        .map(|(_, page)| page.to_string())
+        .unwrap_or_default();
+    Some(DesignSheet {
+        id: node.child_text("uuid")?.to_owned(),
+        // Older files call them Sheet name / Sheet file.
+        name: property("Sheetname").or_else(|| property("Sheet name"))?,
+        file: property("Sheetfile").or_else(|| property("Sheet file"))?,
+        position: node.child("at").and_then(point)?,
+        size: node.child("size").and_then(point)?,
+        page,
+        pins: node
+            .children("pin")
+            .filter_map(|p| {
+                let at = p.child("at")?;
+                Some(DesignSheetPin {
+                    id: p.child_text("uuid").unwrap_or_default().to_owned(),
+                    name: p.arg_text(0)?.to_owned(),
+                    position: point(at)?,
+                    side: match angle(at.arg_f64(2)) {
+                        180 => SheetSide::Left,
+                        90 => SheetSide::Top,
+                        270 => SheetSide::Bottom,
+                        _ => SheetSide::Right,
+                    },
+                    shape: LabelShape::from_file_word(p.arg_text(1).unwrap_or_default()),
+                })
+            })
+            .collect(),
+    })
 }
 
 /// A text angle as a whole number of degrees in 0..360.

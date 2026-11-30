@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use kicad_cli_runner::{netlist, KicadInstall};
+use kicad_domain::hierarchy::{SheetInstance, SheetTree};
 use kicad_domain::{
     Backend, Capability, CapabilitySet, ErrorCode, ExistingDocument, Kiid, LibraryId, LibrarySymbol, MutationState,
     NetInfo, NetPin, Operation, OperationPlan, PinInfo, PointMm, Support, SymbolInfo, SymbolPins, ToolError,
@@ -60,6 +61,10 @@ fn kiid(value: &str) -> Result<Kiid, ToolError> {
 }
 
 fn symbol_info(s: &PlacedSymbol) -> Result<SymbolInfo, ToolError> {
+    symbol_info_on(s, "/")
+}
+
+fn symbol_info_on(s: &PlacedSymbol, sheet_path: &str) -> Result<SymbolInfo, ToolError> {
     Ok(SymbolInfo {
         id: kiid(&s.uuid)?,
         reference: s.reference.clone(),
@@ -69,8 +74,23 @@ fn symbol_info(s: &PlacedSymbol) -> Result<SymbolInfo, ToolError> {
         position_mm: PointMm::from(s.position),
         orientation: s.orientation,
         unit: s.unit,
-        sheet_path: "/".into(),
+        sheet_path: sheet_path.into(),
     })
+}
+
+/// A sheet's symbols with the references and units of one instance (Phase 17).
+fn instance_symbols(doc: &Document, instance: Option<&SheetInstance>) -> Vec<PlacedSymbol> {
+    let mut symbols = doc.symbols();
+    if let Some(i) = instance.filter(|i| !i.is_root()) {
+        let path = i.uuid_path();
+        for s in &mut symbols {
+            if let Some((reference, unit)) = doc.instance_reference(&s.uuid, &path) {
+                s.reference = reference;
+                s.unit = unit;
+            }
+        }
+    }
+    symbols
 }
 
 fn fingerprint_of(bytes: &[u8]) -> String {
@@ -102,7 +122,7 @@ fn file_capabilities(cli: &KicadInstall, render: Option<&KicadInstall>) -> Capab
     );
     caps.set(
         Capability::SchReadHierarchy,
-        Support::unavailable("only the root schematic file is read"),
+        file("every sheet file the root names, read from disk"),
     );
     caps.set(Capability::SchReadSymbols, Support::via(Backend::ProjectFile));
     caps.set(Capability::SchNetlist, via_cli());
@@ -433,6 +453,53 @@ impl FileSession {
         Ok(self.read()?.design())
     }
 
+    /// The project's sheet tree, from the root file and every sheet file below it (Phase 17).
+    pub async fn hierarchy(&self) -> Result<SheetTree, ToolError> {
+        Ok(self.sheets()?.tree)
+    }
+
+    fn sheets(&self) -> Result<kicad_sexpr::hierarchy::ProjectSheets, ToolError> {
+        kicad_sexpr::hierarchy::load(&self.document_path)
+            .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))
+    }
+
+    /// The parsed file of one sheet instance (`None`: the root, this session's file).
+    fn sheet_document(&self, sheet: Option<&SheetInstance>) -> Result<Document, ToolError> {
+        match sheet.filter(|s| !s.is_root()) {
+            None => self.read(),
+            Some(s) => {
+                let mut sheets = self.sheets()?;
+                sheets.files.remove(&s.file).map(|(_, doc)| doc).ok_or_else(|| {
+                    ToolError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{} is not a sheet of this project", s.file),
+                    )
+                })
+            }
+        }
+    }
+
+    /// The design of one sheet instance, with that instance's references.
+    pub async fn design_on(&self, sheet: Option<&SheetInstance>) -> Result<kicad_domain::SchematicDesign, ToolError> {
+        let doc = self.sheet_document(sheet)?;
+        Ok(match sheet.filter(|s| !s.is_root()) {
+            Some(s) => doc.design_for_instance(&s.uuid_path()),
+            None => doc.design(),
+        })
+    }
+
+    /// Every symbol on one sheet instance.
+    pub async fn list_symbols_on(&self, sheet: Option<&SheetInstance>) -> Result<Vec<SymbolInfo>, ToolError> {
+        let doc = self.sheet_document(sheet)?;
+        let path = sheet.map(|s| s.path.as_str()).unwrap_or("/");
+        let mut symbols = instance_symbols(&doc, sheet)
+            .iter()
+            .map(|s| symbol_info_on(s, path))
+            .collect::<Result<Vec<_>, _>>()?;
+        symbols.sort_by_key(|s| natural_reference(&s.reference));
+        Ok(symbols)
+    }
+
     /// A plan made against one fingerprint is stale once the file changes in any way.
     pub async fn fingerprint(&self) -> Result<String, ToolError> {
         Ok(fingerprint_of(&self.read_bytes()?))
@@ -451,9 +518,15 @@ impl FileSession {
 
     /// Pins of one symbol, selected by uuid or by a reference that matches exactly one symbol.
     pub async fn symbol_pins(&self, selector: &str) -> Result<SymbolPins, ToolError> {
-        let doc = self.read()?;
+        self.symbol_pins_on(None, selector).await
+    }
+
+    /// The same on one sheet instance.
+    pub async fn symbol_pins_on(&self, sheet: Option<&SheetInstance>, selector: &str) -> Result<SymbolPins, ToolError> {
+        let doc = self.sheet_document(sheet)?;
+        let sheet_path = sheet.map(|s| s.path.as_str()).unwrap_or("/");
         let by_id = Kiid::new(selector).ok();
-        let symbols = doc.symbols();
+        let symbols = instance_symbols(&doc, sheet);
         let matches: Vec<&PlacedSymbol> = symbols
             .iter()
             .filter(|s| match &by_id {
@@ -518,7 +591,7 @@ impl FileSession {
         }
         pins.sort_by_key(|p| natural_key(&p.number));
         Ok(SymbolPins {
-            symbol: symbol_info(symbol)?,
+            symbol: symbol_info_on(symbol, sheet_path)?,
             pins,
         })
     }
@@ -573,28 +646,30 @@ impl FileSession {
     }
 
     pub async fn netlist(&self) -> Result<Vec<NetInfo>, ToolError> {
-        let doc = self.read()?;
-        let mut nets = self.netlist_of(&self.document_path, &doc.symbols()).await?;
+        // Every instance's symbols, with that instance's references (Phase 17).
+        let sheets = self.sheets()?;
+        let mut symbols = Vec::new();
+        let mut designs = Vec::new();
+        for i in sheets.tree.instances() {
+            if let Some((_, doc)) = sheets.files.get(&i.file) {
+                symbols.extend(instance_symbols(doc, Some(i)));
+            }
+            designs.extend(sheets.design(i));
+        }
+        let mut nets = self.netlist_of(&self.document_path, &symbols).await?;
         // The netlister leaves out power symbols and flags; the API's netlist has them, so add
         // them from the drawing and both kinds of session report the same thing.
-        let design = doc.design();
-        let ids: Vec<LibraryId> = design
-            .symbols
+        let ids: Vec<LibraryId> = designs
             .iter()
-            .filter(|s| s.reference.starts_with('#'))
+            .flat_map(|d| d.symbols.iter())
             .filter_map(|s| LibraryId::parse(&s.library_id).ok())
-            .chain(
-                design
-                    .symbols
-                    .iter()
-                    .filter(|s| !s.reference.starts_with('#'))
-                    .filter_map(|s| LibraryId::parse(&s.library_id).ok()),
-            )
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let library = self.library_symbols(&ids).await?;
-        kicad_domain::attach_power_pins(&design, &library, &mut nets);
+        for design in &designs {
+            kicad_domain::attach_power_pins(design, &library, &mut nets);
+        }
         Ok(nets)
     }
 

@@ -2,7 +2,11 @@
 //! Reading a whole sheet from a live KiCad: parts, wires, labels, junctions, and the items that
 //! tidying cannot handle.
 
-use kicad_domain::schematic::{DesignField, DesignShape, DesignText, ShapeKind};
+use kicad_domain::hierarchy::SheetInstance;
+use kicad_domain::schematic::{
+    DesignField, DesignPortLabel, DesignShape, DesignSheet, DesignSheetPin, DesignText, LabelShape, ShapeKind,
+    SheetSide,
+};
 use kicad_domain::text::{HAlign, VAlign, DEFAULT_SIZE};
 use kicad_domain::{
     Capability, DesignJunction, DesignLabel, DesignNoConnect, DesignSymbol, DesignWire, Dir, ErrorCode, Nm, Point,
@@ -74,6 +78,28 @@ fn spin_direction(spin: i32) -> Dir {
     }
 }
 
+/// The API's label shape as ours.
+pub(crate) fn label_shape(shape: i32) -> LabelShape {
+    use kicad_ipc::proto::kiapi::schematic::types::SchematicLabelShape as S;
+    match S::try_from(shape) {
+        Ok(S::SlshInput) => LabelShape::Input,
+        Ok(S::SlshOutput) => LabelShape::Output,
+        Ok(S::SlshBidi) => LabelShape::Bidirectional,
+        Ok(S::SlshTristate) => LabelShape::TriState,
+        _ => LabelShape::Passive,
+    }
+}
+
+pub(crate) fn sheet_side(side: i32) -> SheetSide {
+    use kicad_ipc::proto::kiapi::schematic::types::SheetSide as S;
+    match S::try_from(side) {
+        Ok(S::ShsRight) => SheetSide::Right,
+        Ok(S::ShsTop) => SheetSide::Top,
+        Ok(S::ShsBottom) => SheetSide::Bottom,
+        _ => SheetSide::Left,
+    }
+}
+
 fn decode<T: prost::Message + Default + Name>(any: &prost_types::Any) -> Result<T, ToolError> {
     any.to_msg::<T>()
         .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("undecodable {}: {e}", T::NAME)))
@@ -82,9 +108,15 @@ fn decode<T: prost::Message + Default + Name>(any: &prost_types::Any) -> Result<
 impl Session {
     /// Every part, wire, label, and junction on the sheet, with a count of what tidying cannot move.
     pub async fn design(&self) -> Result<SchematicDesign, ToolError> {
+        self.design_on(None).await
+    }
+
+    /// The same for one sheet instance (Phase 17); `None` is the root sheet.
+    pub async fn design_on(&self, sheet: Option<&SheetInstance>) -> Result<SchematicDesign, ToolError> {
         self.require(Capability::SchReadSymbols)?;
         let mut design = SchematicDesign::default();
-        let instances = self.symbol_instances().await?;
+        let doc = self.doc_for(sheet).await?;
+        let instances = self.symbol_instances_in(&doc).await?;
         let fields_of = |id: &str| -> Vec<DesignField> {
             instances
                 .iter()
@@ -133,7 +165,12 @@ impl Session {
                 ],
             )
         };
-        for s in self.list_symbols().await? {
+        let mut listed = instances
+            .iter()
+            .map(crate::schematic::symbol_info)
+            .collect::<Result<Vec<_>, _>>()?;
+        listed.sort_by_key(|s| crate::schematic::natural_reference(&s.reference));
+        for s in listed {
             let fields = fields_of(s.id.as_str());
             let (properties, [dnp, exclude_from_bom, exclude_from_board]) = facts_of(s.id.as_str());
             let position = Point::from_mm(s.position_mm.x, s.position_mm.y)
@@ -164,7 +201,7 @@ impl Session {
                 .client
                 .call(&GetItems {
                     header: Some(ItemHeader {
-                        document: Some(self.document.clone()),
+                        document: Some(doc.clone()),
                         ..Default::default()
                     }),
                     types: [
@@ -240,8 +277,24 @@ impl Session {
                 });
             } else if url == GlobalLabel::type_url() {
                 unsupported("global_label");
+                let l: GlobalLabel = decode(any)?;
+                design.global_labels.push(DesignPortLabel {
+                    id: l.id.map(|k| k.value).unwrap_or_default(),
+                    text: l.text.map(|t| t.text).unwrap_or_default(),
+                    position: point(&l.position),
+                    direction: spin_direction(l.spin_style),
+                    shape: label_shape(l.shape),
+                });
             } else if url == HierarchicalLabel::type_url() {
                 unsupported("hierarchical_label");
+                let l: HierarchicalLabel = decode(any)?;
+                design.hier_labels.push(DesignPortLabel {
+                    id: l.id.map(|k| k.value).unwrap_or_default(),
+                    text: l.text.map(|t| t.text).unwrap_or_default(),
+                    position: point(&l.position),
+                    direction: spin_direction(l.spin_style),
+                    shape: label_shape(l.shape),
+                });
             } else if url == DirectiveLabel::type_url() {
                 unsupported("directive_label");
             } else if url == NoConnectMarker::type_url() {
@@ -252,6 +305,32 @@ impl Session {
                 });
             } else if url == SheetSymbol::type_url() {
                 unsupported("sheet");
+                let s: SheetSymbol = decode(any)?;
+                let field_text = |f: &Option<SchematicField>| {
+                    f.as_ref()
+                        .and_then(|f| f.text.as_ref())
+                        .map(|t| t.text.clone())
+                        .unwrap_or_default()
+                };
+                design.sheets.push(DesignSheet {
+                    id: s.id.map(|k| k.value).unwrap_or_default(),
+                    name: field_text(&s.name_field),
+                    file: field_text(&s.filename_field),
+                    position: point(&s.position),
+                    size: point(&s.size),
+                    page: s.page_number.clone(),
+                    pins: s
+                        .pins
+                        .iter()
+                        .map(|p| DesignSheetPin {
+                            id: p.id.as_ref().map(|k| k.value.clone()).unwrap_or_default(),
+                            name: p.text.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+                            position: point(&p.position),
+                            side: sheet_side(p.side),
+                            shape: label_shape(p.shape),
+                        })
+                        .collect(),
+                });
             } else if url == SchematicTable::type_url() {
                 unsupported("table");
             } else if url == Group::type_url() {

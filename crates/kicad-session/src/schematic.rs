@@ -4,17 +4,21 @@
 use std::collections::HashMap;
 
 use kicad_domain::geometry::Orientation;
+use kicad_domain::hierarchy::{SheetInstance, SheetTree};
 use kicad_domain::schematic::{pin_world_position, point_nm};
 use kicad_domain::{Capability, ErrorCode, Kiid, NetInfo, NetPin, PinInfo, SymbolInfo, SymbolPins, ToolError};
 use kicad_ipc::proto::kiapi::common::commands::{
     GetItems, GetItemsResponse, GetOpenDocuments, GetOpenDocumentsResponse,
 };
 use kicad_ipc::proto::kiapi::common::types::{
-    document_specifier, DocumentType, ElectricalPinType, ItemHeader, KiCadObjectType, Kiid as ProtoKiid,
+    document_specifier, DocumentSpecifier, DocumentType, ElectricalPinType, ItemHeader, KiCadObjectType,
+    Kiid as ProtoKiid, SheetPath,
 };
-use kicad_ipc::proto::kiapi::schematic::commands::{GetSchematicNetlist, SchematicNetlistResponse};
+use kicad_ipc::proto::kiapi::schematic::commands::{
+    GetSchematicHierarchy, GetSchematicNetlist, SchematicHierarchyResponse, SchematicNetlistResponse,
+};
 use kicad_ipc::proto::kiapi::schematic::types::{
-    SchematicField, SchematicPin, SchematicSymbolInstance, SchematicSymbolOrientation,
+    SchematicField, SchematicPin, SchematicSymbolInstance, SchematicSymbolOrientation, SheetInstance as ProtoSheet,
 };
 use prost::Name;
 use serde::Serialize;
@@ -30,6 +34,24 @@ pub struct OpenDocument {
     pub project_path: Option<String>,
     /// File name when KiCad identifies the document by file only.
     pub file: Option<String>,
+}
+
+/// KiCad's sheet tree as ours.
+fn sheet_instance(s: &ProtoSheet) -> SheetInstance {
+    let path = s.path.clone().unwrap_or_default();
+    let human = if path.path_human_readable.is_empty() {
+        "/".to_owned()
+    } else {
+        kicad_domain::hierarchy::normal_path(&path.path_human_readable)
+    };
+    SheetInstance {
+        path: human,
+        ids: path.path.iter().map(|k| k.value.clone()).collect(),
+        name: s.name.clone(),
+        file: s.filename.clone(),
+        page: s.page_number.clone(),
+        children: s.children.iter().map(sheet_instance).collect(),
+    }
 }
 
 fn text(field: &Option<SchematicField>) -> String {
@@ -168,14 +190,81 @@ impl Session {
         ))
     }
 
+    /// The project's sheet tree (Phase 17). A session whose KiCad cannot report it is taken to
+    /// be one sheet.
+    pub async fn hierarchy(&self) -> Result<SheetTree, ToolError> {
+        let fallback = || {
+            let file = self
+                .document_path()
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = file.trim_end_matches(".kicad_sch").to_owned();
+            SheetTree::single("", &name, &file)
+        };
+        if !self.capabilities().is_available(Capability::SchReadHierarchy) {
+            return Ok(fallback());
+        }
+        let response: SchematicHierarchyResponse = {
+            let mut inner = self.inner.lock().await;
+            inner
+                .client
+                .call(&GetSchematicHierarchy {
+                    document: Some(self.document.clone()),
+                })
+                .await
+                .map_err(|e| from_ipc_error(&e, false))?
+        };
+        Ok(match response.top_level_sheets.first() {
+            Some(root) => SheetTree {
+                root: sheet_instance(root),
+            },
+            None => fallback(),
+        })
+    }
+
+    /// The document specifier for one sheet instance; `None` means the root. For a project with
+    /// one sheet this is the session's own document, as before Phase 17; otherwise it carries the
+    /// sheet path, without which KiCad answers with the items of every instance at once.
+    pub(crate) async fn doc_for(&self, sheet: Option<&SheetInstance>) -> Result<DocumentSpecifier, ToolError> {
+        let instance = match sheet {
+            Some(s) => s.clone(),
+            None => {
+                let tree = self.hierarchy().await?;
+                if !tree.is_hierarchical() {
+                    return Ok(self.document.clone());
+                }
+                tree.root
+            }
+        };
+        if instance.ids.iter().all(|i| i.is_empty()) {
+            return Ok(self.document.clone());
+        }
+        Ok(DocumentSpecifier {
+            identifier: Some(document_specifier::Identifier::SheetPath(SheetPath {
+                path: instance.ids.iter().map(|i| ProtoKiid { value: i.clone() }).collect(),
+                path_human_readable: instance.path.clone(),
+            })),
+            ..self.document.clone()
+        })
+    }
+
     pub(crate) async fn symbol_instances(&self) -> Result<Vec<SchematicSymbolInstance>, ToolError> {
+        let doc = self.doc_for(None).await?;
+        self.symbol_instances_in(&doc).await
+    }
+
+    pub(crate) async fn symbol_instances_in(
+        &self,
+        doc: &DocumentSpecifier,
+    ) -> Result<Vec<SchematicSymbolInstance>, ToolError> {
         self.require(Capability::SchReadSymbols)?;
         let mut inner = self.inner.lock().await;
         let r: GetItemsResponse = inner
             .client
             .call(&GetItems {
                 header: Some(ItemHeader {
-                    document: Some(self.document.clone()),
+                    document: Some(doc.clone()),
                     ..Default::default()
                 }),
                 types: vec![KiCadObjectType::KotSchSymbol as i32],
@@ -194,8 +283,14 @@ impl Session {
 
     /// Every placed symbol, sorted by reference.
     pub async fn list_symbols(&self) -> Result<Vec<SymbolInfo>, ToolError> {
+        self.list_symbols_on(None).await
+    }
+
+    /// Every symbol on one sheet instance, with that instance's references.
+    pub async fn list_symbols_on(&self, sheet: Option<&SheetInstance>) -> Result<Vec<SymbolInfo>, ToolError> {
+        let doc = self.doc_for(sheet).await?;
         let mut symbols = self
-            .symbol_instances()
+            .symbol_instances_in(&doc)
             .await?
             .iter()
             .map(symbol_info)
@@ -206,7 +301,13 @@ impl Session {
 
     /// Pins of one symbol, selected by KIID or by a reference that matches exactly one symbol.
     pub async fn symbol_pins(&self, selector: &str) -> Result<SymbolPins, ToolError> {
-        let instances = self.symbol_instances().await?;
+        self.symbol_pins_on(None, selector).await
+    }
+
+    /// The same on one sheet instance.
+    pub async fn symbol_pins_on(&self, sheet: Option<&SheetInstance>, selector: &str) -> Result<SymbolPins, ToolError> {
+        let doc = self.doc_for(sheet).await?;
+        let instances = self.symbol_instances_in(&doc).await?;
         let by_id = Kiid::new(selector).ok();
         let matches: Vec<&SchematicSymbolInstance> = instances
             .iter()
@@ -238,22 +339,36 @@ impl Session {
         }
     }
 
-    /// Connectivity from KiCad's netlister, with pin KIIDs resolved to `REF.PIN`.
+    /// Connectivity from KiCad's netlister, with pin KIIDs resolved to `REF.PIN`. In a
+    /// hierarchical project a pin KIID is the same in every instance of its sheet, so pins are
+    /// resolved per sheet instance, each with that instance's reference (Phase 17).
     pub async fn netlist(&self) -> Result<Vec<NetInfo>, ToolError> {
         self.require(Capability::SchNetlist)?;
-        let instances = self.symbol_instances().await?;
-        let mut pin_owner: HashMap<String, NetPin> = HashMap::new();
-        for s in &instances {
-            let info = symbol_info(s)?;
-            for pin in symbol_pins(s)? {
-                pin_owner.insert(
-                    pin.id.as_str().to_owned(),
-                    NetPin {
+        let tree = self.hierarchy().await?;
+        // (sheet uuid path, pin id) -> owner; and pin id -> owner, for a sheet path not matched.
+        let mut pin_owner: HashMap<(String, String), NetPin> = HashMap::new();
+        let mut any_owner: HashMap<String, NetPin> = HashMap::new();
+        let sheets: Vec<Option<&SheetInstance>> = if tree.is_hierarchical() {
+            tree.instances().into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        for sheet in sheets {
+            let doc = self.doc_for(sheet).await?;
+            let key = sheet.map(|s| s.uuid_path().to_ascii_lowercase()).unwrap_or_default();
+            for s in &self.symbol_instances_in(&doc).await? {
+                let info = symbol_info(s)?;
+                for pin in symbol_pins(s)? {
+                    let owner = NetPin {
                         reference: info.reference.clone(),
                         pin: pin.number,
                         symbol_id: info.id.clone(),
-                    },
-                );
+                    };
+                    any_owner
+                        .entry(pin.id.as_str().to_owned())
+                        .or_insert_with(|| owner.clone());
+                    pin_owner.insert((key.clone(), pin.id.as_str().to_owned()), owner);
+                }
             }
         }
         let response: SchematicNetlistResponse = {
@@ -273,10 +388,25 @@ impl Session {
             .map(|net| {
                 let mut pins = Vec::new();
                 let mut other_items = 0;
-                for id in net.sheets.iter().flat_map(|s| s.items.iter()) {
-                    match pin_owner.get(&id.value.to_ascii_lowercase()) {
-                        Some(pin) => pins.push(pin.clone()),
-                        None => other_items += 1,
+                for sheet in &net.sheets {
+                    let key = sheet
+                        .path
+                        .as_ref()
+                        .map(|p| {
+                            let ids: Vec<String> = p.path.iter().map(|k| k.value.clone()).collect();
+                            kicad_domain::hierarchy::uuid_path(&ids).to_ascii_lowercase()
+                        })
+                        .unwrap_or_default();
+                    for id in &sheet.items {
+                        let pin_id = id.value.to_ascii_lowercase();
+                        let owner = pin_owner
+                            .get(&(key.clone(), pin_id.clone()))
+                            .or_else(|| pin_owner.get(&(String::new(), pin_id.clone())))
+                            .or_else(|| any_owner.get(&pin_id));
+                        match owner {
+                            Some(pin) => pins.push(pin.clone()),
+                            None => other_items += 1,
+                        }
                     }
                 }
                 pins.sort_by(|a, b| {

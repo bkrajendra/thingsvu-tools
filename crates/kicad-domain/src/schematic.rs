@@ -275,6 +275,93 @@ pub struct SchematicDesign {
     pub notes: Vec<Rect>,
     /// Items that tidying cannot handle, by kind: `no_connect`, `bus`, `sheet`, `global_label`, …
     pub unsupported: BTreeMap<String, usize>,
+    /// Global labels (Phase 17): they connect by name across every sheet.
+    pub global_labels: Vec<DesignPortLabel>,
+    /// Hierarchical labels (Phase 17): each connects to the pin of the same name on the sheet
+    /// symbol that uses this sheet.
+    pub hier_labels: Vec<DesignPortLabel>,
+    /// Sheet symbols on this sheet (Phase 17).
+    pub sheets: Vec<DesignSheet>,
+}
+
+/// The shape KiCad draws a global label, hierarchical label, or sheet pin with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelShape {
+    Input,
+    Output,
+    Bidirectional,
+    TriState,
+    #[default]
+    Passive,
+}
+
+impl LabelShape {
+    /// The word the file uses (`(shape input)`).
+    pub fn file_word(self) -> &'static str {
+        match self {
+            LabelShape::Input => "input",
+            LabelShape::Output => "output",
+            LabelShape::Bidirectional => "bidirectional",
+            LabelShape::TriState => "tri_state",
+            LabelShape::Passive => "passive",
+        }
+    }
+
+    pub fn from_file_word(word: &str) -> Self {
+        match word {
+            "input" => LabelShape::Input,
+            "output" => LabelShape::Output,
+            "bidirectional" => LabelShape::Bidirectional,
+            "tri_state" => LabelShape::TriState,
+            _ => LabelShape::Passive,
+        }
+    }
+}
+
+/// A global or hierarchical label.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DesignPortLabel {
+    pub id: String,
+    pub text: String,
+    pub position: Point,
+    pub direction: Dir,
+    pub shape: LabelShape,
+}
+
+/// Which edge of a sheet symbol a pin is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// A pin on a sheet symbol.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DesignSheetPin {
+    pub id: String,
+    pub name: String,
+    pub position: Point,
+    pub side: SheetSide,
+    pub shape: LabelShape,
+}
+
+/// A sheet symbol: a box on this sheet standing for a sub-sheet.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DesignSheet {
+    pub id: String,
+    pub name: String,
+    pub file: String,
+    /// Top left corner.
+    pub position: Point,
+    /// Width and height.
+    pub size: Point,
+    /// The page number of this instance, where known.
+    pub page: String,
+    pub pins: Vec<DesignSheetPin>,
 }
 
 impl SchematicDesign {

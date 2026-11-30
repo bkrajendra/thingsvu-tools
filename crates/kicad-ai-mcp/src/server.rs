@@ -42,7 +42,10 @@ and power_flags), sch_pin_net_plan (move or swap a pin's net), sch_page_plan (pa
 sch_draw_plan, sch_edit_items_plan, sch_tidy_plan, sch_arrange_plan, sch_declutter_plan; \
 sch_set_fields_plan sets Value, Footprint, MPN and other fields on many parts at once (sch_set_field \
 for one); sch_footprint_plan assigns footprints; sym_search and sym_get find symbols and their pins, \
-fp_search and fp_get find footprints; sch_run_erc and sch_render check the result. Board: \
+fp_search and fp_get find footprints; sch_run_erc and sch_render check the result. Hierarchical \
+schematics: sch_hierarchy lists the sheets (paths such as /CH1/), their pins and labels; pass a sheet as \
+`sheet` to sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, and sch_review (each instance of \
+a shared sheet has its own references). Board: \
 pcb_update_from_schematic_plan brings the schematic in; pcb_outline_plan, pcb_place_plan, \
 pcb_move_plan, pcb_footprint_attrs_plan (DNP, BOM, position-file flags), pcb_footprint_edit_plan (pad hole, size, \
 zone connection; reference and value text), pcb_footprint_update_plan (a footprint from the library again, \
@@ -149,6 +152,18 @@ pub struct CloseArgs {
 #[serde(deny_unknown_fields)]
 pub struct SessionArgs {
     pub session_id: String,
+}
+
+/// A session and, in a hierarchical design, one sheet of it (Phase 17).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetArgs {
+    pub session_id: String,
+    /// The sheet instance to read: a path by sheet names such as `/CH1/` (see sch_hierarchy), or a
+    /// sheet name only one instance has. Default: the root sheet. In a sheet file used by several
+    /// instances each instance has its own references.
+    #[serde(default)]
+    pub sheet: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -623,6 +638,9 @@ pub struct SymbolPinsArgs {
     /// Symbol id (UUID from sch_list_symbols), or a reference such as R1 that matches exactly
     /// one symbol. Prefer the id: references can change when a schematic is re-annotated.
     pub symbol: String,
+    /// The sheet instance the symbol is on (see sch_hierarchy); default the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -922,13 +940,57 @@ impl KicadAiServer {
         Ok(library)
     }
 
+    /// The sheet instance a tool's `sheet` argument names; `None` for the root (or no argument).
+    async fn sheet_of(
+        &self,
+        session: &Arc<AnySession>,
+        sheet: Option<&str>,
+    ) -> Result<Option<kicad_domain::hierarchy::SheetInstance>, ToolError> {
+        let Some(sheet) = sheet.filter(|s| !s.trim().is_empty() && s.trim() != "/") else {
+            return Ok(None);
+        };
+        let tree = session.hierarchy().await?;
+        let found = tree.resolve(sheet)?.clone();
+        Ok(if found.is_root() { None } else { Some(found) })
+    }
+
+    /// The tree and the designs of every instance, by path.
+    async fn all_sheets(
+        &self,
+        session: &Arc<AnySession>,
+    ) -> Result<
+        (
+            kicad_domain::hierarchy::SheetTree,
+            BTreeMap<String, kicad_domain::SchematicDesign>,
+        ),
+        ToolError,
+    > {
+        let tree = session.hierarchy().await?;
+        let mut designs = BTreeMap::new();
+        for i in tree.instances() {
+            let sheet = if i.is_root() { None } else { Some(i) };
+            designs.insert(i.path.clone(), session.design_on(sheet).await?);
+        }
+        Ok((tree, designs))
+    }
+
     /// Reads the sheet and plans how to lay it out again. Nothing is changed.
     async fn tidy_plan_for(
         &self,
         session: &Arc<AnySession>,
         hints: &kicad_domain::LayoutHints,
     ) -> Result<(kicad_domain::SchematicDesign, OperationPlan), ToolError> {
-        let design = session.design().await?;
+        self.tidy_plan_on(session, hints, None).await
+    }
+
+    /// The same for one sheet instance (read only: the review of a sub-sheet).
+    async fn tidy_plan_on(
+        &self,
+        session: &Arc<AnySession>,
+        hints: &kicad_domain::LayoutHints,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<(kicad_domain::SchematicDesign, OperationPlan), ToolError> {
+        let design = session.design_on(sheet).await?;
         let nets = session.netlist().await?;
         let library = self.redraw_library(session, &design, &nets).await?;
         let plan = kicad_domain::plan_tidy_with_hints(&design, &nets, &library, hints);
@@ -1023,8 +1085,12 @@ impl KicadAiServer {
         }
     }
 
-    async fn describe_layout(&self, session: &Arc<AnySession>) -> Result<serde_json::Value, ToolError> {
-        let design = session.design().await?;
+    async fn describe_layout(
+        &self,
+        session: &Arc<AnySession>,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let design = session.design_on(sheet).await?;
         let nets = session.netlist().await?;
         let library = session
             .library_symbols(&kicad_domain::design_library_ids(&design))
@@ -1445,21 +1511,43 @@ changes unless discard_unsaved is true."
 
     #[tool(
         name = "sch_list_symbols",
-        description = "Every placed symbol in the session's schematic: id (stable UUID), reference, value, \
-library id, footprint, position in mm, orientation, unit, and sheet path. Read live from KiCad."
+        description = "Every placed symbol on one sheet of the session's schematic (the root unless \
+`sheet` names another; `sheet: \"all\"` lists every sheet instance): id (stable UUID), reference, value, \
+library id, footprint, position in mm, orientation, unit, and sheet path. In a sheet used several times, \
+each instance has its own references. Read live from KiCad."
     )]
-    pub async fn sch_list_symbols(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
+    pub async fn sch_list_symbols(&self, Parameters(args): Parameters<SheetArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
-        match self.session(&args.session_id).await {
-            Ok(session) => match session.list_symbols().await {
-                Ok(symbols) => envelope::ok(
-                    &cid,
-                    serde_json::json!({ "count": symbols.len(), "symbols": symbols }),
-                    live(&session),
-                    vec![],
-                ),
-                Err(e) => envelope::error(&cid, &e),
-            },
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let listed = async {
+            if args.sheet.as_deref().map(str::trim) == Some("all") {
+                let tree = session.hierarchy().await?;
+                let mut all = Vec::new();
+                for i in tree.instances() {
+                    let sheet = if i.is_root() { None } else { Some(i) };
+                    let mut symbols = session.list_symbols_on(sheet).await?;
+                    for s in &mut symbols {
+                        s.sheet_path = i.path.clone();
+                    }
+                    all.extend(symbols);
+                }
+                Ok::<_, ToolError>(all)
+            } else {
+                let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+                session.list_symbols_on(sheet.as_ref()).await
+            }
+        }
+        .await;
+        match listed {
+            Ok(symbols) => envelope::ok(
+                &cid,
+                serde_json::json!({ "count": symbols.len(), "symbols": symbols }),
+                live(&session),
+                vec![],
+            ),
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -1471,20 +1559,110 @@ in mm (after the symbol's rotation and mirroring). Wires must end exactly on the
     )]
     pub async fn sch_get_symbol_pins(&self, Parameters(args): Parameters<SymbolPinsArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
-        match self.session(&args.session_id).await {
-            Ok(session) => match session.symbol_pins(&args.symbol).await {
-                Ok(pins) => envelope::ok(&cid, pins, live(&session), vec![]),
-                Err(e) => envelope::error(&cid, &e),
-            },
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let pins = async {
+            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+            session.symbol_pins_on(sheet.as_ref(), &args.symbol).await
+        }
+        .await;
+        match pins {
+            Ok(pins) => envelope::ok(&cid, pins, live(&session), vec![]),
             Err(e) => envelope::error(&cid, &e),
         }
     }
 
     #[tool(
+        name = "sch_hierarchy",
+        description = "The sheets of a hierarchical schematic: every sheet instance with its path by names \
+(`/CH1/`, which the `sheet` argument of other tools takes), file, page, and depth, and the files used by \
+several instances (each instance has its own references). Per sheet symbol: its pins, which have a \
+hierarchical label of the same name inside the sheet and which do not, and the labels with no pin. \
+Findings: SHEET_PIN_UNMATCHED, HIER_LABEL_UNUSED, GLOBAL_LABEL_SINGLE. Read-only. A one-sheet schematic \
+answers with just the root."
+    )]
+    pub async fn sch_hierarchy(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let (tree, designs) = match self.all_sheets(&session).await {
+            Ok(v) => v,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let mut sheet_symbols = Vec::new();
+        for parent in tree.instances() {
+            let Some(design) = designs.get(&parent.path) else {
+                continue;
+            };
+            for s in &design.sheets {
+                let child = parent
+                    .children
+                    .iter()
+                    .find(|c| c.ids.last().map(String::as_str) == Some(s.id.as_str()));
+                let labels: std::collections::BTreeSet<String> = child
+                    .and_then(|c| designs.get(&c.path))
+                    .map(|d| d.hier_labels.iter().map(|l| l.text.clone()).collect())
+                    .unwrap_or_default();
+                let pins: std::collections::BTreeSet<String> = s.pins.iter().map(|p| p.name.clone()).collect();
+                sheet_symbols.push(serde_json::json!({
+                    "on": parent.path,
+                    "instance": child.map(|c| c.path.clone()),
+                    "name": s.name,
+                    "file": s.file,
+                    "page": s.page,
+                    "at_mm": { "x": round2(s.position.x.to_mm()), "y": round2(s.position.y.to_mm()) },
+                    "size_mm": { "w": round2(s.size.x.to_mm()), "h": round2(s.size.y.to_mm()) },
+                    "pins": s.pins.iter().map(|p| serde_json::json!({
+                        "name": p.name, "side": p.side, "shape": p.shape,
+                        "at_mm": { "x": round2(p.position.x.to_mm()), "y": round2(p.position.y.to_mm()) },
+                        "has_label": labels.contains(&p.name),
+                    })).collect::<Vec<_>>(),
+                    "labels_without_pin": labels.difference(&pins).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        let per_sheet: Vec<_> = tree
+            .instances()
+            .iter()
+            .map(|i| {
+                let d = designs.get(&i.path);
+                serde_json::json!({
+                    "path": i.path,
+                    "parts": d.map(|d| d.symbols.iter().filter(|s| !s.reference.starts_with('#')).count()).unwrap_or(0),
+                    "hierarchical_labels": d.map(|d| d.hier_labels.iter().map(|l| l.text.clone()).collect::<Vec<_>>()).unwrap_or_default(),
+                    "global_labels": d.map(|d| d.global_labels.iter().map(|l| l.text.clone()).collect::<Vec<_>>()).unwrap_or_default(),
+                })
+            })
+            .collect();
+        let findings = kicad_domain::hierarchy::port_findings(&tree, &designs);
+        envelope::ok(
+            &cid,
+            serde_json::json!({
+                "hierarchical": tree.is_hierarchical(),
+                "count": tree.instances().len(),
+                "sheets": tree.summary(),
+                "shared_files": tree.shared_files(),
+                "contents": per_sheet,
+                "sheet_symbols": sheet_symbols,
+                "findings": findings,
+                "note": "Pass a sheet's path as `sheet` to sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, and sch_review. Net names are KiCad's: local and hierarchical names carry the sheet path (/CH1/OUT), global labels and power symbols do not.",
+            }),
+            live(&session),
+            vec![],
+        )
+    }
+
+    #[tool(
         name = "sch_get_netlist",
-        description = "Connectivity as KiCad's netlister sees it: each net with its symbol pins (reference, \
-pin number, symbol id) and a count of other connected items such as wires and labels. Use it to verify that \
-intended connections really exist."
+        description = "Connectivity as KiCad's netlister sees it, for the whole project (every sheet): each \
+net with its symbol pins (reference, pin number, symbol id) and a count of other connected items such as \
+wires and labels. In a hierarchical design, names named by local or hierarchical labels carry the sheet \
+path (`/CH1/OUT`), global labels and power symbols do not (`GND`), and each sheet instance's pins carry that \
+instance's references. Use it to verify that intended connections really exist."
     )]
     pub async fn sch_get_netlist(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -1539,16 +1717,31 @@ afterwards, and findings (errors block applying)."
 that overlap, wires that run through a part, power nets named by text instead of a power symbol. Also \
 reports whether sch_tidy_plan can redraw it (it handles one sheet of parts joined by wires, local labels, \
 and power symbols, with no-connect flags kept on their pins; buses, global labels, and hierarchical sheets are refused) and how \
-much it would change. Read-only. Use sch_render to see it."
+much it would change. `sheet` reviews one sheet of a hierarchical design (default the root); a \
+hierarchical design also gets a `hierarchy` block with the checks between sheet pins and labels across \
+every sheet. Read-only. Use sch_render to see it."
     )]
-    pub async fn sch_review(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
+    pub async fn sch_review(&self, Parameters(args): Parameters<SheetArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         let session = match self.session(&args.session_id).await {
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        let (design, plan) = match self.tidy_plan_for(&session, &Default::default()).await {
+        let sheet = match self.sheet_of(&session, args.sheet.as_deref()).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let (design, plan) = match self.tidy_plan_on(&session, &Default::default(), sheet.as_ref()).await {
             Ok(v) => v,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let hierarchy = match self.all_sheets(&session).await {
+            Ok((tree, designs)) if tree.is_hierarchical() => Some(serde_json::json!({
+                "sheets": tree.instances().len(),
+                "shared_files": tree.shared_files(),
+                "findings": kicad_domain::hierarchy::port_findings(&tree, &designs),
+            })),
+            Ok(_) => None,
             Err(e) => return envelope::error(&cid, &e),
         };
         let power = design
@@ -1585,9 +1778,12 @@ much it would change. Read-only. Use sch_render to see it."
             .filter(|f| f.severity == kicad_domain::Severity::Error)
             .collect();
         let counts = plan.counts();
+        let tidy_possible = blockers.is_empty() && sheet.is_none();
         envelope::ok(
             &cid,
             serde_json::json!({
+                "sheet": sheet.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| "/".into()),
+                "hierarchy": hierarchy,
                 "parts": design.symbols.len() - power,
                 "power_symbols": power,
                 "wires": design.wires.len(),
@@ -1598,7 +1794,8 @@ much it would change. Read-only. Use sch_render to see it."
                 "problems": problems,
                 "readability": plan.readability_before,
                 "tidy": {
-                    "possible": blockers.is_empty(),
+                    "possible": tidy_possible,
+                    "sub_sheet": sheet.is_some().then_some("sch_tidy_plan redraws the root sheet only"),
                     "blockers": blockers,
                     "would_move": counts.moves,
                     "would_remove": counts.removals,
@@ -1651,13 +1848,18 @@ position (mm, y grows downward), rotation, mirroring, body rectangle, and every 
 the direction it faces, and its net; plus the text notes' areas and counts of wires and power symbols. \
 Read-only. Use it before sch_arrange_plan or the hints of sch_tidy_plan."
     )]
-    pub async fn sch_describe_layout(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
+    pub async fn sch_describe_layout(&self, Parameters(args): Parameters<SheetArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         let session = match self.session(&args.session_id).await {
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        match self.describe_layout(&session).await {
+        let layout = async {
+            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+            self.describe_layout(&session, sheet.as_ref()).await
+        }
+        .await;
+        match layout {
             Ok(v) => envelope::ok(&cid, v, live(&session), vec![]),
             Err(e) => envelope::error(&cid, &e),
         }
