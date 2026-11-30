@@ -250,6 +250,53 @@ fn label_node(net: &str, position: Point, direction: Dir) -> Node {
     )
 }
 
+/// A global or hierarchical label (Phase 17), as KiCad writes it: the shape, the text running
+/// away from the anchor, and for a global label the (empty) intersheet references property.
+fn port_label_node(
+    net: &str,
+    position: Point,
+    direction: Dir,
+    scope: kicad_domain::hierarchy::LabelScope,
+    shape: kicad_domain::schematic::LabelShape,
+) -> Node {
+    let (angle, side) = match direction {
+        Dir::Right => (0, "left"),
+        Dir::Up => (90, "left"),
+        Dir::Left => (180, "right"),
+        Dir::Down => (270, "right"),
+    };
+    let global = scope == kicad_domain::hierarchy::LabelScope::Global;
+    let mut args = vec![
+        Node::string(net),
+        item("shape", vec![atom(shape.file_word())]),
+        at(position, angle),
+        item(
+            "effects",
+            vec![
+                item("font", vec![item("size", vec![atom("1.27"), atom("1.27")])]),
+                item("justify", vec![atom(side)]),
+            ],
+        ),
+        uuid(),
+    ];
+    if global {
+        args.push(item(
+            "property",
+            vec![
+                Node::string("Intersheetrefs"),
+                Node::string(""),
+                at(position, 0),
+                item("hide", vec![atom("yes")]),
+                item(
+                    "effects",
+                    vec![item("font", vec![item("size", vec![atom("1.27"), atom("1.27")])])],
+                ),
+            ],
+        ));
+    }
+    item(if global { "global_label" } else { "hierarchical_label" }, args)
+}
+
 /// `(justify …)` words for an anchor; none when text is centred both ways.
 fn justify_words(h: HAlign, v: VAlign) -> Vec<&'static str> {
     let mut words = Vec::new();
@@ -676,6 +723,13 @@ pub fn add_plan(
                 position,
                 direction,
             } => label_node(net, *position, *direction),
+            Operation::AddPortLabel {
+                net,
+                position,
+                direction,
+                scope,
+                shape,
+            } => port_label_node(net, *position, *direction, *scope, *shape),
             Operation::AddJunction { position } => junction_node(*position),
             Operation::AddNoConnect { position } => no_connect_node(*position),
             Operation::AddText {
@@ -717,6 +771,8 @@ pub fn add_plan(
             RemovedKind::Symbol => ("symbol", "part"),
             RemovedKind::Text => ("text", "text note"),
             RemovedKind::Shape => ("rectangle", "shape"),
+            RemovedKind::GlobalLabel => ("global_label", "global label"),
+            RemovedKind::HierLabel => ("hierarchical_label", "hierarchical label"),
         };
         let node = if removal.kind == RemovedKind::Shape {
             ["rectangle", "circle", "polyline"]
@@ -773,6 +829,236 @@ pub fn add_plan(
         }));
     }
     // Apply from the back so earlier offsets stay valid.
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start, e.range.end)));
+    let mut out = text.to_owned();
+    for edit in edits {
+        out.replace_range(edit.range, &edit.text);
+    }
+    Ok(out)
+}
+
+fn sheet_pin_node(pin: &kicad_domain::sheet_edit::NewSheetPin) -> Node {
+    use kicad_domain::schematic::SheetSide;
+    let (angle, side) = match pin.side {
+        SheetSide::Left => (180, "left"),
+        SheetSide::Right => (0, "right"),
+        SheetSide::Top => (90, "right"),
+        SheetSide::Bottom => (270, "left"),
+    };
+    item(
+        "pin",
+        vec![
+            Node::string(&pin.name),
+            atom(pin.shape.file_word()),
+            at(pin.position, angle),
+            uuid(),
+            item(
+                "effects",
+                vec![
+                    item("font", vec![item("size", vec![atom("1.27"), atom("1.27")])]),
+                    item("justify", vec![atom(side)]),
+                ],
+            ),
+        ],
+    )
+}
+
+fn sheet_node(
+    name: &str,
+    file: &str,
+    position: Point,
+    size: Point,
+    page: &str,
+    pins: &[kicad_domain::sheet_edit::NewSheetPin],
+    project: &str,
+    parent_instance: &str,
+) -> Node {
+    let field = |label: &str, value: &str, p: Point, v: &str| {
+        item(
+            "property",
+            vec![
+                Node::string(label),
+                Node::string(value),
+                at(p, 0),
+                item("show_name", vec![atom("no")]),
+                item("do_not_autoplace", vec![atom("no")]),
+                item(
+                    "effects",
+                    vec![
+                        item("font", vec![item("size", vec![atom("1.27"), atom("1.27")])]),
+                        item("justify", vec![atom("left"), atom(v)]),
+                    ],
+                ),
+            ],
+        )
+    };
+    let mut args = vec![
+        item("at", vec![num(position.x), num(position.y)]),
+        item("size", vec![num(size.x), num(size.y)]),
+        word("exclude_from_sim", "no"),
+        word("in_bom", "yes"),
+        word("on_board", "yes"),
+        word("dnp", "no"),
+        item("stroke", vec![item("width", vec![atom("0.1524")]), word("type", "solid")]),
+        item("fill", vec![item("color", vec![atom("0"), atom("0"), atom("0"), atom("0.0000")])]),
+        uuid(),
+        field("Sheetname", name, Point::new(position.x, Nm(position.y.0 - 700_000)), "bottom"),
+        field("Sheetfile", file, Point::new(position.x, Nm(position.y.0 + size.y.0 + 600_000)), "top"),
+    ];
+    args.extend(pins.iter().map(sheet_pin_node));
+    if !project.is_empty() {
+        args.push(item(
+            "instances",
+            vec![item(
+                "project",
+                vec![
+                    Node::string(project),
+                    item("path", vec![Node::string(parent_instance), item("page", vec![Node::string(page)])]),
+                ],
+            )],
+        ));
+    }
+    item("sheet", args)
+}
+
+/// Writes sheet edits (Phase 17.4) into a sheet's text: new sheet symbols before the sheet's
+/// instance list, pins added and removed, sheets moved (their pins and fields with them),
+/// resized, renamed, and removed. `parent_instance` is the instance path the new sheets' page
+/// records are made for (`/root-uuid` on the root).
+pub fn apply_sheet_edits(
+    doc: &Document,
+    sheet_edits: &[kicad_domain::sheet_edit::SheetEdit],
+    project: &str,
+    parent_instance: &str,
+) -> Result<String, EmitError> {
+    use kicad_domain::sheet_edit::SheetEdit;
+    let text = doc.text();
+    let root = doc.root();
+    let insertion = |(at, text): (usize, String)| Edit { range: at..at, text };
+    let mut edits = Vec::new();
+    let mut added = String::new();
+    let sheet = |id: &str| doc.item("sheet", id).ok_or_else(|| EmitError::ItemNotFound("sheet", id.to_owned()));
+    for e in sheet_edits {
+        match e {
+            SheetEdit::Add {
+                name,
+                file,
+                position,
+                size,
+                page,
+                pins,
+                ..
+            } => {
+                added.push_str(&format!(
+                    "\t{}\n",
+                    sheet_node(name, file, *position, *size, page, pins, project, parent_instance).render(1)
+                ));
+            }
+            SheetEdit::AddPin { sheet_id, pin, .. } => {
+                let node = sheet(sheet_id)?;
+                let lines = format!("\t\t{}\n", sheet_pin_node(pin).render(2));
+                edits.push(insertion(match node.child("instances") {
+                    Some(instances) => {
+                        let start = instances.span.start;
+                        match text[..start].rfind('\n') {
+                            Some(nl) if text[nl + 1..start].chars().all(|c| c == ' ' || c == '\t') => (nl + 1, lines),
+                            _ => (start, format!("{}\n\t\t", lines.trim())),
+                        }
+                    }
+                    None => before_close(text, node, &lines),
+                }));
+            }
+            SheetEdit::RemovePin { sheet_id, pin_id, name, .. } => {
+                let node = sheet(sheet_id)?;
+                let pin = node
+                    .children("pin")
+                    .find(|p| p.child_text("uuid").is_some_and(|u| u.eq_ignore_ascii_case(pin_id)) || p.arg_text(0) == Some(name.as_str()))
+                    .ok_or_else(|| EmitError::ItemNotFound("sheet pin", name.clone()))?;
+                edits.push(Edit {
+                    range: removal_range(text, pin),
+                    text: String::new(),
+                });
+            }
+            SheetEdit::Move { sheet_id, to, size, .. } => {
+                let node = sheet(sheet_id)?;
+                let at_node = node.child("at").ok_or(EmitError::NoInsertPoint("a sheet without a position"))?;
+                let from = sheet_point(at_node).ok_or(EmitError::NoInsertPoint("a sheet without a position"))?;
+                let old_size = node.child("size").and_then(sheet_point).unwrap_or_default();
+                let new_size = size.unwrap_or(old_size);
+                let d = *to - from;
+                let grow = new_size - old_size;
+                edits.push(Edit {
+                    range: at_node.span.clone(),
+                    text: format!("(at {} {})", mm(to.x.0), mm(to.y.0)),
+                });
+                if let (Some(s), Some(_)) = (node.child("size"), size) {
+                    edits.push(Edit {
+                        range: s.span.clone(),
+                        text: format!("(size {} {})", mm(new_size.x.0), mm(new_size.y.0)),
+                    });
+                }
+                for pin in node.children("pin") {
+                    let Some(pa) = pin.child("at") else { continue };
+                    let Some(p) = sheet_point(pa) else { continue };
+                    let angle = pa.arg_text(2).unwrap_or("0");
+                    // Pins on the right and bottom edges follow the edge when the sheet grows.
+                    let extra = match angle {
+                        "0" => Point::new(grow.x, Nm(0)),
+                        "270" => Point::new(Nm(0), grow.y),
+                        _ => Point::default(),
+                    };
+                    edits.push(Edit {
+                        range: pa.span.clone(),
+                        text: at_text(p + d + extra, angle),
+                    });
+                }
+                for property in node.children("property") {
+                    let Some(fa) = property.child("at") else { continue };
+                    let Some(p) = sheet_point(fa) else { continue };
+                    let extra = if property.arg_text(0) == Some("Sheetfile") {
+                        Point::new(Nm(0), grow.y)
+                    } else {
+                        Point::default()
+                    };
+                    edits.push(Edit {
+                        range: fa.span.clone(),
+                        text: at_text(p + d + extra, fa.arg_text(2).unwrap_or("0")),
+                    });
+                }
+            }
+            SheetEdit::Rename { sheet_id, to, .. } => {
+                let node = sheet(sheet_id)?;
+                let value = node
+                    .children("property")
+                    .find(|p| matches!(p.arg_text(0), Some("Sheetname") | Some("Sheet name")))
+                    .and_then(|p| p.arg(1))
+                    .ok_or_else(|| EmitError::ItemNotFound("sheet name", sheet_id.clone()))?;
+                edits.push(Edit {
+                    range: value.span.clone(),
+                    text: crate::node::quote(to),
+                });
+            }
+            SheetEdit::Remove { sheet_id, .. } => {
+                let node = sheet(sheet_id)?;
+                edits.push(Edit {
+                    range: removal_range(text, node),
+                    text: String::new(),
+                });
+            }
+        }
+    }
+    if !added.is_empty() {
+        edits.push(insertion(match root.child("sheet_instances") {
+            Some(sheet_instances) => {
+                let start = sheet_instances.span.start;
+                match text[..start].rfind('\n') {
+                    Some(nl) if text[nl + 1..start].chars().all(|c| c == ' ' || c == '\t') => (nl + 1, added),
+                    _ => (start, format!("{}\n\t", added.trim_start())),
+                }
+            }
+            None => before_close(text, root, &added),
+        }));
+    }
     edits.sort_by_key(|e| std::cmp::Reverse((e.range.start, e.range.end)));
     let mut out = text.to_owned();
     for edit in edits {

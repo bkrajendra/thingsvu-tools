@@ -7135,3 +7135,180 @@ async fn live_hierarchy_read_tools() {
     mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }
+
+/// Applies a schematic plan with a fresh key and returns the result.
+async fn apply_sch_plan(mcp: &mut Mcp, id: &Value, plan: &Value, key: &str) -> Value {
+    assert_eq!(plan["ok"], true, "{plan}");
+    mcp.call(
+        "sch_apply_plan",
+        json!({ "session_id": id, "plan_id": plan["result"]["plan_id"], "confirm": true, "idempotency_key": key }),
+    )
+    .await
+}
+
+/// Phase 17.3: labels of every kind in a sheet the multichannel demo uses four times, on the
+/// headless and the file provider.
+#[tokio::test]
+async fn live_labels_in_a_shared_sheet() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let Some(dir) = demo_copy("multichannel", "labels") else {
+        return;
+    };
+    let root = dir.join("multichannel_mixer.kicad_sch");
+    let mut mcp = Mcp::start().await;
+    for provider in ["headless", "file"] {
+        let opened = mcp
+            .call("session_open", json!({ "schematic_path": root, "provider": provider }))
+            .await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["result"]["session_id"].clone();
+        let key = |n: &str| format!("labels-{provider}-{n}-{}", std::process::id());
+        // A pin on an unnamed net in each channel, found through CH2's layout.
+        let layout = mcp
+            .call("sch_describe_layout", json!({ "session_id": id, "sheet": "/CH2/" }))
+            .await;
+        let mut free = Vec::new();
+        for part in layout["result"]["parts"].as_array().unwrap() {
+            for pin in part["pins"].as_array().unwrap() {
+                if pin["net"].as_str().is_some_and(|n| n.starts_with("Net-(")) {
+                    free.push(format!(
+                        "{}.{}",
+                        part["reference"].as_str().unwrap(),
+                        pin["number"].as_str().unwrap()
+                    ));
+                }
+            }
+        }
+        let nets_of = |v: &Value| -> Vec<(String, Vec<String>)> {
+            v["result"]["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| {
+                    (
+                        n["name"].as_str().unwrap().to_owned(),
+                        n["pins"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| format!("{}.{}", p["reference"].as_str().unwrap(), p["pin"].as_str().unwrap()))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        println!("LABELS {provider}: free pins in CH2 {:?}", &free[..free.len().min(6)]);
+        let (local_pin, global_pin) = (
+            free[0].clone(),
+            free.iter()
+                .find(|p| !p.starts_with(free[0].split('.').next().unwrap()))
+                .unwrap()
+                .clone(),
+        );
+        let tag = if provider == "headless" { "H" } else { "F" };
+
+        // A local label in a shared sheet: every channel's net gets the name, with its path.
+        let text = format!("TAP{tag}");
+        let plan = mcp
+            .call(
+                "sch_label_plan",
+                json!({ "session_id": id, "sheet": "/CH2/", "add": [{ "text": text, "pin": local_pin }] }),
+            )
+            .await;
+        println!(
+            "LABELS {provider} local plan nets {}",
+            plan["result"]["expected_nets"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("local")).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let nets = nets_of(&mcp.call("sch_get_netlist", json!({ "session_id": id })).await);
+        for ch in ["CH1", "CH2", "CH3", "CH4"] {
+            assert!(
+                nets.iter().any(|(n, _)| *n == format!("/{ch}/{text}")),
+                "{ch}: {nets:?}"
+            );
+        }
+
+        // A global label in the shared sheet joins the four channels' nets into one.
+        let text = format!("BUS{tag}");
+        let plan = mcp
+            .call(
+                "sch_label_plan",
+                json!({ "session_id": id, "sheet": "CH3", "add": [{ "text": text, "pin": global_pin, "kind": "global", "shape": "bidirectional" }] }),
+            )
+            .await;
+        // The pin is CH2's reference; on CH3 the same part has another one.
+        assert_eq!(plan["result"]["can_apply"], false, "{plan}");
+        assert!(plan.to_string().contains("LABEL_UNKNOWN_PIN"), "{plan}");
+        let plan = mcp
+            .call(
+                "sch_label_plan",
+                json!({ "session_id": id, "sheet": "CH2", "add": [{ "text": text, "pin": global_pin, "kind": "global", "shape": "bidirectional" }] }),
+            )
+            .await;
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("global")).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let nets = nets_of(&mcp.call("sch_get_netlist", json!({ "session_id": id })).await);
+        let bus = nets
+            .iter()
+            .find(|(n, _)| *n == text)
+            .unwrap_or_else(|| panic!("{nets:?}"));
+        println!("LABELS {provider} global net {} pins {:?}", bus.0, bus.1);
+        let pin_no = global_pin.split('.').nth(1).unwrap();
+        assert!(
+            bus.1.iter().filter(|p| p.ends_with(&format!(".{pin_no}"))).count() >= 4,
+            "{bus:?}"
+        );
+
+        // A hierarchical label with no sheet pin of its name: applied, the net named in each channel.
+        let hier_pin = free
+            .iter()
+            .find(|p| **p != local_pin && **p != global_pin)
+            .unwrap()
+            .clone();
+        let plan = mcp
+            .call(
+                "sch_label_plan",
+                json!({ "session_id": id, "sheet": "/CH2/", "add": [{ "text": format!("PORT{tag}"), "pin": hier_pin, "kind": "hierarchical", "shape": "output" }] }),
+            )
+            .await;
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("hier")).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let h = mcp.call("sch_hierarchy", json!({ "session_id": id })).await;
+        let unused: Vec<&Value> = h["result"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "HIER_LABEL_UNUSED")
+            .collect();
+        println!("LABELS {provider} hierarchy findings {}", h["result"]["findings"]);
+        assert!(!unused.is_empty(), "the new port has no sheet pin yet: {h}");
+
+        // A hierarchical label on the root is refused.
+        let plan = mcp
+            .call(
+                "sch_label_plan",
+                json!({ "session_id": id, "add": [{ "text": "NOWHERE", "pin": "R1.1", "kind": "hierarchical" }] }),
+            )
+            .await;
+        let codes: Vec<String> = plan["result"]["findings"]
+            .as_array()
+            .map(|f| {
+                f.iter()
+                    .map(|f| f["code"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(codes.iter().any(|c| c == "HIER_LABEL_ON_ROOT"), "{plan}");
+        assert_eq!(plan["result"]["can_apply"], false, "{plan}");
+        if provider == "headless" {
+            mcp.call("sch_save", json!({ "session_id": id })).await;
+        }
+        mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+            .await;
+    }
+}

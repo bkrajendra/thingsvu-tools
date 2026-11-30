@@ -58,9 +58,28 @@ fn logical_id(reference: &str) -> Option<LogicalId> {
 /// the order KiCad returned them in.
 pub fn tidy_spec(design: &SchematicDesign, nets: &[NetInfo]) -> Result<CircuitSpec, Vec<Finding>> {
     let mut findings = Vec::new();
-    if !design.unsupported.is_empty() {
-        let items = design
-            .unsupported
+    // Global labels are drawn again on their nets (Phase 17.3); hierarchical labels need the sheet
+    // a tidy does not redraw (it redraws the root), and sheet symbols are blocks it cannot route to.
+    let unsupported: BTreeMap<&String, &usize> = design
+        .unsupported
+        .iter()
+        .filter(|(kind, _)| kind.as_str() != "global_label")
+        .collect();
+    if unsupported.contains_key(&"sheet".to_owned()) {
+        findings.push(error(
+            "TIDY_SHEET_SYMBOLS",
+            "the sheet has sheet symbols (sub-sheets); the tidy cannot route wires to their pins yet, so nothing was \
+             planned. Move parts with sch_arrange_plan and redraw with sch_reconnect_plan, or plan the sheets anew"
+                .into(),
+            vec!["sheet".into()],
+        ));
+    }
+    let unsupported: BTreeMap<&String, &usize> = unsupported
+        .into_iter()
+        .filter(|(kind, _)| kind.as_str() != "sheet")
+        .collect();
+    if !unsupported.is_empty() {
+        let items = unsupported
             .iter()
             .map(|(kind, n)| format!("{n} {kind}"))
             .collect::<Vec<_>>()
@@ -69,9 +88,9 @@ pub fn tidy_spec(design: &SchematicDesign, nets: &[NetInfo]) -> Result<CircuitSp
             "TIDY_UNSUPPORTED_ITEMS",
             format!(
                 "the sheet has items that tidying cannot redraw safely ({items}); nothing was planned. \
-                 Tidying handles a single sheet of parts joined by wires, local labels, and power symbols"
+                 Tidying handles a single sheet of parts joined by wires, local and global labels, and power symbols"
             ),
-            design.unsupported.keys().cloned().collect(),
+            unsupported.keys().map(|k| (*k).clone()).collect(),
         ));
     }
 
@@ -480,6 +499,81 @@ fn plan_redraw(
     findings.extend(readability_findings(&plan.readability));
     plan.readability_before = Some(crate::readability::check_design(design, library));
 
+    // Global labels stay global (Phase 17.3): a label the layout puts on such a net becomes the
+    // global label again; a net the layout drew without one gets it on one of its pins.
+    let globals: BTreeMap<String, crate::schematic::LabelShape> =
+        design.global_labels.iter().map(|g| (g.text.clone(), g.shape)).collect();
+    if !globals.is_empty() {
+        let mut drawn: BTreeSet<String> = BTreeSet::new();
+        for op in &mut out.operations {
+            if let Operation::AddLabel {
+                net,
+                position,
+                direction,
+            } = op
+            {
+                if let Some(shape) = globals.get(net.as_str()) {
+                    drawn.insert(net.clone());
+                    *op = Operation::AddPortLabel {
+                        net: net.clone(),
+                        position: *position,
+                        direction: *direction,
+                        scope: crate::hierarchy::LabelScope::Global,
+                        shape: *shape,
+                    };
+                }
+            }
+        }
+        for (name, shape) in &globals {
+            if drawn.contains(name) {
+                continue;
+            }
+            let Some(net) = spec
+                .nets
+                .iter()
+                .find(|n| n.name.trim_start_matches('/') == name.as_str())
+            else {
+                continue;
+            };
+            let spot = net.pins.iter().find_map(|p| {
+                out.operations.iter().find_map(|op| match op {
+                    Operation::PlaceSymbol {
+                        component_id,
+                        library_id,
+                        position,
+                        orientation,
+                        ..
+                    } if *component_id == p.component_id => {
+                        let pin = library
+                            .get(library_id)?
+                            .pins
+                            .iter()
+                            .find(|q| q.number == p.pin_number)?;
+                        Some((
+                            *position + orientation.apply(pin.local)?,
+                            pin.outward.transformed(*orientation),
+                        ))
+                    }
+                    _ => None,
+                })
+            });
+            match spot {
+                Some((at, outward)) => out.operations.push(Operation::AddPortLabel {
+                    net: name.clone(),
+                    position: at,
+                    direction: outward,
+                    scope: crate::hierarchy::LabelScope::Global,
+                    shape: *shape,
+                }),
+                None => findings.push(error(
+                    "TIDY_GLOBAL_LABEL_NOT_PLACED",
+                    format!("the global label {name} has no part pin on this sheet to go on; nothing was planned"),
+                    vec![name.clone()],
+                )),
+            }
+        }
+    }
+
     // Existing parts: move the ones that are not already in place.
     let by_reference: BTreeMap<&str, _> = design.symbols.iter().map(|s| (s.reference.as_str(), s)).collect();
     let mut additions = Vec::new();
@@ -538,6 +632,7 @@ fn plan_redraw(
         .collect();
     let (mut keep_wire, mut keep_junction, mut keep_label, mut keep_power) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut keep_global: BTreeSet<usize> = BTreeSet::new();
     additions.retain(|op| {
         let matched = match op {
             Operation::AddWire { start, end, .. } => same_runs.contains(&new_wires.key(*start, *end)).then_some(true),
@@ -549,6 +644,12 @@ fn plan_redraw(
                 .get_mut(&(net.clone(), position.x.0, position.y.0))
                 .and_then(Vec::pop)
                 .map(|i| keep_label.insert(i)),
+            Operation::AddPortLabel { net, position, .. } => design
+                .global_labels
+                .iter()
+                .position(|g| g.text == *net && g.position == *position)
+                .filter(|i| !keep_global.contains(i))
+                .map(|i| keep_global.insert(i)),
             Operation::PlacePowerSymbol {
                 net,
                 position,
@@ -595,6 +696,15 @@ fn plan_redraw(
             id: l.id.clone(),
             description: format!("label {} at {}", l.text, at(l.position)),
         });
+    }
+    for (i, g) in design.global_labels.iter().enumerate() {
+        if !keep_global.contains(&i) {
+            plan.removals.push(Removal {
+                kind: RemovedKind::GlobalLabel,
+                id: g.id.clone(),
+                description: format!("global label {} at {}", g.text, at(g.position)),
+            });
+        }
     }
     for (i, j) in design
         .junctions
@@ -947,6 +1057,19 @@ mod tests {
                     position: *position,
                     direction: *direction,
                 }),
+                Operation::AddPortLabel {
+                    net,
+                    position,
+                    direction,
+                    shape,
+                    ..
+                } => design.global_labels.push(crate::schematic::DesignPortLabel {
+                    id,
+                    text: net.clone(),
+                    position: *position,
+                    direction: *direction,
+                    shape: *shape,
+                }),
                 Operation::AddJunction { position } => design.junctions.push(DesignJunction {
                     id,
                     position: *position,
@@ -1264,10 +1387,64 @@ mod tests {
             .iter()
             .find(|f| f.code == "TIDY_UNSUPPORTED_ITEMS")
             .unwrap();
+        assert!(finding.message.contains("2 no_connect"), "{finding:?}");
         assert!(
-            finding.message.contains("2 no_connect") && finding.message.contains("1 sheet"),
-            "{finding:?}"
+            plan.findings.iter().any(|f| f.code == "TIDY_SHEET_SYMBOLS"),
+            "{:?}",
+            plan.findings
         );
+    }
+
+    #[test]
+    fn a_global_label_is_drawn_again_as_a_global_label() {
+        let (built, mut design) = built_regulator();
+        // Name the regulator's output with a global label instead of a local one.
+        let mut nets = nets_of(&built);
+        // A net named by a global label has the label's name, without a sheet path.
+        let net = nets
+            .iter_mut()
+            .find(|n| !n.name.starts_with("Net-(") && !n.name.contains("GND") && !n.pins.is_empty())
+            .unwrap();
+        net.name = net.name.trim_start_matches('/').to_owned();
+        let out = net.name.clone();
+        let id = "00000000-0000-4000-8000-00000000g10b".replace('g', "a");
+        design.global_labels.push(crate::schematic::DesignPortLabel {
+            id: id.clone(),
+            text: out.clone(),
+            position: Point::new(Nm(1_270_000), Nm(1_270_000)),
+            direction: Dir::Right,
+            shape: crate::schematic::LabelShape::Output,
+        });
+        design.unsupported.insert("global_label".into(), 1);
+        let plan = plan_tidy(&design, &nets, &library());
+        assert!(!has_errors(&plan.findings), "{:?}", plan.findings);
+        let globals: Vec<_> = plan
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                Operation::AddPortLabel { net, scope, shape, .. } => Some((net.clone(), *scope, *shape)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            globals.contains(&(
+                out.clone(),
+                crate::hierarchy::LabelScope::Global,
+                crate::schematic::LabelShape::Output
+            )),
+            "{globals:?}"
+        );
+        assert!(
+            !plan
+                .operations
+                .iter()
+                .any(|op| matches!(op, Operation::AddLabel { net, .. } if *net == out)),
+            "the net keeps no local label of its name"
+        );
+        assert!(plan
+            .removals
+            .iter()
+            .any(|r| r.kind == RemovedKind::GlobalLabel && r.id == id));
     }
 
     #[test]
@@ -1762,6 +1939,8 @@ mod tests {
                 at,
                 direction: None,
                 allow_join: false,
+                scope: Default::default(),
+                shape: Default::default(),
             }],
             ..Default::default()
         };

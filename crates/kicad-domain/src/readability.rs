@@ -142,6 +142,7 @@ pub fn check(plan: &OperationPlan, library: &BTreeMap<LibraryId, LibrarySymbol>)
                 }
             }
             Operation::AddJunction { .. }
+            | Operation::AddPortLabel { .. }
             | Operation::AddNoConnect { .. }
             | Operation::AddText { .. }
             | Operation::AddShape { .. } => {}

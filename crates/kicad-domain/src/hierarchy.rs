@@ -211,9 +211,10 @@ pub fn normal_path(p: &str) -> String {
 }
 
 /// How a label connects: on its own sheet, to the parent through a sheet pin, or everywhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LabelScope {
+    #[default]
     Local,
     Hierarchical,
     Global,
@@ -322,6 +323,231 @@ pub fn port_findings(tree: &SheetTree, designs: &BTreeMap<String, SchematicDesig
         }
     }
     findings
+}
+
+/// Marks a net name that is not this sheet's own in a [`sheet_view`]: no label text can start
+/// with it, so a label planned on the sheet never collides with a net of another sheet.
+const ELSEWHERE: char = '\u{1}';
+
+/// The project's nets as one sheet instance sees them (Phase 17.3), for the planners that name
+/// nets with labels: a net named on this sheet (`/CH1/IN` seen from `/CH1/`) by its bare name
+/// (`IN`), a global or power net (`GND`) as it is, and a net named on another sheet by a name no
+/// label can take. Returns the view and, for each view name, KiCad's name (without the leading
+/// `/`, as the plans' expected nets give them).
+pub fn sheet_view(
+    nets: &[crate::schematic::NetInfo],
+    sheet_path: &str,
+) -> (Vec<crate::schematic::NetInfo>, BTreeMap<String, String>) {
+    let own = normal_path(sheet_path);
+    let mut back = BTreeMap::new();
+    let view = nets
+        .iter()
+        .map(|n| {
+            let name = if own == "/" || !n.name.starts_with('/') {
+                n.name.clone()
+            } else if let Some(rest) = n.name.strip_prefix(&own) {
+                format!("/{rest}")
+            } else {
+                format!("{ELSEWHERE}{}", n.name)
+            };
+            back.insert(
+                name.trim_start_matches('/').to_owned(),
+                n.name.trim_start_matches('/').to_owned(),
+            );
+            crate::schematic::NetInfo { name, ..n.clone() }
+        })
+        .collect();
+    (view, back)
+}
+
+/// What a plan on one sheet instance needs to know about the rest of the project (Phase 17.3).
+#[derive(Debug, Clone, Default)]
+pub struct SheetContext {
+    /// The instance the plan is made on.
+    pub target: Option<SheetInstance>,
+    /// The references of the target instance's parts.
+    pub target_refs: BTreeSet<String>,
+    /// Other instances of the same file, each with the reference every part has there, by its
+    /// reference in the target.
+    pub others: Vec<(SheetInstance, BTreeMap<String, String>)>,
+    /// For each instance of the file (by path): its sheet symbol's pins, each with the pins of the
+    /// parent's net the sheet pin is wired to (none when nothing is wired to it).
+    pub ports: BTreeMap<String, BTreeMap<String, Option<BTreeSet<String>>>>,
+}
+
+/// Turns the expected nets of a label plan made on a [`sheet_view`] into KiCad's names and
+/// connections across the hierarchy (Phase 17.3): names back as KiCad gives them; a local label on
+/// a sub-sheet names the net with the sheet's path (`CH1/IN`); in a file several instances use,
+/// the same change is made in every instance (the label is in the file); a global label joins
+/// every instance's net into one; a hierarchical label joins each instance's net to the parent's
+/// net at the sheet pin of that name, whose name the parent decides. Refuses a hierarchical label
+/// on the root sheet.
+pub fn scope_plan(
+    plan: &mut crate::plan::OperationPlan,
+    view_before: &[crate::schematic::NetInfo],
+    back: &BTreeMap<String, String>,
+    ctx: &SheetContext,
+) {
+    use crate::plan::{ExpectedNet, Operation};
+    let scope_of = |text: &str| {
+        plan.operations.iter().find_map(|op| match op {
+            Operation::AddLabel { net, .. } if net == text => Some(LabelScope::Local),
+            Operation::AddPortLabel { net, scope, .. } if net == text => Some(*scope),
+            _ => None,
+        })
+    };
+    let target_path = ctx
+        .target
+        .as_ref()
+        .map(|t| t.path.clone())
+        .unwrap_or_else(|| "/".into());
+    if target_path == "/"
+        && plan.operations.iter().any(|op| {
+            matches!(
+                op,
+                Operation::AddPortLabel {
+                    scope: LabelScope::Hierarchical,
+                    ..
+                }
+            )
+        }) {
+            plan.findings.push(Finding {
+                severity: Severity::Error,
+                code: "HIER_LABEL_ON_ROOT",
+                message:
+                    "a hierarchical label on the root sheet connects to nothing: it has no sheet symbol above it; \
+                          use a global label, or put it in a sub-sheet (sheet)"
+                        .into(),
+                objects: vec![],
+            });
+        }
+    let before: BTreeMap<String, BTreeSet<String>> = crate::edits::expected_from(view_before)
+        .into_iter()
+        .map(|e| (e.name, e.pins))
+        .collect();
+    let mut nets: Vec<ExpectedNet> = std::mem::take(&mut plan.expected_nets);
+    // What changed on the target sheet, before KiCad's names come back.
+    let mut changes: Vec<(usize, Option<LabelScope>)> = Vec::new();
+    for (i, e) in nets.iter().enumerate() {
+        let unchanged = before.get(&e.name).is_some_and(|pins| *pins == e.pins) && !e.name_open;
+        if !unchanged {
+            changes.push((i, scope_of(&e.name)));
+        }
+    }
+    let scoped = |path: &str, text: &str| {
+        scoped_net_name(LabelScope::Local, path, text)
+            .trim_start_matches('/')
+            .to_owned()
+    };
+    // Names back to KiCad's, then the target's changed nets named by their scope.
+    let texts: Vec<String> = nets.iter().map(|e| e.name.clone()).collect();
+    for e in nets.iter_mut() {
+        if let Some(kicad) = back.get(&e.name) {
+            e.name = kicad.clone();
+        }
+    }
+    for (i, scope) in &changes {
+        match scope {
+            Some(LabelScope::Local) if target_path != "/" => nets[*i].name = scoped(&target_path, &texts[*i]),
+            Some(LabelScope::Global) => nets[*i].name = texts[*i].clone(),
+            Some(LabelScope::Hierarchical) => {
+                nets[*i].name = scoped(&target_path, &texts[*i]);
+                nets[*i].name_open = true;
+            }
+            _ => {}
+        }
+    }
+    let merge = |nets: &mut Vec<ExpectedNet>, into: usize, from: usize| -> usize {
+        if into == from {
+            return into;
+        }
+        let pins = nets[from].pins.clone();
+        nets[into].pins.extend(pins);
+        nets[into].name_open |= nets[from].name_open;
+        nets.remove(from);
+        if from < into {
+            into - 1
+        } else {
+            into
+        }
+    };
+    let find = |nets: &[ExpectedNet], pins: &BTreeSet<String>| {
+        nets.iter().position(|e| e.pins.iter().any(|p| pins.contains(p)))
+    };
+    let in_target = |p: &String| p.split('.').next().is_some_and(|r| ctx.target_refs.contains(r));
+    // The changed nets, by a pin of the target sheet each one keeps (indexes move as nets merge).
+    let mut work: Vec<(BTreeSet<String>, Option<LabelScope>, String)> = changes
+        .iter()
+        .map(|(i, scope)| {
+            (
+                nets[*i].pins.iter().filter(|p| in_target(p)).cloned().collect(),
+                *scope,
+                texts[*i].clone(),
+            )
+        })
+        .collect();
+    work.retain(|(pins, _, _)| !pins.is_empty());
+    for (target_pins, scope, text) in &work {
+        let Some(mut here) = find(&nets, target_pins) else {
+            continue;
+        };
+        // The hierarchical label of the target instance meets its sheet pin.
+        if *scope == Some(LabelScope::Hierarchical) {
+            if let Some(Some(parent_pins)) = ctx.ports.get(&target_path).and_then(|p| p.get(text)) {
+                if let Some(parent) = find(&nets, parent_pins) {
+                    here = merge(&mut nets, parent, here);
+                }
+            }
+        }
+        for (other, map) in &ctx.others {
+            let mapped: BTreeSet<String> = target_pins
+                .iter()
+                .filter_map(|p| {
+                    let (r, pin) = p.split_once('.')?;
+                    Some(format!("{}.{pin}", map.get(r)?))
+                })
+                .collect();
+            // Every net of the other instance that the same change touches becomes one.
+            let mut there: Option<usize> = None;
+            while let Some(i) = nets
+                .iter()
+                .enumerate()
+                .position(|(k, e)| Some(k) != there && e.pins.iter().any(|p| mapped.contains(p)))
+            {
+                there = Some(match there {
+                    None => i,
+                    Some(t) => merge(&mut nets, t, i),
+                });
+            }
+            let Some(mut there) = there else { continue };
+            match scope {
+                Some(LabelScope::Local) => {
+                    nets[there].name = scoped(&other.path, text);
+                }
+                Some(LabelScope::Global) => {
+                    here = find(&nets, target_pins).unwrap_or(here);
+                    let _ = merge(&mut nets, here, there);
+                }
+                Some(LabelScope::Hierarchical) => {
+                    nets[there].name = scoped(&other.path, text);
+                    nets[there].name_open = true;
+                    if let Some(Some(parent_pins)) = ctx.ports.get(&other.path).and_then(|p| p.get(text)) {
+                        if let Some(parent) = find(&nets, parent_pins) {
+                            there = merge(&mut nets, parent, there);
+                            nets[there].name_open = true;
+                        }
+                    }
+                }
+                None => nets[there].name_open = true,
+            }
+            here = find(&nets, target_pins).unwrap_or(here);
+        }
+    }
+    plan.expected_nets = nets;
+    plan.target_sheet = ctx.target.clone().map(|mut t| {
+        t.children.clear();
+        t
+    });
 }
 
 #[cfg(test)]

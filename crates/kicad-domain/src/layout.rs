@@ -1116,6 +1116,19 @@ pub(crate) fn translate(op: Operation, by: Point) -> Operation {
             position: position + by,
             direction,
         },
+        Operation::AddPortLabel {
+            net,
+            position,
+            direction,
+            scope,
+            shape,
+        } => Operation::AddPortLabel {
+            net,
+            position: position + by,
+            direction,
+            scope,
+            shape,
+        },
         Operation::AddNoConnect { position } => Operation::AddNoConnect {
             position: position + by,
         },
@@ -1203,6 +1216,12 @@ pub fn operations_bounds(operations: &[Operation], library: &BTreeMap<LibraryId,
                 net,
                 position,
                 direction,
+            }
+            | Operation::AddPortLabel {
+                net,
+                position,
+                direction,
+                ..
             } => {
                 let length = Nm(net.chars().count() as i64 * char_width + 2 * GRID.0);
                 let far = *position + direction.step(length);

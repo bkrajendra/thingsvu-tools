@@ -17,7 +17,7 @@ pub mod sheet;
 pub mod stackup;
 pub mod sym;
 
-pub use emit::{add_plan, set_property, EmitError};
+pub use emit::{add_plan, apply_sheet_edits, set_property, EmitError};
 pub use node::{mm, parse, quote, Kind, Node, ParseError};
 pub use sch::{empty_schematic, DocError, Document, PlacedSymbol, MAX_VERSION, MIN_VERSION};
 pub use sym::{describe, property, SymError, SymbolLibrary};

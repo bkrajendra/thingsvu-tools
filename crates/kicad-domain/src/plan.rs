@@ -80,6 +80,16 @@ pub enum Operation {
         /// Direction the label text extends from its anchor.
         direction: Dir,
     },
+    /// A global or hierarchical label (Phase 17): a global label joins every net of its name in
+    /// the project; a hierarchical label joins the net to the pin of the same name on the sheet
+    /// symbol that uses this sheet.
+    AddPortLabel {
+        net: String,
+        position: Point,
+        direction: Dir,
+        scope: crate::hierarchy::LabelScope,
+        shape: crate::schematic::LabelShape,
+    },
     AddJunction {
         position: Point,
     },
@@ -112,6 +122,10 @@ pub struct ExpectedNet {
     /// The name is not checked: the plan removes a label, and the net may fall back to another name.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub name_open: bool,
+    /// The net must hold these pins and may hold more (Phase 17.4: a net joined through a sheet
+    /// pin gains the sub-sheet's pins, which the read-back shows).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
 }
 
 /// An existing symbol moved to a new place (and orientation). Its identity, fields, and
@@ -144,6 +158,10 @@ pub enum RemovedKind {
     Text,
     /// A drawn line, rectangle, or circle.
     Shape,
+    /// A global label (Phase 17); the plan draws it again on its net.
+    GlobalLabel,
+    /// A hierarchical label (Phase 17).
+    HierLabel,
 }
 
 /// A field of an existing part set to a new text: a standard field (`Value`, `Footprint`,
@@ -209,6 +227,14 @@ pub struct OperationPlan {
     /// A change of the sheet's page and title block (nothing else is in such a plan).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<crate::sheet::SheetChange>,
+    /// The sheet instance the plan changes, in a hierarchical design (Phase 17); none for the root.
+    /// In a sheet file used by several instances, the change is made once in the file and every
+    /// instance shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_sheet: Option<crate::hierarchy::SheetInstance>,
+    /// Sheet symbols added, changed, or removed on the target sheet (Phase 17.4).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sheet_edits: Vec<crate::sheet_edit::SheetEdit>,
     pub expected_nets: Vec<ExpectedNet>,
     /// Component logical id → planned reference.
     pub references: BTreeMap<LogicalId, String>,
@@ -252,7 +278,7 @@ impl OperationPlan {
                 Operation::PlaceSymbol { .. } => c.symbols += 1,
                 Operation::PlacePowerSymbol { .. } => c.power_symbols += 1,
                 Operation::AddWire { .. } => c.wires += 1,
-                Operation::AddLabel { .. } => c.labels += 1,
+                Operation::AddLabel { .. } | Operation::AddPortLabel { .. } => c.labels += 1,
                 Operation::AddJunction { .. } => c.junctions += 1,
                 Operation::AddNoConnect { .. } => c.no_connects += 1,
                 Operation::AddText { .. } => c.texts += 1,
@@ -610,6 +636,7 @@ pub(crate) mod tests {
                 Operation::PlaceSymbol { position, .. }
                 | Operation::PlacePowerSymbol { position, .. }
                 | Operation::AddLabel { position, .. }
+                | Operation::AddPortLabel { position, .. }
                 | Operation::AddJunction { position }
                 | Operation::AddNoConnect { position } => vec![*position],
                 Operation::AddWire { start, end, .. } => vec![*start, *end],

@@ -376,10 +376,11 @@ impl Session {
                 ));
             }
         }
-        let instances = self.symbol_instances().await?;
+        let document = self.doc_for(plan.target_sheet.as_ref()).await?;
+        let instances = self.symbol_instances_in(&document).await?;
         let header = || {
             Some(ItemHeader {
-                document: Some(self.document.clone()),
+                document: Some(document.clone()),
                 ..Default::default()
             })
         };

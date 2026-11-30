@@ -91,6 +91,19 @@ pub fn operation_view(op: &Operation) -> Value {
         } => json!({
             "op": "add_label", "net": net, "position_mm": mm(*position), "direction": direction,
         }),
+        Operation::AddPortLabel {
+            net,
+            position,
+            direction,
+            scope,
+            shape,
+        } => json!({
+            "op": match scope {
+                kicad_domain::hierarchy::LabelScope::Global => "add_global_label",
+                _ => "add_hierarchical_label",
+            },
+            "net": net, "position_mm": mm(*position), "direction": direction, "shape": shape,
+        }),
         Operation::PlacePowerSymbol {
             net,
             library_id,

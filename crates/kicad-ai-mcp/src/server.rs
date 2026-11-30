@@ -347,6 +347,55 @@ pub struct LabelAddArgs {
     /// Allow the label to join this net with an existing net of the same name.
     #[serde(default)]
     pub allow_join: bool,
+    /// `local` (default: names the net on this sheet), `global` (joins every net of this name in
+    /// the project), or `hierarchical` (inside a sub-sheet: joins the net to the sheet symbol's pin
+    /// of the same name on the parent sheet).
+    #[serde(default)]
+    pub kind: Option<LabelKindArg>,
+    /// The drawn shape of a global or hierarchical label: input, output, bidirectional,
+    /// tri_state, or passive (default).
+    #[serde(default)]
+    pub shape: Option<LabelShapeArg>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelKindArg {
+    Local,
+    Global,
+    Hierarchical,
+}
+
+impl From<LabelKindArg> for kicad_domain::hierarchy::LabelScope {
+    fn from(k: LabelKindArg) -> Self {
+        match k {
+            LabelKindArg::Local => Self::Local,
+            LabelKindArg::Global => Self::Global,
+            LabelKindArg::Hierarchical => Self::Hierarchical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelShapeArg {
+    Input,
+    Output,
+    Bidirectional,
+    TriState,
+    Passive,
+}
+
+impl From<LabelShapeArg> for kicad_domain::schematic::LabelShape {
+    fn from(k: LabelShapeArg) -> Self {
+        match k {
+            LabelShapeArg::Input => Self::Input,
+            LabelShapeArg::Output => Self::Output,
+            LabelShapeArg::Bidirectional => Self::Bidirectional,
+            LabelShapeArg::TriState => Self::TriState,
+            LabelShapeArg::Passive => Self::Passive,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -368,6 +417,10 @@ pub struct LabelTurnArgs {
 #[serde(deny_unknown_fields)]
 pub struct LabelPlanArgs {
     pub session_id: String,
+    /// The sheet instance to label (see sch_hierarchy); default the root. In a sheet file used by
+    /// several instances the labels go in the file, so every instance gets them.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Labels to add.
     #[serde(default)]
     pub add: Vec<LabelAddArgs>,
@@ -972,6 +1025,71 @@ impl KicadAiServer {
             designs.insert(i.path.clone(), session.design_on(sheet).await?);
         }
         Ok((tree, designs))
+    }
+
+    /// What a plan on one sheet instance needs about the rest of the hierarchy (Phase 17.3): the
+    /// other instances of its file with their references, and the parent's nets at each
+    /// instance's sheet pins.
+    async fn sheet_context(
+        &self,
+        session: &Arc<AnySession>,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+        design: &kicad_domain::SchematicDesign,
+        nets: &[kicad_domain::NetInfo],
+    ) -> Result<kicad_domain::hierarchy::SheetContext, ToolError> {
+        let mut ctx = kicad_domain::hierarchy::SheetContext {
+            target: sheet.cloned(),
+            target_refs: design.symbols.iter().map(|s| s.reference.clone()).collect(),
+            ..Default::default()
+        };
+        let Some(target) = sheet else { return Ok(ctx) };
+        let tree = session.hierarchy().await?;
+        let by_id: BTreeMap<&str, &str> = design
+            .symbols
+            .iter()
+            .map(|s| (s.id.as_str(), s.reference.as_str()))
+            .collect();
+        for other in tree.instances_of(&target.file) {
+            if other.ids != target.ids {
+                let d = session.design_on(Some(other)).await?;
+                let map = d
+                    .symbols
+                    .iter()
+                    .filter_map(|s| Some((by_id.get(s.id.as_str())?.to_string(), s.reference.clone())))
+                    .collect();
+                ctx.others.push((other.clone(), map));
+            }
+            let Some(parent) = tree.parent_of(other) else { continue };
+            let parent_sheet = if parent.is_root() { None } else { Some(parent) };
+            let parent_design = session.design_on(parent_sheet).await?;
+            let library = session
+                .library_symbols(&kicad_domain::design_library_ids(&parent_design))
+                .await?;
+            let Some(symbol) = parent_design
+                .sheets
+                .iter()
+                .find(|s| other.ids.last().is_some_and(|id| id.eq_ignore_ascii_case(&s.id)))
+            else {
+                continue;
+            };
+            let ports = symbol
+                .pins
+                .iter()
+                .map(|pin| {
+                    let net =
+                        kicad_domain::connectivity::net_at(&parent_design, &library, nets, pin.position).map(|n| {
+                            n.pins
+                                .iter()
+                                .filter(|p| !p.reference.starts_with('#'))
+                                .map(|p| format!("{}.{}", p.reference, p.pin))
+                                .collect::<std::collections::BTreeSet<_>>()
+                        });
+                    (pin.name.clone(), net.filter(|p| !p.is_empty()))
+                })
+                .collect();
+            ctx.ports.insert(other.path.clone(), ports);
+        }
+        Ok(ctx)
     }
 
     /// Reads the sheet and plans how to lay it out again. Nothing is changed.
@@ -1969,7 +2087,10 @@ likes. The extent of text is estimated, so check the result with sch_render. Ret
     #[tool(
         name = "sch_label_plan",
         description = "Add, rename, turn, or delete net labels. A label names the net it sits on (on a pin \
-`R1.2`, or on a wire at x_mm/y_mm). Refused when it would give a net a second name, or join two nets by \
+`R1.2`, or on a wire at x_mm/y_mm). `kind` makes a global label (joins every net of its name in the project) \
+or a hierarchical label (in a sub-sheet: joins the net to the sheet symbol's pin of that name), with a \
+`shape`; `sheet` labels a sub-sheet (every instance of a shared sheet gets the label, and each instance's \
+nets are checked). Refused when it would give a net a second name, or join two nets by \
 accident (pass allow_join to join on purpose). Ids come from sch_describe_layout. Every net is checked \
 against KiCad after applying. Returns a plan_id."
     )]
@@ -1984,8 +2105,18 @@ against KiCad after applying. Returns a plan_id."
             Err(e) => return envelope::error(&cid, &e),
         };
         let plan = async {
-            let (design, nets, library) = self.edit_context(&session).await?;
-            Ok::<_, ToolError>(kicad_domain::plan_labels(&design, &nets, &library, &edits))
+            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+            let design = session.design_on(sheet.as_ref()).await?;
+            let nets = session.netlist().await?;
+            let library = session
+                .library_symbols(&kicad_domain::design_library_ids(&design))
+                .await?;
+            let path = sheet.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| "/".into());
+            let (view, back) = kicad_domain::hierarchy::sheet_view(&nets, &path);
+            let mut plan = kicad_domain::plan_labels(&design, &view, &library, &edits);
+            let ctx = self.sheet_context(&session, sheet.as_ref(), &design, &nets).await?;
+            kicad_domain::hierarchy::scope_plan(&mut plan, &view, &back, &ctx);
+            Ok::<_, ToolError>(plan)
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await
@@ -3026,6 +3157,11 @@ fn label_edits(args: &LabelPlanArgs) -> Result<kicad_domain::LabelEdits, ToolErr
             at,
             direction: a.direction.map(Into::into),
             allow_join: a.allow_join,
+            scope: a
+                .kind
+                .map(Into::into)
+                .unwrap_or(kicad_domain::hierarchy::LabelScope::Local),
+            shape: a.shape.map(Into::into).unwrap_or_default(),
         });
     }
     edits.rename = args.rename.iter().map(|r| (r.id.clone(), r.text.clone())).collect();

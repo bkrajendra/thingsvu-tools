@@ -500,9 +500,172 @@ impl FileSession {
         Ok(symbols)
     }
 
-    /// A plan made against one fingerprint is stale once the file changes in any way.
+    /// A plan made against one fingerprint is stale once the file changes in any way; in a
+    /// hierarchical design, once any of its sheet files changes (Phase 17).
     pub async fn fingerprint(&self) -> Result<String, ToolError> {
-        Ok(fingerprint_of(&self.read_bytes()?))
+        let root = self.read_bytes()?;
+        match kicad_sexpr::hierarchy::load(&self.document_path) {
+            Ok(sheets) if sheets.files.len() > 1 => {
+                let mut all = root;
+                for (name, (path, _)) in &sheets.files {
+                    if path != &self.document_path {
+                        all.extend_from_slice(name.as_bytes());
+                        all.extend(std::fs::read(path).map_err(|e| io_error("read", path, e))?);
+                    }
+                }
+                Ok(fingerprint_of(&all))
+            }
+            _ => Ok(fingerprint_of(&root)),
+        }
+    }
+
+    /// Applies a plan to one sub-sheet's file (Phase 17). The whole project is copied to a staging
+    /// folder beside it with the changed sheet in place, `kicad-cli` reads the netlist of the
+    /// staged root, and only when every expected net is there does the changed file replace the
+    /// old one (which is kept as a backup).
+    async fn apply_on_sheet(
+        &self,
+        plan: &OperationPlan,
+        target: &kicad_domain::hierarchy::SheetInstance,
+    ) -> Result<ApplyReport, ToolError> {
+        let sheets = self.sheets()?;
+        let (sheet_path, doc) = sheets.files.get(&target.file).ok_or_else(|| {
+            ToolError::new(
+                ErrorCode::InvalidArgument,
+                format!("{} is not a sheet of this project", target.file),
+            )
+        })?;
+        let bytes = std::fs::read(sheet_path).map_err(|e| io_error("read", sheet_path, e))?;
+        if lock_file(sheet_path).is_some_and(|l| l.exists()) {
+            return Err(ToolError::new(
+                ErrorCode::DocumentOpenElsewhere,
+                format!(
+                    "{} is open in a KiCad editor (lock file present); close it there first",
+                    target.file
+                ),
+            ));
+        }
+        let mut defs = BTreeMap::new();
+        for op in &plan.operations {
+            if let Operation::PlaceSymbol { library_id, .. } | Operation::PlacePowerSymbol { library_id, .. } = op {
+                if !defs.contains_key(library_id) {
+                    defs.insert(library_id.clone(), self.definition(doc, library_id)?);
+                }
+            }
+        }
+        let stem = self
+            .document_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project = doc.project_name().map(str::to_owned).unwrap_or_else(|| stem.clone());
+        let new_text = add_plan(doc, plan, &defs, &project).map_err(|e| {
+            ToolError::new(
+                ErrorCode::KicadError,
+                format!("cannot add the plan to {}: {e}", target.file),
+            )
+        })?;
+
+        let root_dir = self.document_path.parent().unwrap_or(Path::new(".")).to_owned();
+        let stage = root_dir.join(format!(
+            ".thingsvu-stage-{}-{}",
+            self.id,
+            self.scratch_counter.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staged = async {
+            for (path, _) in sheets.files.values() {
+                let rel = path.strip_prefix(&root_dir).unwrap_or(path.as_path());
+                let to = stage.join(rel);
+                std::fs::create_dir_all(to.parent().unwrap_or(&stage)).map_err(|e| io_error("create", &stage, e))?;
+                if path == sheet_path {
+                    write_synced(&to, new_text.as_bytes()).map_err(|e| io_error("write", &to, e))?;
+                } else {
+                    std::fs::copy(path, &to).map_err(|e| io_error("copy", path, e))?;
+                }
+            }
+            for extra in [
+                self.document_path.with_extension("kicad_pro"),
+                root_dir.join("sym-lib-table"),
+            ] {
+                if extra.is_file() {
+                    let _ = std::fs::copy(&extra, stage.join(extra.file_name().unwrap_or_default()));
+                }
+            }
+            let staged_root = stage.join(self.document_path.file_name().unwrap_or_default());
+            let staged_sheets = kicad_sexpr::hierarchy::load(&staged_root)
+                .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
+            let mut symbols = Vec::new();
+            for i in staged_sheets.tree.instances() {
+                if let Some((_, d)) = staged_sheets.files.get(&i.file) {
+                    symbols.extend(instance_symbols(d, Some(i)));
+                }
+            }
+            let nets = self.netlist_of(&staged_root, &symbols).await?;
+            Ok::<_, ToolError>(verify_nets(plan, &nets, true))
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&stage);
+        let verification = staged.map_err(|e| e.with_mutation_state(MutationState::NotApplied))?;
+        if let Some(bad) = verification.iter().find(|c| !c.ok) {
+            return Err(ToolError::new(
+                ErrorCode::KicadError,
+                format!(
+                    "the changed sheet's connectivity differs from the plan (net {} expected {:?}, found {:?}); \
+                     nothing was changed",
+                    bad.net, bad.expected, bad.actual
+                ),
+            )
+            .with_mutation_state(MutationState::NotApplied));
+        }
+        if std::fs::read(sheet_path)
+            .map(|now| fingerprint_of(&now))
+            .ok()
+            .as_deref()
+            != Some(&fingerprint_of(&bytes))
+        {
+            return Err(ToolError::new(
+                ErrorCode::FileChangedOnDisk,
+                format!(
+                    "{} changed while the change was being verified; nothing was written, try again",
+                    target.file
+                ),
+            )
+            .with_mutation_state(MutationState::NotApplied));
+        }
+        let backup = self.runtime_dir.join(&self.id).join("backups").join(format!(
+            "{}-{}.kicad_sch",
+            target.file.trim_end_matches(".kicad_sch").replace(['/', '\\'], "_"),
+            fingerprint_of(&bytes)
+        ));
+        let backup_path = std::fs::create_dir_all(backup.parent().unwrap_or(Path::new(".")))
+            .and_then(|_| std::fs::write(&backup, &bytes))
+            .ok()
+            .map(|_| backup.display().to_string());
+        let candidate = sheet_path.with_file_name(format!(
+            ".thingsvu-{}-{}.kicad_sch",
+            self.id,
+            fingerprint_of(new_text.as_bytes())
+        ));
+        write_synced(&candidate, new_text.as_bytes()).map_err(|e| io_error("write", &candidate, e))?;
+        if let Err(e) = std::fs::rename(&candidate, sheet_path) {
+            let _ = std::fs::remove_file(&candidate);
+            return Err(io_error("replace", sheet_path, e).with_mutation_state(MutationState::NotApplied));
+        }
+        let counts = plan.counts();
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: counts.wires,
+            labels_created: counts.labels,
+            undo_steps: 0,
+            verification,
+            verified: true,
+            backup_path,
+            moved: plan.moves.len(),
+            removed: plan.removals.len(),
+            fields_changed: plan.field_changes.len(),
+            placements_checked: 0,
+            placement_problems: vec![],
+        })
     }
 
     pub async fn list_symbols(&self) -> Result<Vec<SymbolInfo>, ToolError> {
@@ -691,13 +854,16 @@ impl FileSession {
                 "the schematic is now open in a KiCad editor (lock file present); close it there first",
             ));
         }
-        let bytes = self.read_bytes()?;
-        if fingerprint_of(&bytes) != expected_fingerprint {
+        if self.fingerprint().await? != expected_fingerprint {
             return Err(ToolError::new(
                 ErrorCode::StalePlan,
                 "the schematic changed since the plan was made; make a new plan",
             ));
         }
+        if let Some(target) = plan.target_sheet.as_ref().filter(|t| !t.is_root()) {
+            return self.apply_on_sheet(plan, target).await;
+        }
+        let bytes = self.read_bytes()?;
         let text = String::from_utf8(bytes.clone())
             .map_err(|_| ToolError::new(ErrorCode::InvalidArgument, "the schematic is not valid UTF-8"))?;
         if let Some(change) = &plan.sheet {

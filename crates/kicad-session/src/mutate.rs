@@ -22,9 +22,9 @@ use kicad_ipc::proto::kiapi::common::types::{
 };
 use kicad_ipc::proto::kiapi::schematic::commands::PlaceSymbolFromLibrary;
 use kicad_ipc::proto::kiapi::schematic::types::{
-    Junction, LocalLabel, NoConnectMarker, SchematicGraphicShape, SchematicLabelSpinStyle, SchematicLine,
-    SchematicLineType, SchematicPin, SchematicPinOrientation, SchematicSymbol, SchematicSymbolInstance,
-    SchematicSymbolOrientation, SchematicSymbolTransform, SchematicSymbolType, SchematicText,
+    GlobalLabel, HierarchicalLabel, Junction, LocalLabel, NoConnectMarker, SchematicGraphicShape,
+    SchematicLabelSpinStyle, SchematicLine, SchematicLineType, SchematicPin, SchematicPinOrientation, SchematicSymbol,
+    SchematicSymbolInstance, SchematicSymbolOrientation, SchematicSymbolTransform, SchematicSymbolType, SchematicText,
 };
 use kicad_ipc::Client;
 use prost::Name;
@@ -119,6 +119,7 @@ struct Created {
 }
 
 mod edit;
+mod sheets;
 
 impl Session {
     /// Pin geometry of library symbols, before placement. Missing entries are left out.
@@ -272,7 +273,20 @@ impl Session {
     /// A fingerprint of the document's symbols and connectivity. A plan made against one
     /// fingerprint is stale once it changes.
     pub async fn fingerprint(&self) -> Result<String, ToolError> {
-        let symbols = self.list_symbols().await?;
+        // Every sheet instance of a hierarchical design (Phase 17): a plan for one sheet is stale
+        // once any sheet changes, as a plan for a one-sheet design is once that sheet changes.
+        let tree = self.hierarchy().await?;
+        let sheets: Vec<Option<&kicad_domain::hierarchy::SheetInstance>> = if tree.is_hierarchical() {
+            tree.instances().into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        let mut symbols = Vec::new();
+        let mut designs = Vec::new();
+        for sheet in &sheets {
+            symbols.extend(self.list_symbols_on(*sheet).await?);
+            designs.push(self.design_on(*sheet).await?);
+        }
         let nets = if self.capabilities().is_available(Capability::SchNetlist) {
             self.netlist().await?
         } else {
@@ -304,15 +318,22 @@ impl Session {
             n.other_items.hash(&mut h);
         }
         // The drawing too: a tidy plan deletes particular wires, labels, and junctions.
-        let design = self.design().await?;
-        for w in &design.wires {
-            (&w.id, w.start.x.0, w.start.y.0, w.end.x.0, w.end.y.0).hash(&mut h);
-        }
-        for l in &design.labels {
-            (&l.id, &l.text, l.position.x.0, l.position.y.0).hash(&mut h);
-        }
-        for j in &design.junctions {
-            (&j.id, j.position.x.0, j.position.y.0).hash(&mut h);
+        for design in &designs {
+            for w in &design.wires {
+                (&w.id, w.start.x.0, w.start.y.0, w.end.x.0, w.end.y.0).hash(&mut h);
+            }
+            for l in &design.labels {
+                (&l.id, &l.text, l.position.x.0, l.position.y.0).hash(&mut h);
+            }
+            for l in design.global_labels.iter().chain(&design.hier_labels) {
+                (&l.id, &l.text, l.position.x.0, l.position.y.0).hash(&mut h);
+            }
+            for s in &design.sheets {
+                (&s.id, &s.name, &s.file, s.pins.len()).hash(&mut h);
+            }
+            for j in &design.junctions {
+                (&j.id, j.position.x.0, j.position.y.0).hash(&mut h);
+            }
         }
         Ok(format!("{:016x}", h.finish()))
     }
@@ -345,6 +366,9 @@ impl Session {
         if let Some(change) = &plan.sheet {
             return self.apply_sheet(change).await;
         }
+        if !plan.sheet_edits.is_empty() {
+            return self.apply_sheet_edits(plan).await;
+        }
 
         if !plan.moves.is_empty()
             || !plan.removals.is_empty()
@@ -355,9 +379,11 @@ impl Session {
         }
 
         let use_commit = self.capabilities().is_available(Capability::Commits);
+        // A plan for a sub-sheet is made on that sheet's instance (Phase 17).
+        let document = self.doc_for(plan.target_sheet.as_ref()).await?;
         let header = || {
             Some(ItemHeader {
-                document: Some(self.document.clone()),
+                document: Some(document.clone()),
                 ..Default::default()
             })
         };
@@ -787,6 +813,19 @@ fn label_spin(direction: Dir) -> i32 {
     }) as i32
 }
 
+/// Our label shape as the API's.
+fn port_shape(shape: kicad_domain::schematic::LabelShape) -> i32 {
+    use kicad_domain::schematic::LabelShape as L;
+    use kicad_ipc::proto::kiapi::schematic::types::SchematicLabelShape as S;
+    (match shape {
+        L::Input => S::SlshInput,
+        L::Output => S::SlshOutput,
+        L::Bidirectional => S::SlshBidi,
+        L::TriState => S::SlshTristate,
+        L::Passive => S::SlshPassive,
+    }) as i32
+}
+
 /// Step 2: set field values, then add wires, labels, and junctions.
 async fn finish(
     client: &mut Client,
@@ -875,6 +914,37 @@ async fn finish(
                     spin_style: label_spin(*direction),
                     ..Default::default()
                 }))?);
+            }
+            Operation::AddPortLabel {
+                net,
+                position,
+                direction,
+                scope,
+                shape,
+            } => {
+                labels += 1;
+                let text = Some(Text {
+                    position: vector(*position),
+                    text: net.clone(),
+                    ..Default::default()
+                });
+                let shape = port_shape(*shape);
+                items.push(encode(match scope {
+                    kicad_domain::hierarchy::LabelScope::Global => Any::from_msg(&GlobalLabel {
+                        position: vector(*position),
+                        text,
+                        spin_style: label_spin(*direction),
+                        shape,
+                        ..Default::default()
+                    }),
+                    _ => Any::from_msg(&HierarchicalLabel {
+                        position: vector(*position),
+                        text,
+                        spin_style: label_spin(*direction),
+                        shape,
+                        ..Default::default()
+                    }),
+                })?);
             }
             Operation::AddJunction { position } => {
                 items.push(encode(Any::from_msg(&Junction {
@@ -1098,9 +1168,14 @@ pub(crate) fn verify_nets(
             })
             .unwrap_or_default();
         let name_ok = found.is_some_and(|n| expected.name_open || n.name.trim_start_matches('/') == expected.name);
+        let pins_ok = if expected.at_least {
+            wanted.is_subset(&actual)
+        } else {
+            actual == wanted
+        };
         checks.push(NetCheck {
             net: expected.name.clone(),
-            ok: actual == wanted && name_ok,
+            ok: pins_ok && name_ok,
             expected: wanted,
             actual,
             kicad_net_name: found.map(|n| n.name.clone()),

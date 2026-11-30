@@ -30,6 +30,7 @@ pub fn expected_from(nets: &[NetInfo]) -> Vec<ExpectedNet> {
                 .map(|p| format!("{}.{}", p.reference, p.pin))
                 .collect(),
             name_open: false,
+            at_least: false,
         })
         .filter(|n| !n.pins.is_empty())
         .collect()
@@ -79,6 +80,10 @@ pub struct LabelAdd {
     pub direction: Option<Dir>,
     /// Allow the label to join the net it sits on with another net of the same name.
     pub allow_join: bool,
+    /// A local label (the default), a global label, or a hierarchical label (Phase 17).
+    pub scope: crate::hierarchy::LabelScope,
+    /// The shape a global or hierarchical label is drawn with.
+    pub shape: crate::schematic::LabelShape,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -314,10 +319,19 @@ pub fn plan_labels(
         let direction = add
             .direction
             .unwrap_or_else(|| free_label_direction(&scratch, library, &add.text, point));
-        plan.operations.push(Operation::AddLabel {
-            net: add.text.clone(),
-            position: point,
-            direction,
+        plan.operations.push(match add.scope {
+            crate::hierarchy::LabelScope::Local => Operation::AddLabel {
+                net: add.text.clone(),
+                position: point,
+                direction,
+            },
+            scope => Operation::AddPortLabel {
+                net: add.text.clone(),
+                position: point,
+                direction,
+                scope,
+                shape: add.shape,
+            },
         });
         scratch.labels.push(crate::schematic::DesignLabel {
             id: String::new(),

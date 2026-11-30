@@ -1,6 +1,6 @@
 # Plan: hierarchy, real parts, board setup, intent-driven routing, and estimates (Phases 17 to 21)
 
-Status: planned 30 Nov 2026, after v0.11.0. Nothing here is built yet. The task lists are in [tasks.md](tasks.md), Phases 17 to 21. This page holds the reasoning: what each feature is for, what already exists, what KiCad 11 offers, the order to build in, and the decisions that need the project owner's review (X1 to X10).
+Status: planned 30 Nov 2026, after v0.11.0; X1, X4, and X8 decided the same day; Phase 17 in progress. The task lists are in [tasks.md](tasks.md), Phases 17 to 21. This page holds the reasoning: what each feature is for, what already exists, what KiCad 11 offers, the order to build in, and the decisions that need the project owner's review (X1 to X10).
 
 ## The six features
 
@@ -173,11 +173,11 @@ Where KiCad has a place for a value (class width, clearance, via, pair width and
 
 | | Task | Notes |
 |---|---|---|
-| 20.0 | Probe: KiCad's DRC with the custom rules above on the pair fixture (does each fire as expected); Freerouting with per-class widths and clearances from the DSN; **a pair routed by Freerouting as one wide track** (2 × width + gap) substituted in the DSN, then split into the two sides at the class gap (X8) | Decides how 20.4 routes pairs |
+| 20.0 | Probe: KiCad's DRC with the custom rules above on the pair fixture (does each fire as expected); Freerouting with per-class widths and clearances from the DSN, with locked pairs already on the board | X8 decided: no wide-track probe |
 | 20.1 | `kicad_domain::intent`: the kinds above, assignment by class, net, or pattern, validation (a net in two intents, a pair with one side, a current with no stackup), and the derivation, each derived value with its formula and inputs | |
 | 20.2 | `pcb_intent_plan`: set or remove intent; the plan shows each class's derived rules per layer and the rules plan it implies (net classes, assignments, `thingsvu:` custom rules); applied through `pcb_rules_plan`'s apply and read back. `pcb_intent` (read): the intent, the derived rules, and whether they are stale (the stackup or a class changed by hand) | |
 | 20.3 | Intent from the schematic: net class directive labels (KiCad's own), and `sch_plan_changes` nets with `class` and `intent`, carried to the board by the update | |
-| 20.4 | Routing by intent: `pcb_autoroute_plan` with `by_intent: true` routes in order: pairs (as the 20.0 probe decides: through Freerouting as one track, or `pcb_diff_pair_plan` with waypoints, then locked), power classes at their widths, then the rest; length groups meandered after; one plan, applied with DRC before and after as now. Runs as a job (F5) | W6 holds: no router of our own; the split of a wide track is geometry, not routing |
+| 20.4 | Routing by intent: `pcb_autoroute_plan` with `by_intent: true` checks that every pair with intent is already routed (with `pcb_diff_pair_plan`, from waypoints) and locked, and refuses with the pairs still to route otherwise; then Freerouting routes power classes at their widths and the rest around the locked pairs; length groups are meandered after; one plan, applied with DRC before and after as now. Runs as a job (F5) | X8 |
 | 20.5 | Checks by intent in `pcb_review`: `INTENT_WIDTH` (a track narrower than its layer's derived width), `INTENT_IMPEDANCE` (the Z0 of the width actually routed), `INTENT_SKEW`, `INTENT_UNCOUPLED`, `INTENT_LENGTH`, `INTENT_VIAS` (too few vias for a current), next to KiCad's DRC of the custom rules | |
 | 20.6 | Tool descriptions and the server instructions point to intent first; `pcb_impedance`, `pcb_diff_pair_plan`, and `pcb_length_match_plan` are described as the lower-level tools (X9) | |
 | 20.7 | Tests, docs, release (v0.15.0) | |
@@ -205,14 +205,14 @@ Where KiCad has a place for a value (class width, clearance, via, pair width and
 
 | | Decision | Proposal |
 |---|---|---|
-| X1 | Where intent lives (F3) | KiCad's own stores for everything KiCad can hold (net classes, custom rules with a `thingsvu:` name prefix), and `<project>/.thingsvu/intent.json` for the rest (currents, Z targets, sources and loads). The intent file is the source; the rules are derived and can be re-derived. Alternative: encode everything in custom rule comments (fragile, KiCad may rewrite them) |
+| X1 | Where intent lives (F3) | KiCad's own stores for everything KiCad can hold (net classes, custom rules with a `thingsvu:` name prefix), and `<project>/.thingsvu/intent.json` for the rest (currents, Z targets, sources and loads). The intent file is the source; the rules are derived and can be re-derived. Alternative: encode everything in custom rule comments (fragile, KiCad may rewrite them). **Decided (project owner, 30 Nov 2026):** as proposed |
 | X2 | 3D models without network calls (F2) | Keep W1: the server downloads nothing. Models come from a file the user or assistant saved, KiCad's own 3D library by package, or a generated VRML placeholder box, always marked as such. Alternative: allow downloads from the pcbparts host only (changes W1, so not proposed) |
 | X3 | The project library | One library per project named `thingsvu` under `<project>/libraries/`, registered with `${KIPRJMOD}` paths, so the project folder carries its parts. The name is a server setting |
-| X4 | References in repeated sheets | KiCad's "sheet number × 100" scheme (R101, R201, …) for repeated sheets, first free number elsewhere; `annotation: first_free` to opt out |
+| X4 | References in repeated sheets | KiCad's "sheet number × 100" scheme (R101, R201, …) for repeated sheets, first free number elsewhere; `annotation: first_free` to opt out. **Decided (project owner, 30 Nov 2026):** as proposed |
 | X5 | Editing a sheet file used by several instances | Allowed: the plan says that every instance changes and lists them. Per-instance differences only through instance fields (value, DNP, part number). Splitting an instance into its own file is a separate plan step (`make_unique: true` in `sch_sheet_plan`) |
 | X6 | Writing the stackup while `UpdateBoardStackup` is unimplemented | File sessions: write `(setup (stackup …))` directly, checked by DRC. Headless: save, write the file, reopen (the 14.5 reload). GUI: only with no unsaved changes, then revert, after telling the user (W3). Switch to `UpdateBoardStackup` when a KiCad build implements it (the 19.0 probe re-runs at each re-pin) |
 | X7 | Which protocol for long operations | Job tools always, because every client can call tools; MCP progress and `notifications/cancelled` where the client uses them; SEP-2663 tasks when the client declares support. Jobs are lost if the server exits, and say so |
-| X8 | Pairs and the autorouter under intent (W6) | W6 stays: no router of our own. Probe (20.0) routing a pair through Freerouting as one wide track and splitting it; if it fails, pairs keep the 16.1 workflow (waypoints given, routed, locked) inside the intent run. Needs the owner's yes, because it changes what 16.1 settled |
+| X8 | Pairs and the autorouter under intent (W6) | **Decided (project owner, 30 Nov 2026):** pairs keep the 16.1 workflow: each pair is routed with `pcb_diff_pair_plan` from waypoints, locked, and then Freerouting routes the rest of the board around them (`keep_existing`). W6 stays: no router of our own. The wide-track probe through Freerouting is dropped |
 | X9 | What happens to the 16.1 and 16.2 tools | Kept as lower-level tools; intent calls them. Not removed, so existing assistants and tests keep working |
 | X10 | How far estimates go | First version: DC resistance, drop, I²R, IPC-2221 rise, routed Z0; closed-form or a small linear solve, labelled with method and assumptions. Pours, part heat, and crosstalk in 21b. No claim of accuracy beyond the formulas' |
 
@@ -228,5 +228,4 @@ Where KiCad has a place for a value (class width, clearance, via, pair width and
 | A running editor does not see a new project library | A plan cannot place the part live | 18.0 probes; the fallback reopens the headless session or tells the GUI user to reload libraries |
 | A stackup or layer change destroys content | Lost copper on removed layers | Removal refused for layers with content unless named; a checkpoint before every stackup apply |
 | Custom rule conditions are a language of their own | Bad rules break DRC | Rules we write come from templates; free-form rules are checked by KiCad before they are kept |
-| Freerouting cannot route a pair as one track cleanly | Intent routing of pairs falls back to waypoints | X8 fallback is the working 16.1 flow |
 | Estimates are taken as exact | Bad design decisions | Every number says its method, inputs, and assumptions; the docs give the formulas' known errors |
