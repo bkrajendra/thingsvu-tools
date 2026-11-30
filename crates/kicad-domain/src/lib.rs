@@ -23,6 +23,7 @@ pub mod geometry;
 pub mod ids;
 pub mod impedance;
 pub mod layout;
+pub mod layout_checks;
 pub mod mechanical;
 pub mod parts;
 pub mod pin_net;

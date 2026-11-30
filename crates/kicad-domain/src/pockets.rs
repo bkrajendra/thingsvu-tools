@@ -431,6 +431,7 @@ mod tests {
             net: "GND".into(),
             layer: "F.Cu".into(),
             pieces: vec![piece(5.5, 16.5), piece(30.0, 32.0)],
+            holes: vec![],
         }];
         let r = pockets(&b, &fills, &[]);
         let a = r.iter().find(|x| x.net == "A").unwrap();
@@ -456,6 +457,7 @@ mod tests {
             net: "GND".into(),
             layer: "F.Cu".into(),
             pieces: vec![near, far],
+            holes: vec![],
         }];
         let r = pockets(&b, &fills, &["GND".into()]);
         let joined = r[0]

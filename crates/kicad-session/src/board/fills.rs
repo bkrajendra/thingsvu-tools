@@ -65,20 +65,22 @@ impl BoardSession {
                 _ => continue,
             };
             for fill in &z.filled_polygons {
-                let pieces: Vec<Vec<Point>> = fill
-                    .shapes
-                    .iter()
-                    .flat_map(|s| s.polygons.iter())
-                    .filter_map(|p| p.outline.as_ref())
-                    .map(outline)
-                    .filter(|o| o.len() >= 3)
-                    .collect();
+                let mut pieces: Vec<Vec<Point>> = Vec::new();
+                let mut holes: Vec<Vec<Vec<Point>>> = Vec::new();
+                for p in fill.shapes.iter().flat_map(|s| s.polygons.iter()) {
+                    let Some(o) = p.outline.as_ref().map(outline).filter(|o| o.len() >= 3) else {
+                        continue;
+                    };
+                    pieces.push(o);
+                    holes.push(p.holes.iter().map(outline).filter(|h| h.len() >= 3).collect());
+                }
                 out.push(ZoneFill {
                     id: z.id.as_ref().map(|k| k.value.clone()).unwrap_or_default(),
                     name: z.name.clone(),
                     net: net.clone(),
                     layer: layer_name(fill.layer),
                     pieces,
+                    holes,
                 });
             }
         }

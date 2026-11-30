@@ -381,6 +381,19 @@ pub struct ZoneFill {
     pub layer: String,
     #[serde(skip)]
     pub pieces: Vec<Vec<Point>>,
+    /// Each piece's holes (cut-outs around other nets' copper, thermal gaps), by piece. Empty when
+    /// not read; a piece with no holes has an empty list.
+    #[serde(skip)]
+    pub holes: Vec<Vec<Vec<Point>>>,
+}
+
+impl ZoneFill {
+    /// Is `p` on the copper of this fill: inside a piece and in none of its holes?
+    pub fn covers(&self, p: Point) -> bool {
+        self.pieces.iter().enumerate().any(|(i, piece)| {
+            contains(piece, p) && !self.holes.get(i).is_some_and(|hs| hs.iter().any(|h| contains(h, p)))
+        })
+    }
 }
 
 /// A filled piece that touches no pad, via, or track of its net on its layer.

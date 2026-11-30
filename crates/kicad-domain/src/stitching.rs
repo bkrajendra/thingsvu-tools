@@ -15,7 +15,7 @@ use crate::board_edit::{measure, BoardEditPlan, BoardOp};
 use crate::geometry::{Nm, Point, Rect};
 use crate::result::{ErrorCode, ToolError};
 use crate::routing::{BoardRules, ViaChecker};
-use crate::zones::{piece_contains, ZoneFill};
+use crate::zones::ZoneFill;
 
 /// The most vias one plan places.
 pub const MAX_VIAS: usize = 2000;
@@ -137,12 +137,7 @@ pub fn plan_stitching(
         _ => return Err(bad("stitching needs a board with two or more copper layers")),
     };
     let pours: Vec<&ZoneFill> = fills.iter().filter(|z| z.net == req.net).collect();
-    let filled_on = |layer: &str, p: Point| {
-        pours
-            .iter()
-            .filter(|z| z.layer == layer)
-            .any(|z| z.pieces.iter().any(|piece| piece_contains(piece, p)))
-    };
+    let filled_on = |layer: &str, p: Point| pours.iter().filter(|z| z.layer == layer).any(|z| z.covers(p));
     if !pours.iter().any(|z| z.layer == top) || !pours.iter().any(|z| z.layer == bottom) {
         return Err(bad(format!(
             "'{}' has no filled pour on both {top} and {bottom}; pour it there first (pcb_zone_plan; with islands: keep when nothing of the net reaches a layer yet), then stitch",
@@ -359,6 +354,7 @@ mod tests {
             net: "GND".into(),
             layer: layer.into(),
             pieces: vec![square(rect(0.3, 0.3, 29.7, 19.7))],
+            holes: vec![vec![]],
         };
         (b, vec![fill("F.Cu"), fill("B.Cu")])
     }

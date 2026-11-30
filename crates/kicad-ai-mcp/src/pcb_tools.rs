@@ -167,6 +167,25 @@ pub struct PcbReviewArgs {
     /// next to it.
     #[serde(default)]
     pub schematic_path: Option<String>,
+    /// Currents some nets carry, to check their track widths (IPC-2221).
+    #[serde(default)]
+    pub currents: Vec<CurrentArg>,
+    /// The square size for the stitching check, mm (default 10).
+    #[serde(default)]
+    pub stitch_cell_mm: Option<f64>,
+    /// How near a signal's layer change a via of the pour's net must be, mm (default 2).
+    #[serde(default)]
+    pub return_via_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentArg {
+    pub net: String,
+    pub amps: f64,
+    /// The temperature rise allowed, °C (default 10).
+    #[serde(default)]
+    pub temperature_rise_c: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1619,7 +1638,7 @@ impl KicadAiServer {
 
     #[tool(
         name = "pcb_review",
-        description = "Review the board: DRC results and unrouted connections, footprints that overlap or \\nreach outside the outline, a missing outline, parts and footprints that the schematic and the board do not \\nshare (the schematic next to the board, or schematic_path), connectors far from the edge, decoupling \\ncapacitors far from the IC they serve, and pads on no net. Courtyards come from the footprints \\n(estimated when unknown). Findings are warnings to look at, not proof a board is wrong. Read-only."
+        description = "Review the board: DRC results and unrouted connections, footprints that overlap or \\nreach outside the outline, a missing outline, parts and footprints that the schematic and the board do not \\nshare (the schematic next to the board, or schematic_path), connectors far from the edge, decoupling \\ncapacitors far from the IC they serve, and pads on no net. Courtyards come from the footprints \\n(estimated when unknown). Layout checks (live sessions, from the pours' fill): signals running over a gap in \\nthe pour next to their layer (RETURN_PATH_GAP), squares inside both outer pours of a net with no via of it \\n(STITCHING_SPARSE, stitch_cell_mm), and signal layer changes with no via of a poured net within return_via_mm \\n(NO_RETURN_VIA). currents [{net, amps, temperature_rise_c}] checks those nets' track widths (TRACK_TOO_NARROW, \\nIPC-2221 with the stackup's copper). Findings are warnings to look at, not proof a board is wrong. Read-only."
     )]
     pub async fn pcb_review(&self, Parameters(args): Parameters<PcbReviewArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -1641,13 +1660,57 @@ impl KicadAiServer {
                 Err(e) if args.schematic_path.is_some() => return Err(e),
                 Err(_) => None,
             };
-            let issues = kicad_domain::board::review(&data, schematic.as_ref().map(|(_, d)| d));
+            let mut issues = kicad_domain::board::review(&data, schematic.as_ref().map(|(_, d)| d));
+            // Layout checks (Phase 16.3).
+            use kicad_domain::layout_checks as lc;
+            let mut limits = Vec::new();
+            for c in &args.currents {
+                if !data.nets.contains(&c.net) {
+                    return Err(bad_arg(format!("the board has no net '{}' (use pcb_list_nets)", c.net)));
+                }
+                let rise = c.temperature_rise_c.unwrap_or(10.0);
+                if !(c.amps > 0.0 && c.amps <= 100.0) || !(1.0..=100.0).contains(&rise) {
+                    return Err(bad_arg(format!(
+                        "{}: amps is above 0 and at most 100, temperature_rise_c 1 to 100",
+                        c.net
+                    )));
+                }
+                limits.push(lc::CurrentLimit {
+                    net: c.net.clone(),
+                    amps: c.amps,
+                    temperature_rise_c: rise,
+                });
+            }
+            let options = lc::LayoutOptions {
+                cell: nm_arg("stitch_cell_mm", args.stitch_cell_mm.unwrap_or(10.0))?,
+                return_via_radius: nm_arg("return_via_mm", args.return_via_mm.unwrap_or(2.0))?,
+            };
+            if options.cell.0 < 2_000_000 {
+                return Err(bad_arg("stitch_cell_mm is 2 or more"));
+            }
+            let mut summary = lc::LayoutSummary::default();
+            let layout = if board.is_live() {
+                let fills = board.zone_fills().await?;
+                issues.extend(lc::return_path(&data, &fills, &mut summary));
+                issues.extend(lc::stitching(&data, &fills, &options, &mut summary));
+                serde_json::json!({ "ran": true, "summary": summary })
+            } else {
+                serde_json::json!({
+                    "ran": false,
+                    "note": "the return path and stitching checks need the pours' fill: open the board headless",
+                })
+            };
+            if !limits.is_empty() {
+                let stackup = board.stackup().await?;
+                let copper = |l: &str| stackup.copper_thickness_mm(l).unwrap_or(0.035);
+                issues.extend(lc::current(&data, &limits, &copper));
+            }
             let drc = self.run_drc(&cid, &board, false, true).await.ok();
-            Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p)))
+            Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p), layout))
         }
         .await;
         match result {
-            Ok((data, issues, drc, schematic)) => envelope::ok(
+            Ok((data, issues, drc, schematic, layout)) => envelope::ok(
                 &cid,
                 serde_json::json!({
                     "footprints": data.footprints.len(),
@@ -1656,6 +1719,7 @@ impl KicadAiServer {
                     "issues": issues,
                     "drc": drc.as_ref().map(|d| self.hinted(drc_json(d))),
                     "drc_note": if drc.is_none() { Some("DRC could not be run on this board") } else { None },
+                    "layout_checks": layout,
                 }),
                 board_provenance(&board),
                 vec![],

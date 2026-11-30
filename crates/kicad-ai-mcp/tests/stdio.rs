@@ -6144,6 +6144,155 @@ async fn live_impedance_from_the_stackup() {
         .await;
 }
 
+/// Phase 16.3: layout checks in pcb_review. A wide VBUS track on the bottom slots the ground pour;
+/// a +3V3 track on the top crosses the slot and drops to the bottom through a via with no ground
+/// via near it; the pours are not stitched; +3V3 is asked to carry 3 A on 0.2 mm. Each is found,
+/// and stitching clears what it should.
+#[tokio::test]
+async fn live_review_finds_layout_problems() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("layout", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-layout-{n}-{}", std::process::id());
+    let codes = |r: &Value| -> Vec<String> {
+        r["result"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A file session: no fill, so only the current check runs.
+    let file = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let fr = mcp
+        .call(
+            "pcb_review",
+            json!({ "session_id": file["result"]["session_id"], "currents": [{ "net": "/VBUS", "amps": 1 }] }),
+        )
+        .await;
+    assert_eq!(fr["ok"], true, "{fr}");
+    assert_eq!(fr["result"]["layout_checks"]["ran"], false, "{fr}");
+    for bad in [
+        json!({ "session_id": file["result"]["session_id"], "currents": [{ "net": "NOPE", "amps": 1 }] }),
+        json!({ "session_id": file["result"]["session_id"], "currents": [{ "net": "/VBUS", "amps": 0 }] }),
+        json!({ "session_id": file["result"]["session_id"], "stitch_cell_mm": 0.5 }),
+    ] {
+        let r = mcp.call("pcb_review", bad.clone()).await;
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+    }
+    mcp.call("pcb_close", json!({ "session_id": file["result"]["session_id"] }))
+        .await;
+
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    // Placed on a 36 x 28 mm board, then the board made taller, so its bottom is free for the
+    // test tracks.
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
+    let place = mcp
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"],
+        true
+    );
+    let taller = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 40, "height_mm": 52, "origin": { "x_mm": 100, "y_mm": 80 },
+                    "replace": true }),
+        )
+        .await;
+    assert_eq!(taller["ok"], true, "{taller}");
+    assert_eq!(apply_board(&mut mcp, &id, &taller, &key("taller")).await["ok"], true);
+    let routes = mcp
+        .call(
+            "pcb_route_plan",
+            json!({ "session_id": id, "routes": [
+                { "net": "/VBUS", "width_mm": 2.0, "points": [
+                    { "x_mm": 106, "y_mm": 118, "layer": "B.Cu" }, { "x_mm": 134, "y_mm": 118 } ] },
+                { "net": "+3V3", "width_mm": 0.2, "points": [
+                    { "x_mm": 120, "y_mm": 110, "layer": "F.Cu" }, { "x_mm": 120, "y_mm": 126, "layer": "B.Cu" },
+                    { "x_mm": 126, "y_mm": 126 } ] }
+            ] }),
+        )
+        .await;
+    println!("LAYOUT routes {}", routes["result"]["routes"]);
+    assert_eq!(routes["ok"], true, "{routes}");
+    assert_eq!(apply_board(&mut mcp, &id, &routes, &key("routes")).await["ok"], true);
+    let pour = mcp
+        .call(
+            "pcb_zone_plan",
+            json!({ "session_id": id, "zones": [{ "net": "GND" }] }),
+        )
+        .await;
+    let poured = apply_board(&mut mcp, &id, &pour, &key("pour")).await;
+    assert_eq!(poured["ok"], true, "{poured}");
+
+    let review = mcp
+        .call(
+            "pcb_review",
+            json!({ "session_id": id, "currents": [{ "net": "+3V3", "amps": 3 }, { "net": "/VBUS", "amps": 2 }] }),
+        )
+        .await;
+    println!(
+        "LAYOUT review {} summary {}",
+        review["result"]["issues"], review["result"]["layout_checks"]
+    );
+    assert_eq!(review["ok"], true, "{review}");
+    assert_eq!(review["result"]["layout_checks"]["ran"], true);
+    let found = codes(&review);
+    assert!(found.contains(&"RETURN_PATH_GAP".to_owned()), "{found:?}");
+    assert!(found.contains(&"STITCHING_SPARSE".to_owned()), "{found:?}");
+    assert!(found.contains(&"NO_RETURN_VIA".to_owned()), "{found:?}");
+    let narrow: Vec<&Value> = review["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["code"] == "TRACK_TOO_NARROW")
+        .collect();
+    assert!(narrow.iter().any(|i| i["references"][0] == "+3V3"), "{narrow:?}");
+    assert!(
+        !narrow
+            .iter()
+            .any(|i| i["references"][0] == "/VBUS" && i["message"].as_str().unwrap().contains("B.Cu")),
+        "2 mm is wide enough for 2 A: {narrow:?}"
+    );
+
+    // Stitching: the sparse squares and the lonely layer change go.
+    let stitch = mcp
+        .call("pcb_stitch_plan", json!({ "session_id": id, "pitch_mm": 4.0 }))
+        .await;
+    assert_eq!(stitch["ok"], true, "{stitch}");
+    assert_eq!(apply_board(&mut mcp, &id, &stitch, &key("stitch")).await["ok"], true);
+    let again = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    println!("LAYOUT after stitching {}", again["result"]["layout_checks"]);
+    let found = codes(&again);
+    assert!(!found.contains(&"STITCHING_SPARSE".to_owned()), "{found:?}");
+    assert!(!found.contains(&"NO_RETURN_VIA".to_owned()), "{found:?}");
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
 /// Phase 13: an outlined, placed board is refused for export while it is unrouted, exported when
 /// the user accepts that, read as a mechanical model, and, once autorouted (when Freerouting is
 /// set up), packaged for JLCPCB with every check passing.
