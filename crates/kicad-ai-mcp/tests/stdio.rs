@@ -7134,6 +7134,12 @@ async fn live_hierarchy_read_tools() {
         names.iter().any(|n| n == "/CH1/OUT"),
         "a net named by the channels' hierarchical label: {names:?}"
     );
+    // Phase 17.8: the BOM holds every sheet's parts, each instance's references.
+    let bom = mcp.call("bom_get", json!({ "session_id": id })).await.to_string();
+    assert!(
+        bom.contains("\"C1\"") && bom.contains("\"C40\""),
+        "root and CH4 parts in the BOM: {bom}"
+    );
     mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }
@@ -7602,7 +7608,7 @@ async fn live_hierarchical_design_from_plans() {
         eprintln!("skipped: set KICAD_LIVE=1");
         return;
     }
-    let r = |id: &str, value: &str| json!({ "id": id, "library_id": "Device:R", "value": value });
+    let r = |id: &str, value: &str| json!({ "id": id, "library_id": "Device:R", "value": value, "footprint": "Resistor_SMD:R_0603_1608Metric" });
     let pin = |c: &str, p: &str| json!({ "component_id": c, "pin_number": p });
     for provider in ["headless", "file"] {
         let dir = std::env::temp_dir().join(format!("thingsvu-mcp-hier-build-{provider}-{}", std::process::id()));
@@ -7624,7 +7630,7 @@ async fn live_hierarchical_design_from_plans() {
         plans.push(step(
             "root",
             json!({ "tool": "sch_plan_changes", "args": { "circuit": { "schema_version": 1, "name": "root",
-                "components": [{ "id": "j1", "library_id": "Connector:Conn_01x03_Pin", "value": "IO" }],
+                "components": [{ "id": "j1", "library_id": "Connector:Conn_01x03_Pin", "value": "IO", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical" }],
                 "nets": [{ "name": "SIG", "pins": [pin("j1", "1")] }, { "name": "GND", "pins": [pin("j1", "2")] }, { "name": "MIX", "pins": [pin("j1", "3")] }],
                 "power_flags": ["GND"] } } }),
         ));
@@ -7644,7 +7650,7 @@ async fn live_hierarchical_design_from_plans() {
         plans.push(step(
             "channel",
             json!({ "tool": "sch_plan_changes", "args": { "sheet": "/Channel/", "circuit": { "schema_version": 1, "name": "channel",
-                "components": [r("r1", "1k"), { "id": "c1", "library_id": "Device:C", "value": "100n" }],
+                "components": [r("r1", "1k"), { "id": "c1", "library_id": "Device:C", "value": "100n", "footprint": "Capacitor_SMD:C_0603_1608Metric" }],
                 "nets": [{ "name": "IN", "pins": [pin("r1", "1")], "port": { "kind": "hierarchical", "shape": "input" } },
                          { "name": "OUT", "pins": [pin("r1", "2"), pin("c1", "1")], "port": { "kind": "hierarchical", "shape": "output" } },
                          { "name": "GND", "pins": [pin("c1", "2")] }] } } }),
@@ -7710,6 +7716,86 @@ async fn live_hierarchical_design_from_plans() {
         assert_eq!(erc["result"]["errors"], 0, "{erc}");
         if provider == "headless" {
             mcp.call("sch_save", json!({ "session_id": id })).await;
+            mcp.call("session_close", json!({ "session_id": id })).await;
+            // Phase 17.8: the board from the hierarchy, one footprint per part of every instance,
+            // and again after a re-annotation: the footprints follow their symbols.
+            let pcb = dir.join("mixer.kicad_pcb");
+            std::fs::write(
+                &pcb,
+                "(kicad_pcb (version 20261018) (generator \"pcbnew\") (generator_version \"10.99\")
+)
+",
+            )
+            .unwrap();
+            let board = mcp
+                .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+                .await;
+            let bid = board["result"]["session_id"].clone();
+            let mut refs_on_board = Vec::new();
+            for round in ["first", "after-annotation"] {
+                if round == "after-annotation" {
+                    let o = mcp
+                        .call("session_open", json!({ "schematic_path": root, "provider": "file" }))
+                        .await;
+                    let sid = o["result"]["session_id"].clone();
+                    let plan = mcp
+                        .call("sch_annotate_plan", json!({ "session_id": sid, "renumber_all": true }))
+                        .await;
+                    let applied = apply_sch_plan(&mut mcp, &sid, &plan, &key("reannotate")).await;
+                    assert_eq!(applied["result"]["verified"], true, "{applied}");
+                    mcp.call("session_close", json!({ "session_id": sid })).await;
+                }
+                let plan = mcp
+                    .call("pcb_update_from_schematic_plan", json!({ "session_id": bid }))
+                    .await;
+                println!(
+                    "BOARD {round}: new {} report {}",
+                    plan["result"]["new_footprints"],
+                    plan["result"]["report"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .lines()
+                        .take(12)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+                assert_eq!(
+                    plan["result"]["new_footprints"],
+                    if round == "first" { 7 } else { 0 },
+                    "{plan}"
+                );
+                let applied = mcp
+                    .call("pcb_apply_plan", json!({ "session_id": bid, "plan_id": plan["result"]["plan_id"], "confirm": true, "idempotency_key": key(round) }))
+                    .await;
+                assert_eq!(applied["ok"], true, "{applied}");
+                assert_eq!(applied["result"]["footprints_on_board"], 7, "{applied}");
+                let fps = mcp.call("pcb_list_footprints", json!({ "session_id": bid })).await;
+                let mut r: Vec<String> = fps["result"]["footprints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f["reference"].as_str().unwrap().to_owned())
+                    .collect();
+                r.sort();
+                println!("BOARD {round}: {r:?}");
+                let unique: std::collections::BTreeSet<&String> = r.iter().collect();
+                assert_eq!(unique.len(), 7, "{r:?}");
+                refs_on_board.push(r);
+            }
+            assert_ne!(
+                refs_on_board[0], refs_on_board[1],
+                "the re-annotation reached the board"
+            );
+            let cp = mcp
+                .call("checkpoint_create", json!({ "session_id": bid, "label": "hierarchy" }))
+                .await;
+            println!("BOARD checkpoint {}", cp["result"]);
+            assert!(
+                cp.to_string().contains("power.kicad_sch") && cp.to_string().contains("channel.kicad_sch"),
+                "{cp}"
+            );
+            mcp.call("pcb_close", json!({ "session_id": bid, "discard_unsaved": true }))
+                .await;
         }
         mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
             .await;

@@ -519,7 +519,7 @@ impl BoardSession {
                 board: Some(board),
                 netlist_path: netlist.display().to_string(),
                 dry_run,
-                match_mode: NetlistMatchMode::NmmReference as i32,
+                match_mode: NetlistMatchMode::NmmUuid as i32,
                 delete_extra_footprints: false,
                 update_footprints: false,
                 transfer_groups: false,

@@ -164,6 +164,9 @@ pub struct AnnotateArgs {
     /// C302, …) or `first_free` (the lowest number not in use).
     #[serde(default)]
     pub scheme: Option<AnnotateSchemeArg>,
+    /// Number every reference again by the scheme, not only repeated and unannotated ones.
+    #[serde(default)]
+    pub renumber_all: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -733,6 +736,10 @@ pub struct FieldsEditArgs {
 pub struct SetFieldsPlanArgs {
     pub session_id: String,
     pub edits: Vec<FieldsEditArgs>,
+    /// The sheet instance the parts are on (see sch_hierarchy); default the root. In a sheet used
+    /// several times the fields are shared by every instance.
+    #[serde(default)]
+    pub sheet: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1212,6 +1219,22 @@ impl KicadAiServer {
         let tree = session.hierarchy().await?;
         let found = tree.resolve(sheet)?.clone();
         Ok(if found.is_root() { None } else { Some(found) })
+    }
+
+    /// Every part of the project (Phase 17.8): one design with the symbols of every sheet
+    /// instance, each with that instance's reference, for the BOM tools.
+    async fn project_design(&self, session: &Arc<AnySession>) -> Result<kicad_domain::SchematicDesign, ToolError> {
+        let (tree, designs) = self.all_sheets(session).await?;
+        if !tree.is_hierarchical() {
+            return session.design().await;
+        }
+        let mut all = designs.get("/").cloned().unwrap_or_default();
+        for (path, d) in designs {
+            if path != "/" {
+                all.symbols.extend(d.symbols);
+            }
+        }
+        Ok(all)
     }
 
     /// The tree and the designs of every instance, by path.
@@ -1987,7 +2010,8 @@ Units of one part are renamed together. Checked after applying: no reference is 
                 Some(AnnotateSchemeArg::FirstFree) => kicad_domain::annotate::Scheme::FirstFree,
                 _ => kicad_domain::annotate::Scheme::SheetTimes100,
             };
-            let (changes, mut findings) = kicad_domain::annotate::plan_annotation(&tree, &designs, scheme);
+            let (changes, mut findings) =
+                kicad_domain::annotate::plan_annotation_with(&tree, &designs, scheme, args.renumber_all);
             if changes.is_empty() {
                 findings.push(kicad_domain::Finding {
                     severity: kicad_domain::Severity::Warning,
@@ -2511,7 +2535,7 @@ out by their own flag. Read-only."
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        match session.design().await {
+        match self.project_design(&session).await {
             Ok(design) => {
                 let bom = kicad_domain::bom::build(
                     &design,
@@ -2541,7 +2565,7 @@ the pcbparts MCP, then record the answers with sch_set_fields_plan. Read-only."
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        match session.design().await {
+        match self.project_design(&session).await {
             Ok(design) => envelope::ok(&cid, kicad_domain::bom::review(&design), live(&session), vec![]),
             Err(e) => envelope::error(&cid, &e),
         }
@@ -2627,7 +2651,7 @@ sch_apply_plan, then sch_save (a file session is saved when applied)."
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        match session.design().await {
+        match self.project_design(&session).await {
             Ok(design) => {
                 let review = kicad_domain::bom::review(&design);
                 let lookup =
@@ -2660,9 +2684,15 @@ else changes and every net is checked unchanged after applying; each field is re
             })
             .collect();
         let plan = async {
-            let design = session.design().await?;
+            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+            let design = session.design_on(sheet.as_ref()).await?;
             let nets = session.netlist().await?;
-            Ok::<_, ToolError>(kicad_domain::bom::plan_set_fields(&design, &nets, &edits))
+            let mut plan = kicad_domain::bom::plan_set_fields(&design, &nets, &edits);
+            plan.target_sheet = sheet.map(|mut s| {
+                s.children.clear();
+                s
+            });
+            Ok::<_, ToolError>(plan)
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await
@@ -2934,7 +2964,7 @@ uploaded. Returns the path and the number of lines."
             Err(e) => return envelope::error(&cid, &e),
         };
         let result = async {
-            let design = session.design().await?;
+            let design = self.project_design(&session).await?;
             let bom = kicad_domain::bom::build(&design, &Default::default());
             let settings = bom_settings(args.preset, &bom, &design);
             let copy = session.save_copy(&dir).await?;

@@ -53,6 +53,17 @@ pub fn plan_annotation(
     designs: &BTreeMap<String, SchematicDesign>,
     scheme: Scheme,
 ) -> (Vec<ReferenceChange>, Vec<Finding>) {
+    plan_annotation_with(tree, designs, scheme, false)
+}
+
+/// As [`plan_annotation`]; with `renumber_all` every reference is numbered again by `scheme`
+/// (KiCad's "reset existing annotations"), not only repeated and unannotated ones.
+pub fn plan_annotation_with(
+    tree: &SheetTree,
+    designs: &BTreeMap<String, SchematicDesign>,
+    scheme: Scheme,
+    renumber_all: bool,
+) -> (Vec<ReferenceChange>, Vec<Finding>) {
     let instances: Vec<&SheetInstance> = tree.instances();
     // Who uses each reference: (instance path, the part's symbols).
     let mut owners: BTreeMap<String, Vec<(usize, Vec<&crate::schematic::DesignSymbol>)>> = BTreeMap::new();
@@ -67,7 +78,7 @@ pub fn plan_annotation(
         }
     }
     let mut used: BTreeSet<(String, u64)> = BTreeSet::new();
-    for r in owners.keys() {
+    for r in owners.keys().filter(|_| !renumber_all) {
         if let (p, Some(n)) = split_reference(r) {
             used.insert((p, n));
         }
@@ -78,7 +89,7 @@ pub fn plan_annotation(
         let (prefix, number) = split_reference(reference);
         // Units of one part in one instance share a reference; a reference in two instances, or
         // twice with the same unit in one, is repeated.
-        let mut keep_first = number.is_some();
+        let mut keep_first = number.is_some() && !renumber_all;
         for (k, symbols) in users {
             let units: BTreeSet<u32> = symbols.iter().map(|s| s.unit).collect();
             let same_unit_twice = units.len() < symbols.len();
@@ -119,6 +130,9 @@ pub fn plan_annotation(
             } else {
                 format!("{prefix}{n}")
             };
+            if to == *reference {
+                continue;
+            }
             for s in symbols {
                 changes.push(ReferenceChange {
                     sheet: inst.path.clone(),

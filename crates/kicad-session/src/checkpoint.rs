@@ -154,6 +154,30 @@ pub fn create(
             hash: fnv(&bytes),
         });
     }
+    // The sub-sheets of a hierarchical schematic (Phase 17.8), by their path from the project
+    // folder, so a restore puts them back too.
+    if let Ok(sheets) = kicad_sexpr::hierarchy::load(&project.file("kicad_sch")) {
+        for (path, _) in sheets.files.values() {
+            let Ok(rel) = path.strip_prefix(&project.dir) else {
+                continue;
+            };
+            let name = rel.to_string_lossy().replace('\\', "/");
+            if name == format!("{}.kicad_sch", project.stem) || files.iter().any(|f: &FileEntry| f.name == name) {
+                continue;
+            }
+            let bytes = std::fs::read(path).map_err(|e| io("read", path, e))?;
+            let to = dir.join(rel);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io("create", parent, e))?;
+            }
+            std::fs::write(&to, &bytes).map_err(|e| io("write", &to, e))?;
+            files.push(FileEntry {
+                name,
+                size: bytes.len() as u64,
+                hash: fnv(&bytes),
+            });
+        }
+    }
     if files.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(ToolError::new(
