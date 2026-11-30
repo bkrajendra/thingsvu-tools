@@ -173,6 +173,8 @@ pub fn plan_view(plan_id: &str, plan: &OperationPlan) -> Value {
             "to_mm": mm(c.position), "hide": c.hide,
         })).collect::<Vec<_>>(),
         "operations": plan.operations.iter().map(operation_view).collect::<Vec<_>>(),
+        "target_sheet": plan.target_sheet.as_ref().map(|t| t.path.clone()),
+        "sheet_edits": plan.sheet_edits,
         "expected_nets": plan.expected_nets,
     })
 }

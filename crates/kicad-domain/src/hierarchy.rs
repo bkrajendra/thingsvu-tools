@@ -410,17 +410,17 @@ pub fn scope_plan(
                     ..
                 }
             )
-        }) {
-            plan.findings.push(Finding {
-                severity: Severity::Error,
-                code: "HIER_LABEL_ON_ROOT",
-                message:
-                    "a hierarchical label on the root sheet connects to nothing: it has no sheet symbol above it; \
+        })
+    {
+        plan.findings.push(Finding {
+            severity: Severity::Error,
+            code: "HIER_LABEL_ON_ROOT",
+            message: "a hierarchical label on the root sheet connects to nothing: it has no sheet symbol above it; \
                           use a global label, or put it in a sub-sheet (sheet)"
-                        .into(),
-                objects: vec![],
-            });
-        }
+                .into(),
+            objects: vec![],
+        });
+    }
     let before: BTreeMap<String, BTreeSet<String>> = crate::edits::expected_from(view_before)
         .into_iter()
         .map(|e| (e.name, e.pins))

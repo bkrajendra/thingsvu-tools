@@ -863,6 +863,7 @@ fn sheet_pin_node(pin: &kicad_domain::sheet_edit::NewSheetPin) -> Node {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sheet_node(
     name: &str,
     file: &str,
@@ -899,11 +900,27 @@ fn sheet_node(
         word("in_bom", "yes"),
         word("on_board", "yes"),
         word("dnp", "no"),
-        item("stroke", vec![item("width", vec![atom("0.1524")]), word("type", "solid")]),
-        item("fill", vec![item("color", vec![atom("0"), atom("0"), atom("0"), atom("0.0000")])]),
+        item(
+            "stroke",
+            vec![item("width", vec![atom("0.1524")]), word("type", "solid")],
+        ),
+        item(
+            "fill",
+            vec![item("color", vec![atom("0"), atom("0"), atom("0"), atom("0.0000")])],
+        ),
         uuid(),
-        field("Sheetname", name, Point::new(position.x, Nm(position.y.0 - 700_000)), "bottom"),
-        field("Sheetfile", file, Point::new(position.x, Nm(position.y.0 + size.y.0 + 600_000)), "top"),
+        field(
+            "Sheetname",
+            name,
+            Point::new(position.x, Nm(position.y.0 - 700_000)),
+            "bottom",
+        ),
+        field(
+            "Sheetfile",
+            file,
+            Point::new(position.x, Nm(position.y.0 + size.y.0 + 600_000)),
+            "top",
+        ),
     ];
     args.extend(pins.iter().map(sheet_pin_node));
     if !project.is_empty() {
@@ -913,7 +930,10 @@ fn sheet_node(
                 "project",
                 vec![
                     Node::string(project),
-                    item("path", vec![Node::string(parent_instance), item("page", vec![Node::string(page)])]),
+                    item(
+                        "path",
+                        vec![Node::string(parent_instance), item("page", vec![Node::string(page)])],
+                    ),
                 ],
             )],
         ));
@@ -937,7 +957,10 @@ pub fn apply_sheet_edits(
     let insertion = |(at, text): (usize, String)| Edit { range: at..at, text };
     let mut edits = Vec::new();
     let mut added = String::new();
-    let sheet = |id: &str| doc.item("sheet", id).ok_or_else(|| EmitError::ItemNotFound("sheet", id.to_owned()));
+    let sheet = |id: &str| {
+        doc.item("sheet", id)
+            .ok_or_else(|| EmitError::ItemNotFound("sheet", id.to_owned()))
+    };
     for e in sheet_edits {
         match e {
             SheetEdit::Add {
@@ -968,11 +991,16 @@ pub fn apply_sheet_edits(
                     None => before_close(text, node, &lines),
                 }));
             }
-            SheetEdit::RemovePin { sheet_id, pin_id, name, .. } => {
+            SheetEdit::RemovePin {
+                sheet_id, pin_id, name, ..
+            } => {
                 let node = sheet(sheet_id)?;
                 let pin = node
                     .children("pin")
-                    .find(|p| p.child_text("uuid").is_some_and(|u| u.eq_ignore_ascii_case(pin_id)) || p.arg_text(0) == Some(name.as_str()))
+                    .find(|p| {
+                        p.child_text("uuid").is_some_and(|u| u.eq_ignore_ascii_case(pin_id))
+                            || p.arg_text(0) == Some(name.as_str())
+                    })
                     .ok_or_else(|| EmitError::ItemNotFound("sheet pin", name.clone()))?;
                 edits.push(Edit {
                     range: removal_range(text, pin),
@@ -981,7 +1009,9 @@ pub fn apply_sheet_edits(
             }
             SheetEdit::Move { sheet_id, to, size, .. } => {
                 let node = sheet(sheet_id)?;
-                let at_node = node.child("at").ok_or(EmitError::NoInsertPoint("a sheet without a position"))?;
+                let at_node = node
+                    .child("at")
+                    .ok_or(EmitError::NoInsertPoint("a sheet without a position"))?;
                 let from = sheet_point(at_node).ok_or(EmitError::NoInsertPoint("a sheet without a position"))?;
                 let old_size = node.child("size").and_then(sheet_point).unwrap_or_default();
                 let new_size = size.unwrap_or(old_size);

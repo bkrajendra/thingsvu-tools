@@ -105,15 +105,23 @@ impl Session {
                 .join(&t.file),
             None => self.document_path().to_owned(),
         };
-        let root_dir = self.document_path().parent().unwrap_or(std::path::Path::new(".")).to_owned();
+        let root_dir = self
+            .document_path()
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_owned();
         // New files first: KiCad does not make them.
         let mut written = Vec::new();
         for e in &plan.sheet_edits {
-            if let SheetEdit::Add { file, new_file: true, .. } = e {
+            if let SheetEdit::Add {
+                file, new_file: true, ..
+            } = e
+            {
                 let path = root_dir.join(file);
                 if !path.exists() {
-                    std::fs::write(&path, kicad_sexpr::empty_schematic(kicad_sexpr::MAX_VERSION, "10.99"))
-                        .map_err(|err| ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {err}", path.display())))?;
+                    std::fs::write(&path, kicad_sexpr::empty_schematic(kicad_sexpr::MAX_VERSION, "10.99")).map_err(
+                        |err| ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {err}", path.display())),
+                    )?;
                     written.push(path);
                 }
             }
@@ -138,7 +146,12 @@ impl Session {
             sheets
                 .iter()
                 .position(|s| s.id.as_ref().is_some_and(|k| k.value.eq_ignore_ascii_case(id)))
-                .ok_or_else(|| ToolError::new(ErrorCode::StalePlan, format!("sheet {id} is no longer there; make a new plan")))
+                .ok_or_else(|| {
+                    ToolError::new(
+                        ErrorCode::StalePlan,
+                        format!("sheet {id} is no longer there; make a new plan"),
+                    )
+                })
         };
         let mut create = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -155,7 +168,11 @@ impl Session {
                 } => create.push(encode(&SheetSymbol {
                     position: v(*position),
                     size: v(*size),
-                    name_field: field("Sheetname", name, kicad_domain::Point::new(position.x, kicad_domain::Nm(position.y.0 - 700_000))),
+                    name_field: field(
+                        "Sheetname",
+                        name,
+                        kicad_domain::Point::new(position.x, kicad_domain::Nm(position.y.0 - 700_000)),
+                    ),
                     filename_field: field(
                         "Sheetfile",
                         file,
@@ -169,7 +186,9 @@ impl Session {
                     sheets[i].pins.push(proto_pin(pin));
                     changed.insert(i);
                 }
-                SheetEdit::RemovePin { sheet_id, pin_id, name, .. } => {
+                SheetEdit::RemovePin {
+                    sheet_id, pin_id, name, ..
+                } => {
                     let i = by_id(&mut sheets, sheet_id)?;
                     sheets[i].pins.retain(|p| {
                         !(p.id.as_ref().is_some_and(|k| k.value.eq_ignore_ascii_case(pin_id))
@@ -182,7 +201,12 @@ impl Session {
                     let s = &mut sheets[i];
                     let from = s.position.unwrap_or_default();
                     let old = s.size.unwrap_or_default();
-                    let new = size.map(|z| Vector2 { x_nm: z.x.0, y_nm: z.y.0 }).unwrap_or(old);
+                    let new = size
+                        .map(|z| Vector2 {
+                            x_nm: z.x.0,
+                            y_nm: z.y.0,
+                        })
+                        .unwrap_or(old);
                     let (dx, dy) = (to.x.0 - from.x_nm, to.y.0 - from.y_nm);
                     let (gx, gy) = (new.x_nm - old.x_nm, new.y_nm - old.y_nm);
                     let shift = |p: &mut Option<Vector2>, ex: i64, ey: i64| {
@@ -219,7 +243,9 @@ impl Session {
                     }
                     changed.insert(i);
                 }
-                SheetEdit::Remove { sheet_id, .. } => delete.push(ProtoKiid { value: sheet_id.clone() }),
+                SheetEdit::Remove { sheet_id, .. } => delete.push(ProtoKiid {
+                    value: sheet_id.clone(),
+                }),
             }
         }
         let commit = begin_commit(client, use_commit, &header).await?;
@@ -233,14 +259,27 @@ impl Session {
                     })
                     .await
                     .map_err(|e| from_ipc_error(&e, true))?;
-                if let Some(bad) = r.created_items.iter().find(|c| c.status.as_ref().is_some_and(|s| s.code != kicad_ipc::proto::kiapi::common::commands::ItemStatusCode::IscOk as i32)) {
-                    return Err(ToolError::new(ErrorCode::KicadError, format!("KiCad refused a sheet: {:?}", bad.status)));
+                if let Some(bad) = r.created_items.iter().find(|c| {
+                    c.status.as_ref().is_some_and(|s| {
+                        s.code != kicad_ipc::proto::kiapi::common::commands::ItemStatusCode::IscOk as i32
+                    })
+                }) {
+                    return Err(ToolError::new(
+                        ErrorCode::KicadError,
+                        format!("KiCad refused a sheet: {:?}", bad.status),
+                    ));
                 }
             }
             if !changed.is_empty() {
-                let items = changed.iter().map(|&i| encode(&sheets[i])).collect::<Result<Vec<_>, _>>()?;
+                let items = changed
+                    .iter()
+                    .map(|&i| encode(&sheets[i]))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let _: UpdateItemsResponse = client
-                    .call(&UpdateItems { header: header(), items })
+                    .call(&UpdateItems {
+                        header: header(),
+                        items,
+                    })
                     .await
                     .map_err(|e| from_ipc_error(&e, true))?;
             }
@@ -288,15 +327,22 @@ impl Session {
             if !missing.is_empty() {
                 return Err(ToolError::new(
                     ErrorCode::KicadError,
-                    format!("KiCad did not write the new sheets {missing:?} to {}; read the schematic back", parent_file.display()),
+                    format!(
+                        "KiCad did not write the new sheets {missing:?} to {}; read the schematic back",
+                        parent_file.display()
+                    ),
                 )
                 .with_mutation_state(MutationState::Unknown));
             }
-            self.reload(true).await.map_err(|e| e.with_mutation_state(MutationState::Applied))?;
+            self.reload(true)
+                .await
+                .map_err(|e| e.with_mutation_state(MutationState::Applied))?;
         }
         for e in &plan.sheet_edits {
             if let SheetEdit::Remove {
-                file, delete_file: true, ..
+                file,
+                delete_file: true,
+                ..
             } = e
             {
                 let _ = std::fs::remove_file(root_dir.join(file));
@@ -330,7 +376,9 @@ impl Session {
         };
         report.placement_problems.extend(self.check_sheets(plan).await?);
         if saved {
-            report.placement_problems.push("note: the document was saved and reloaded to load the new sheet".into());
+            report
+                .placement_problems
+                .push("note: the document was saved and reloaded to load the new sheet".into());
         }
         report.placements_checked += plan.sheet_edits.len();
         report.verified &= report.placement_problems.iter().all(|p| p.starts_with("note:"));

@@ -44,8 +44,9 @@ sch_set_fields_plan sets Value, Footprint, MPN and other fields on many parts at
 for one); sch_footprint_plan assigns footprints; sym_search and sym_get find symbols and their pins, \
 fp_search and fp_get find footprints; sch_run_erc and sch_render check the result. Hierarchical \
 schematics: sch_hierarchy lists the sheets (paths such as /CH1/), their pins and labels; pass a sheet as \
-`sheet` to sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, and sch_review (each instance of \
-a shared sheet has its own references). Board: \
+`sheet` to sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, sch_review, and sch_label_plan \
+(kind: global or hierarchical); sch_sheet_plan adds, syncs, connects, moves, renames, and removes \
+sub-sheets (each instance of a shared sheet has its own references). Board: \
 pcb_update_from_schematic_plan brings the schematic in; pcb_outline_plan, pcb_place_plan, \
 pcb_move_plan, pcb_footprint_attrs_plan (DNP, BOM, position-file flags), pcb_footprint_edit_plan (pad hole, size, \
 zone connection; reference and value text), pcb_footprint_update_plan (a footprint from the library again, \
@@ -152,6 +153,141 @@ pub struct CloseArgs {
 #[serde(deny_unknown_fields)]
 pub struct SessionArgs {
     pub session_id: String,
+}
+
+/// A pin of a sheet symbol in `sch_sheet_plan`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetPinArgs {
+    pub name: String,
+    /// left, right, top, or bottom; default: inputs left, outputs right.
+    #[serde(default)]
+    pub side: Option<SheetSideArg>,
+    #[serde(default)]
+    pub shape: Option<LabelShapeArg>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetSideArg {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl From<SheetSideArg> for kicad_domain::schematic::SheetSide {
+    fn from(s: SheetSideArg) -> Self {
+        match s {
+            SheetSideArg::Left => Self::Left,
+            SheetSideArg::Right => Self::Right,
+            SheetSideArg::Top => Self::Top,
+            SheetSideArg::Bottom => Self::Bottom,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetAddArgs {
+    /// The sheet's name, unique on its parent; its path becomes `<parent>/<name>/`.
+    pub name: String,
+    /// The sheet file (default: the name in lower case, `power.kicad_sch`). A file another sheet
+    /// already uses makes another instance of it.
+    #[serde(default)]
+    pub file: Option<String>,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    #[serde(default)]
+    pub height_mm: Option<f64>,
+    #[serde(default)]
+    pub pins: Vec<SheetPinArgs>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetPinsArgs {
+    pub sheet: String,
+    #[serde(default)]
+    pub add: Vec<SheetPinArgs>,
+    /// Names of pins to remove.
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetSyncArgs {
+    pub sheet: String,
+    /// Also remove pins that have no hierarchical label of their name inside.
+    #[serde(default)]
+    pub remove_unmatched: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetMoveArgs {
+    pub sheet: String,
+    #[serde(default)]
+    pub x_mm: Option<f64>,
+    #[serde(default)]
+    pub y_mm: Option<f64>,
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    #[serde(default)]
+    pub height_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetRenameArgs {
+    pub sheet: String,
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetRemoveArgs {
+    pub sheet: String,
+    /// Delete its file too (refused while another sheet uses it).
+    #[serde(default)]
+    pub delete_file: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetConnectArgs {
+    pub sheet: String,
+    /// The sheet pin's name.
+    pub pin: String,
+    /// A part pin on the parent sheet, `R1.2`; its net is joined to the pin with labels.
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetPlanArgs {
+    pub session_id: String,
+    /// The parent sheet the sheet symbols are on (see sch_hierarchy); default the root.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    #[serde(default)]
+    pub add: Vec<SheetAddArgs>,
+    #[serde(default)]
+    pub pins: Vec<SheetPinsArgs>,
+    /// Pins made from the hierarchical labels inside each named sheet.
+    #[serde(default)]
+    pub sync: Vec<SheetSyncArgs>,
+    #[serde(default, rename = "move")]
+    pub moves: Vec<SheetMoveArgs>,
+    #[serde(default)]
+    pub rename: Vec<SheetRenameArgs>,
+    #[serde(default)]
+    pub remove: Vec<SheetRemoveArgs>,
+    #[serde(default)]
+    pub connect: Vec<SheetConnectArgs>,
 }
 
 /// A session and, in a hierarchical design, one sheet of it (Phase 17).
@@ -1693,6 +1829,74 @@ in mm (after the symbol's rotation and mirroring). Wires must end exactly on the
     }
 
     #[tool(
+        name = "sch_sheet_plan",
+        description = "Plan changes to sub-sheets on one sheet (the root unless `sheet` names another): add a \
+sheet symbol (a new file, or another instance of a file in use, which then gets its own references), with \
+pins; add or remove pins; sync a sheet's pins from the hierarchical labels inside it (sync); move or resize \
+a sheet (pins follow); rename; remove (delete_file also deletes an unshared file); and connect a sheet pin to \
+a part pin's net on the parent with labels (connect). Sizes grow to fit the pins, which sit on a 2.54 mm \
+pitch. Adding a sheet in a headless session saves and reloads the document (KiCad needs that to load the new \
+sheet); in the editor it is refused. Every sheet and net is read back after sch_apply_plan. Returns a plan_id."
+    )]
+    pub async fn sch_sheet_plan(&self, Parameters(args): Parameters<SheetPlanArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let plan = async {
+            let request = sheet_request(&args)?;
+            let tree = session.hierarchy().await?;
+            let parent = match args.sheet.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(s) => tree.resolve(s)?.clone(),
+                None => tree.root.clone(),
+            };
+            let parent_sheet = if parent.is_root() { None } else { Some(&parent) };
+            let design = session.design_on(parent_sheet).await?;
+            let mut children = BTreeMap::new();
+            for i in tree
+                .instances()
+                .into_iter()
+                .filter(|i| i.path.starts_with(&parent.path) && i.path != parent.path)
+            {
+                children.insert(i.path.clone(), session.design_on(Some(i)).await?);
+            }
+            let nets = session.netlist().await?;
+            let library = session
+                .library_symbols(&kicad_domain::design_library_ids(&design))
+                .await?;
+            let mut pin_points = BTreeMap::new();
+            for s in &design.symbols {
+                let Some(def) = kicad_domain::LibraryId::parse(&s.library_id)
+                    .ok()
+                    .and_then(|id| library.get(&id))
+                else {
+                    continue;
+                };
+                for p in def.pins.iter().filter(|p| p.unit == 0 || p.unit == s.unit) {
+                    if let Some(local) = s.orientation.apply(p.local) {
+                        pin_points.insert(
+                            format!("{}.{}", s.reference, p.number),
+                            (s.position + local, p.outward.transformed(s.orientation)),
+                        );
+                    }
+                }
+            }
+            let input = kicad_domain::sheet_edit::SheetPlanInput {
+                tree: &tree,
+                parent: &parent,
+                design: &design,
+                children: &children,
+                nets: &nets,
+                pin_points: &pin_points,
+            };
+            Ok::<_, ToolError>(kicad_domain::sheet_edit::plan_sheets(&input, &request))
+        }
+        .await;
+        self.store_and_reply(&cid, &session, plan).await
+    }
+
+    #[tool(
         name = "sch_hierarchy",
         description = "The sheets of a hierarchical schematic: every sheet instance with its path by names \
 (`/CH1/`, which the `sheet` argument of other tools takes), file, page, and depth, and the files used by \
@@ -3128,6 +3332,79 @@ fn arrange_edits(args: &ArrangeArgs) -> Result<Vec<kicad_domain::PartEdit>, Tool
             })
         })
         .collect()
+}
+
+fn sheet_request(args: &SheetPlanArgs) -> Result<kicad_domain::sheet_edit::SheetRequest, ToolError> {
+    use kicad_domain::sheet_edit as se;
+    let size = |w: Option<f64>, h: Option<f64>| -> Result<Option<kicad_domain::Point>, ToolError> {
+        match (w, h) {
+            (None, None) => Ok(None),
+            (w, h) => Ok(Some(mm_point(w.unwrap_or(25.4), h.unwrap_or(12.7))?)),
+        }
+    };
+    let pins = |p: &[SheetPinArgs]| {
+        p.iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.side.map(Into::into),
+                    p.shape.map(Into::into).unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut r = se::SheetRequest::default();
+    for a in &args.add {
+        r.add.push(se::AddSheet {
+            name: a.name.clone(),
+            file: a.file.clone(),
+            position: mm_point(a.x_mm, a.y_mm)?,
+            size: size(a.width_mm, a.height_mm)?,
+            pins: pins(&a.pins),
+        });
+    }
+    for p in &args.pins {
+        r.pins.push(se::PinRequest {
+            sheet: p.sheet.clone(),
+            add: pins(&p.add),
+            remove: p.remove.clone(),
+        });
+    }
+    for s in &args.sync {
+        r.sync.push(se::SyncRequest {
+            sheet: s.sheet.clone(),
+            remove_unmatched: s.remove_unmatched,
+        });
+    }
+    for m in &args.moves {
+        let to = match (m.x_mm, m.y_mm) {
+            (Some(x), Some(y)) => Some(mm_point(x, y)?),
+            (None, None) => None,
+            _ => {
+                return Err(ToolError::new(
+                    ErrorCode::InvalidArgument,
+                    "move: give both x_mm and y_mm, or neither",
+                ))
+            }
+        };
+        r.moves.push(se::MoveRequest {
+            sheet: m.sheet.clone(),
+            to,
+            size: size(m.width_mm, m.height_mm)?,
+        });
+    }
+    r.rename = args.rename.iter().map(|x| (x.sheet.clone(), x.to.clone())).collect();
+    r.remove = args.remove.iter().map(|x| (x.sheet.clone(), x.delete_file)).collect();
+    r.connect = args
+        .connect
+        .iter()
+        .map(|c| se::ConnectRequest {
+            sheet: c.sheet.clone(),
+            pin: c.pin.clone(),
+            to: c.to.clone(),
+        })
+        .collect();
+    Ok(r)
 }
 
 fn label_edits(args: &LabelPlanArgs) -> Result<kicad_domain::LabelEdits, ToolError> {

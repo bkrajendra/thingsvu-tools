@@ -159,7 +159,13 @@ pub fn file_for(name: &str) -> String {
     let mut s: String = name
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     while s.contains("__") {
         s = s.replace("__", "_");
@@ -273,7 +279,12 @@ pub fn check_sheets(edits: &[SheetEdit], design: &SchematicDesign) -> Vec<String
                     problems.push(format!("sheet '{sheet}' still has the pin {name}"));
                 }
             }
-            SheetEdit::Move { sheet_id, sheet, to, size } => match design.sheets.iter().find(|s| s.id.eq_ignore_ascii_case(sheet_id)) {
+            SheetEdit::Move {
+                sheet_id,
+                sheet,
+                to,
+                size,
+            } => match design.sheets.iter().find(|s| s.id.eq_ignore_ascii_case(sheet_id)) {
                 Some(s) if s.position != *to || size.is_some_and(|z| z != s.size) => {
                     problems.push(format!("sheet '{sheet}' is at {:?} size {:?}", s.position, s.size))
                 }
@@ -336,7 +347,10 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
 
     for add in &request.add {
         if add.name.trim().is_empty() || add.name.contains('/') {
-            findings.push(error("SHEET_BAD_NAME", format!("'{}' cannot name a sheet (empty, or has a /)", add.name)));
+            findings.push(error(
+                "SHEET_BAD_NAME",
+                format!("'{}' cannot name a sheet (empty, or has a /)", add.name),
+            ));
             continue;
         }
         if !names.insert(add.name.clone()) {
@@ -348,11 +362,17 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
         }
         let file = add.file.clone().unwrap_or_else(|| file_for(&add.name));
         if !file.ends_with(".kicad_sch") || file.contains("..") {
-            findings.push(error("SHEET_BAD_FILE", format!("'{file}' is not a schematic file in the project")));
+            findings.push(error(
+                "SHEET_BAD_FILE",
+                format!("'{file}' is not a schematic file in the project"),
+            ));
             continue;
         }
         if file.eq_ignore_ascii_case(&input.tree.root.file) {
-            findings.push(error("SHEET_IS_ROOT", "a sheet cannot use the root schematic file".into()));
+            findings.push(error(
+                "SHEET_IS_ROOT",
+                "a sheet cannot use the root schematic file".into(),
+            ));
             continue;
         }
         let new_file = !files_in_use.contains(&file.to_ascii_lowercase());
@@ -369,7 +389,10 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             up = input.tree.parent_of(i);
         }
         let at = add.position.snap(GRID);
-        let size = add.size.unwrap_or(Point::new(Nm(25_400_000), Nm(12_700_000))).snap(GRID);
+        let size = add
+            .size
+            .unwrap_or(Point::new(Nm(25_400_000), Nm(12_700_000)))
+            .snap(GRID);
         let (pins, size) = place_pins(at, size, &[], &add.pins);
         if !new_file {
             findings.push(warn(
@@ -380,7 +403,9 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
                 ),
             ));
         }
-        let page = (input.tree.instances().len() + 1 + edits.iter().filter(|e| matches!(e, SheetEdit::Add { .. })).count()).to_string();
+        let page =
+            (input.tree.instances().len() + 1 + edits.iter().filter(|e| matches!(e, SheetEdit::Add { .. })).count())
+                .to_string();
         edits.push(SheetEdit::Add {
             name: add.name.clone(),
             file,
@@ -395,12 +420,21 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
     let mut pin_adds: BTreeMap<String, Vec<(String, Option<SheetSide>, LabelShape)>> = BTreeMap::new();
     let mut pin_removes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for p in &request.pins {
-        pin_adds.entry(p.sheet.clone()).or_default().extend(p.add.iter().cloned());
-        pin_removes.entry(p.sheet.clone()).or_default().extend(p.remove.iter().cloned());
+        pin_adds
+            .entry(p.sheet.clone())
+            .or_default()
+            .extend(p.add.iter().cloned());
+        pin_removes
+            .entry(p.sheet.clone())
+            .or_default()
+            .extend(p.remove.iter().cloned());
     }
     for sync in &request.sync {
         let Some(s) = find(&sync.sheet) else {
-            findings.push(error("SHEET_NOT_FOUND", format!("there is no sheet '{}' on this sheet", sync.sheet)));
+            findings.push(error(
+                "SHEET_NOT_FOUND",
+                format!("there is no sheet '{}' on this sheet", sync.sheet),
+            ));
             continue;
         };
         let labels = labels_in(s);
@@ -412,20 +446,28 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             .collect();
         if sync.remove_unmatched {
             let label_names: BTreeSet<&str> = labels.iter().map(|(l, _)| l.as_str()).collect();
-            pin_removes
-                .entry(s.name.clone())
-                .or_default()
-                .extend(s.pins.iter().filter(|p| !label_names.contains(p.name.as_str())).map(|p| p.name.clone()));
+            pin_removes.entry(s.name.clone()).or_default().extend(
+                s.pins
+                    .iter()
+                    .filter(|p| !label_names.contains(p.name.as_str()))
+                    .map(|p| p.name.clone()),
+            );
         }
         if missing.is_empty() && !sync.remove_unmatched {
-            findings.push(warn("SHEET_PINS_IN_SYNC", format!("sheet '{}' already has a pin for every label", s.name)));
+            findings.push(warn(
+                "SHEET_PINS_IN_SYNC",
+                format!("sheet '{}' already has a pin for every label", s.name),
+            ));
         }
         pin_adds.entry(s.name.clone()).or_default().extend(missing);
     }
     let sheet_names: BTreeSet<String> = pin_adds.keys().chain(pin_removes.keys()).cloned().collect();
     for name in sheet_names {
         let Some(s) = find(&name) else {
-            findings.push(error("SHEET_NOT_FOUND", format!("there is no sheet '{name}' on this sheet")));
+            findings.push(error(
+                "SHEET_NOT_FOUND",
+                format!("there is no sheet '{name}' on this sheet"),
+            ));
             continue;
         };
         let removes = pin_removes.get(&name).cloned().unwrap_or_default();
@@ -446,7 +488,10 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
         let mut wanted = Vec::new();
         for a in adds {
             if !seen.insert(a.0.clone()) {
-                findings.push(error("SHEET_PIN_TAKEN", format!("sheet '{name}' already has a pin {}", a.0)));
+                findings.push(error(
+                    "SHEET_PIN_TAKEN",
+                    format!("sheet '{name}' already has a pin {}", a.0),
+                ));
                 continue;
             }
             wanted.push(a);
@@ -465,7 +510,11 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             });
             findings.push(warn(
                 "SHEET_GROWN",
-                format!("sheet '{name}' grows to {:.2} x {:.2} mm to fit its pins", size.x.to_mm(), size.y.to_mm()),
+                format!(
+                    "sheet '{name}' grows to {:.2} x {:.2} mm to fit its pins",
+                    size.x.to_mm(),
+                    size.y.to_mm()
+                ),
             ));
         }
         for pin in pins {
@@ -479,7 +528,10 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
 
     for m in &request.moves {
         let Some(s) = find(&m.sheet) else {
-            findings.push(error("SHEET_NOT_FOUND", format!("there is no sheet '{}' on this sheet", m.sheet)));
+            findings.push(error(
+                "SHEET_NOT_FOUND",
+                format!("there is no sheet '{}' on this sheet", m.sheet),
+            ));
             continue;
         };
         let to = m.to.map(|p| p.snap(GRID)).unwrap_or(s.position);
@@ -501,7 +553,12 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             if size.x < need.x || size.y < need.y {
                 findings.push(error(
                     "SHEET_TOO_SMALL",
-                    format!("sheet '{}' needs at least {:.2} x {:.2} mm for its pins", s.name, need.x.to_mm(), need.y.to_mm()),
+                    format!(
+                        "sheet '{}' needs at least {:.2} x {:.2} mm for its pins",
+                        s.name,
+                        need.x.to_mm(),
+                        need.y.to_mm()
+                    ),
                 ));
                 continue;
             }
@@ -515,16 +572,25 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
     }
     for (from, to) in &request.rename {
         let Some(s) = find(from) else {
-            findings.push(error("SHEET_NOT_FOUND", format!("there is no sheet '{from}' on this sheet")));
+            findings.push(error(
+                "SHEET_NOT_FOUND",
+                format!("there is no sheet '{from}' on this sheet"),
+            ));
             continue;
         };
         if to.trim().is_empty() || to.contains('/') || !names.insert(to.clone()) {
-            findings.push(error("SHEET_NAME_TAKEN", format!("'{to}' cannot name the sheet (empty, has a /, or taken)")));
+            findings.push(error(
+                "SHEET_NAME_TAKEN",
+                format!("'{to}' cannot name the sheet (empty, has a /, or taken)"),
+            ));
             continue;
         }
         findings.push(warn(
             "SHEET_RENAMED",
-            format!("the sheet's path changes from {}{from}/ to {}{to}/, and so do the names of its local nets", input.parent.path, input.parent.path),
+            format!(
+                "the sheet's path changes from {}{from}/ to {}{to}/, and so do the names of its local nets",
+                input.parent.path, input.parent.path
+            ),
         ));
         edits.push(SheetEdit::Rename {
             sheet_id: s.id.clone(),
@@ -534,7 +600,10 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
     }
     for (name, delete_file) in &request.remove {
         let Some(s) = find(name) else {
-            findings.push(error("SHEET_NOT_FOUND", format!("there is no sheet '{name}' on this sheet")));
+            findings.push(error(
+                "SHEET_NOT_FOUND",
+                format!("there is no sheet '{name}' on this sheet"),
+            ));
             continue;
         };
         let users = input.tree.instances_of(&s.file).len();
@@ -553,7 +622,11 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             "SHEET_REMOVED",
             format!(
                 "sheet '{name}' and its {parts} part(s) leave the design{}",
-                if *delete_file { "; its file is deleted" } else { "; its file stays in the folder" }
+                if *delete_file {
+                    "; its file is deleted"
+                } else {
+                    "; its file stays in the folder"
+                }
             ),
         ));
         edits.push(SheetEdit::Remove {
@@ -580,7 +653,12 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             _ => None,
         })
         .collect();
-    if !removed_sheets.is_empty() || !removed_pins.is_empty() || edits.iter().any(|e| matches!(e, SheetEdit::Rename { .. } | SheetEdit::AddPin { .. })) {
+    if !removed_sheets.is_empty()
+        || !removed_pins.is_empty()
+        || edits
+            .iter()
+            .any(|e| matches!(e, SheetEdit::Rename { .. } | SheetEdit::AddPin { .. }))
+    {
         // Pins of removed sheets leave; nets that ran through a removed or added pin, or a
         // renamed sheet, may split or take other names, so only their parts outside are checked.
         let mut gone: BTreeSet<String> = BTreeSet::new();
@@ -594,7 +672,8 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             }
         }
         plan.expected_nets.retain_mut(|e| {
-            e.pins.retain(|p| !gone.contains(p.split('.').next().unwrap_or_default()));
+            e.pins
+                .retain(|p| !gone.contains(p.split('.').next().unwrap_or_default()));
             e.name_open = true;
             !e.pins.is_empty()
         });
@@ -613,8 +692,12 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
         let pin = edits
             .iter()
             .find_map(|e| match e {
-                SheetEdit::Add { name, pins, .. } if *name == c.sheet => pins.iter().find(|p| p.name == c.pin).map(|p| (p.position, p.side)),
-                SheetEdit::AddPin { sheet, pin, .. } if *sheet == c.sheet && pin.name == c.pin => Some((pin.position, pin.side)),
+                SheetEdit::Add { name, pins, .. } if *name == c.sheet => {
+                    pins.iter().find(|p| p.name == c.pin).map(|p| (p.position, p.side))
+                }
+                SheetEdit::AddPin { sheet, pin, .. } if *sheet == c.sheet && pin.name == c.pin => {
+                    Some((pin.position, pin.side))
+                }
                 _ => None,
             })
             .or_else(|| {
@@ -623,18 +706,26 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
                     .map(|p| (p.position, p.side))
             });
         let Some((pin_at, side)) = pin else {
-            findings.push(error("SHEET_PIN_NOT_FOUND", format!("sheet '{}' has no pin {}", c.sheet, c.pin)));
+            findings.push(error(
+                "SHEET_PIN_NOT_FOUND",
+                format!("sheet '{}' has no pin {}", c.sheet, c.pin),
+            ));
             continue;
         };
         let Some(&(part_at, part_dir)) = input.pin_points.get(&c.to) else {
-            findings.push(error("CONNECT_UNKNOWN_PIN", format!("there is no pin {} on this sheet", c.to)));
+            findings.push(error(
+                "CONNECT_UNKNOWN_PIN",
+                format!("there is no pin {} on this sheet", c.to),
+            ));
             continue;
         };
         let net = input
             .nets
             .iter()
             .find(|n| n.pins.iter().any(|p| format!("{}.{}", p.reference, p.pin) == c.to));
-        let named = net.map(|n| n.name.clone()).filter(|n| !n.starts_with("Net-(") && !n.starts_with("unconnected-"));
+        let named = net
+            .map(|n| n.name.clone())
+            .filter(|n| !n.starts_with("Net-(") && !n.starts_with("unconnected-"));
         let own = crate::hierarchy::normal_path(&input.parent.path);
         let text = match &named {
             Some(n) if n.starts_with(&own) => n[own.len()..].to_owned(),
@@ -649,10 +740,17 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
             None => c.pin.clone(),
         };
         if named.is_none() {
-            if input.nets.iter().any(|n| n.name.trim_start_matches(&own[..]).trim_start_matches('/') == text) {
+            if input
+                .nets
+                .iter()
+                .any(|n| n.name.trim_start_matches(&own[..]).trim_start_matches('/') == text)
+            {
                 findings.push(error(
                     "CONNECT_NAME_TAKEN",
-                    format!("a net on this sheet is already called {text}; name {}'s net first (sch_label_plan)", c.to),
+                    format!(
+                        "a net on this sheet is already called {text}; name {}'s net first (sch_label_plan)",
+                        c.to
+                    ),
                 ));
                 continue;
             }
@@ -686,7 +784,11 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
                 .and_then(child_of)
                 .and_then(|ci| input.children.get(&ci.path))
                 .is_some_and(|d| d.hier_labels.iter().any(|l| l.text == c.pin));
-            for e in plan.expected_nets.iter_mut().filter(|e| e.pins.iter().any(|p| key.contains(p))) {
+            for e in plan
+                .expected_nets
+                .iter_mut()
+                .filter(|e| e.pins.iter().any(|p| key.contains(p)))
+            {
                 e.name_open = true;
                 e.at_least = joins;
             }
@@ -709,11 +811,11 @@ pub fn plan_sheets(input: &SheetPlanInput, request: &SheetRequest) -> OperationP
                             .collect()
                     })
                     .unwrap_or_default();
-                for e in plan
-                    .expected_nets
-                    .iter_mut()
-                    .filter(|e| e.pins.iter().all(|p| sub.contains(p.split('.').next().unwrap_or_default())))
-                {
+                for e in plan.expected_nets.iter_mut().filter(|e| {
+                    e.pins
+                        .iter()
+                        .all(|p| sub.contains(p.split('.').next().unwrap_or_default()))
+                }) {
                     e.at_least = true;
                     e.name_open = true;
                 }

@@ -180,6 +180,7 @@ async fn lists_tools_and_returns_envelopes() {
             "sch_save",
             "sch_set_field",
             "sch_set_fields_plan",
+            "sch_sheet_plan",
             "sch_tidy_plan",
             "session_close",
             "session_list_documents",
@@ -7305,6 +7306,154 @@ async fn live_labels_in_a_shared_sheet() {
             .unwrap_or_default();
         assert!(codes.iter().any(|c| c == "HIER_LABEL_ON_ROOT"), "{plan}");
         assert_eq!(plan["result"]["can_apply"], false, "{plan}");
+        if provider == "headless" {
+            mcp.call("sch_save", json!({ "session_id": id })).await;
+        }
+        mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+            .await;
+    }
+}
+
+/// Phase 17.4: sheet symbols planned and applied on the multichannel demo, headless and file.
+#[tokio::test]
+async fn live_sheet_plans() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let Some(dir) = demo_copy("multichannel", "sheets") else {
+        return;
+    };
+    let root = dir.join("multichannel_mixer.kicad_sch");
+    let mut mcp = Mcp::start().await;
+    for provider in ["headless", "file"] {
+        let opened = mcp
+            .call("session_open", json!({ "schematic_path": root, "provider": provider }))
+            .await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["result"]["session_id"].clone();
+        let tag = if provider == "headless" { "h" } else { "f" };
+        let key = |n: &str| format!("sheets-{provider}-{n}-{}", std::process::id());
+
+        // A new sub-sheet with two pins.
+        let name = format!("Probe_{tag}");
+        let plan = mcp
+            .call(
+                "sch_sheet_plan",
+                json!({ "session_id": id, "add": [{ "name": name, "x_mm": 200, "y_mm": 40,
+                        "pins": [{ "name": "IN", "shape": "input" }, { "name": "OUT", "shape": "output" }] }] }),
+            )
+            .await;
+        println!("SHEETS {provider} add plan {}", plan["result"]["findings"]);
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("add")).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let h = mcp.call("sch_hierarchy", json!({ "session_id": id })).await;
+        let path = format!("/{name}/");
+        assert!(
+            h["result"]["sheets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["path"] == path),
+            "{h}"
+        );
+        assert!(dir.join(format!("probe_{tag}.kicad_sch")).is_file());
+        assert!(
+            h["result"]["findings"].to_string().contains("SHEET_PIN_UNMATCHED"),
+            "{h}"
+        );
+
+        // A hierarchical label inside CH1, then CH1's pins synced and the new pin connected.
+        let layout = mcp
+            .call("sch_describe_layout", json!({ "session_id": id, "sheet": "/CH1/" }))
+            .await;
+        let mut free = None;
+        'parts: for part in layout["result"]["parts"].as_array().unwrap() {
+            for pin in part["pins"].as_array().unwrap() {
+                if pin["net"].as_str().is_some_and(|n| n.starts_with("Net-(")) {
+                    free = Some(format!(
+                        "{}.{}",
+                        part["reference"].as_str().unwrap(),
+                        pin["number"].as_str().unwrap()
+                    ));
+                    break 'parts;
+                }
+            }
+        }
+        let port = format!("GAIN_{tag}");
+        let plan = mcp
+            .call(
+                "sch_label_plan",
+                json!({ "session_id": id, "sheet": "/CH1/", "add": [{ "text": port, "pin": free.unwrap(), "kind": "hierarchical", "shape": "input" }] }),
+            )
+            .await;
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("label")).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let root_layout = mcp.call("sch_describe_layout", json!({ "session_id": id })).await;
+        let mut target = None;
+        'root: for part in root_layout["result"]["parts"].as_array().unwrap() {
+            for pin in part["pins"].as_array().unwrap() {
+                if pin["net"].as_str().is_some_and(|n| n.starts_with("Net-(")) {
+                    target = Some(format!(
+                        "{}.{}",
+                        part["reference"].as_str().unwrap(),
+                        pin["number"].as_str().unwrap()
+                    ));
+                    break 'root;
+                }
+            }
+        }
+        let target = target.unwrap();
+        let plan = mcp
+            .call(
+                "sch_sheet_plan",
+                json!({ "session_id": id, "sync": [{ "sheet": "CH1" }],
+                        "connect": [{ "sheet": "CH1", "pin": port, "to": target }] }),
+            )
+            .await;
+        println!(
+            "SHEETS {provider} sync plan edits {} ops {} findings {}",
+            plan["result"]["sheet_edits"], plan["result"]["operations"], plan["result"]["findings"]
+        );
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("sync")).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let nets = mcp.call("sch_get_netlist", json!({ "session_id": id })).await;
+        let joined =
+            nets["result"]["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| {
+                    n["pins"].as_array().unwrap().iter().any(|p| {
+                        format!("{}.{}", p["reference"].as_str().unwrap(), p["pin"].as_str().unwrap()) == target
+                    })
+                })
+                .unwrap()
+                .clone();
+        println!("SHEETS {provider} joined net {}", joined);
+        assert!(joined["pins"].as_array().unwrap().len() >= 3, "{joined}");
+
+        // Moved, renamed, removed with its file.
+        let plan = mcp
+            .call(
+                "sch_sheet_plan",
+                json!({ "session_id": id, "move": [{ "sheet": name, "x_mm": 210, "y_mm": 60, "width_mm": 30, "height_mm": 15 }],
+                        "rename": [{ "sheet": name, "to": format!("{name}_x") }] }),
+            )
+            .await;
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("move")).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let plan = mcp
+            .call(
+                "sch_sheet_plan",
+                json!({ "session_id": id, "remove": [{ "sheet": format!("{name}_x"), "delete_file": true }] }),
+            )
+            .await;
+        let applied = apply_sch_plan(&mut mcp, &id, &plan, &key("remove")).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        assert!(!dir.join(format!("probe_{tag}.kicad_sch")).exists());
         if provider == "headless" {
             mcp.call("sch_save", json!({ "session_id": id })).await;
         }

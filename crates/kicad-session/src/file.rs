@@ -519,6 +519,242 @@ impl FileSession {
         }
     }
 
+    /// Changes several files of the project at once (Phase 17.4, 17.7): `changes` maps each path to
+    /// its new text (a new file too) or to `None` (deleted). The whole project is copied to a
+    /// staging folder with the changes in place, `kicad-cli` reads its netlist, the plan's nets
+    /// and `check` are verified there, and only then is every file replaced (each kept as a backup)
+    /// or deleted. Nothing is written when anything fails.
+    async fn commit_files(
+        &self,
+        plan: &OperationPlan,
+        changes: &BTreeMap<PathBuf, Option<String>>,
+        check: impl Fn(&kicad_sexpr::hierarchy::ProjectSheets) -> Vec<String>,
+    ) -> Result<(Vec<crate::mutate::NetCheck>, Vec<String>, Option<String>), ToolError> {
+        let root_dir = self.document_path.parent().unwrap_or(Path::new(".")).to_owned();
+        let before = self.sheets()?;
+        let originals: BTreeMap<PathBuf, Option<Vec<u8>>> =
+            changes.keys().map(|p| (p.clone(), std::fs::read(p).ok())).collect();
+        for p in changes.keys() {
+            if lock_file(p).is_some_and(|l| l.exists()) {
+                return Err(ToolError::new(
+                    ErrorCode::DocumentOpenElsewhere,
+                    format!(
+                        "{} is open in a KiCad editor (lock file present); close it there first",
+                        p.display()
+                    ),
+                ));
+            }
+        }
+        let stage = root_dir.join(format!(
+            ".thingsvu-stage-{}-{}",
+            self.id,
+            self.scratch_counter.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staged = async {
+            let mut paths: BTreeSet<PathBuf> = before.files.values().map(|(p, _)| p.clone()).collect();
+            paths.extend(changes.keys().cloned());
+            for path in &paths {
+                let rel = path.strip_prefix(&root_dir).unwrap_or(path.as_path());
+                let to = stage.join(rel);
+                std::fs::create_dir_all(to.parent().unwrap_or(&stage)).map_err(|e| io_error("create", &stage, e))?;
+                match changes.get(path) {
+                    Some(Some(text)) => write_synced(&to, text.as_bytes()).map_err(|e| io_error("write", &to, e))?,
+                    Some(None) => {}
+                    None => {
+                        std::fs::copy(path, &to).map_err(|e| io_error("copy", path, e))?;
+                    }
+                }
+            }
+            for extra in [
+                self.document_path.with_extension("kicad_pro"),
+                root_dir.join("sym-lib-table"),
+            ] {
+                if extra.is_file() {
+                    let _ = std::fs::copy(&extra, stage.join(extra.file_name().unwrap_or_default()));
+                }
+            }
+            let staged_root = stage.join(self.document_path.file_name().unwrap_or_default());
+            let staged_sheets = kicad_sexpr::hierarchy::load(&staged_root)
+                .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
+            let mut symbols = Vec::new();
+            for i in staged_sheets.tree.instances() {
+                if let Some((_, d)) = staged_sheets.files.get(&i.file) {
+                    symbols.extend(instance_symbols(d, Some(i)));
+                }
+            }
+            let nets = self.netlist_of(&staged_root, &symbols).await?;
+            Ok::<_, ToolError>((verify_nets(plan, &nets, true), check(&staged_sheets)))
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&stage);
+        let (verification, problems) = staged.map_err(|e| e.with_mutation_state(MutationState::NotApplied))?;
+        if let Some(bad) = verification.iter().find(|c| !c.ok) {
+            return Err(ToolError::new(
+                ErrorCode::KicadError,
+                format!(
+                    "the changed project's connectivity differs from the plan (net {} expected {:?}, found {:?}); \
+                     nothing was changed",
+                    bad.net, bad.expected, bad.actual
+                ),
+            )
+            .with_mutation_state(MutationState::NotApplied));
+        }
+        if !problems.is_empty() {
+            return Err(ToolError::new(
+                ErrorCode::KicadError,
+                format!(
+                    "the changed sheets differ from the plan ({}); nothing was changed",
+                    problems.join("; ")
+                ),
+            )
+            .with_mutation_state(MutationState::NotApplied));
+        }
+        for (p, old) in &originals {
+            if std::fs::read(p).ok() != *old {
+                return Err(ToolError::new(
+                    ErrorCode::FileChangedOnDisk,
+                    format!(
+                        "{} changed while the change was being verified; nothing was written, try again",
+                        p.display()
+                    ),
+                )
+                .with_mutation_state(MutationState::NotApplied));
+            }
+        }
+        let backups = self.runtime_dir.join(&self.id).join("backups");
+        let _ = std::fs::create_dir_all(&backups);
+        let mut backup_paths = Vec::new();
+        for (p, old) in &originals {
+            if let Some(bytes) = old {
+                let name = format!(
+                    "{}-{}.kicad_sch",
+                    p.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    fingerprint_of(bytes)
+                );
+                if std::fs::write(backups.join(&name), bytes).is_ok() {
+                    backup_paths.push(backups.join(name).display().to_string());
+                }
+            }
+        }
+        for (p, text) in changes {
+            match text {
+                Some(text) => {
+                    let candidate = p.with_file_name(format!(
+                        ".thingsvu-{}-{}.kicad_sch",
+                        self.id,
+                        fingerprint_of(text.as_bytes())
+                    ));
+                    write_synced(&candidate, text.as_bytes()).map_err(|e| io_error("write", &candidate, e))?;
+                    if let Err(e) = std::fs::rename(&candidate, p) {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(io_error("replace", p, e).with_mutation_state(MutationState::Unknown));
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        Ok((verification, vec![], backup_paths.first().cloned()))
+    }
+
+    /// Applies sheet edits (Phase 17.4) to the plan's sheet file, with the labels that connect
+    /// pins, new files written, and removed files deleted, all checked together.
+    async fn apply_sheet_edits_file(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
+        use kicad_domain::sheet_edit::SheetEdit;
+        let sheets = self.sheets()?;
+        let root_dir = self.document_path.parent().unwrap_or(Path::new(".")).to_owned();
+        let (path, doc, instance) = match plan.target_sheet.as_ref().filter(|t| !t.is_root()) {
+            Some(t) => {
+                let (p, d) = sheets.files.get(&t.file).ok_or_else(|| {
+                    ToolError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{} is not a sheet of this project", t.file),
+                    )
+                })?;
+                (
+                    p.clone(),
+                    Document::parse(d.text().to_owned()).map_err(doc_error)?,
+                    t.uuid_path(),
+                )
+            }
+            None => {
+                let d = self.read()?;
+                let i = kicad_domain::hierarchy::uuid_path(&[d.uuid().to_owned()]);
+                (self.document_path.clone(), d, i)
+            }
+        };
+        let stem = self
+            .document_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project = doc.project_name().map(str::to_owned).unwrap_or_else(|| stem.clone());
+        let mut text = kicad_sexpr::apply_sheet_edits(&doc, &plan.sheet_edits, &project, &instance)
+            .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot write the sheet edits: {e}")))?;
+        if !plan.operations.is_empty() {
+            let doc = Document::parse(text.clone()).map_err(doc_error)?;
+            let rest = OperationPlan {
+                sheet_edits: vec![],
+                ..plan.clone()
+            };
+            text = add_plan(&doc, &rest, &BTreeMap::new(), &project)
+                .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot add the labels: {e}")))?;
+        }
+        let mut changes: BTreeMap<PathBuf, Option<String>> = BTreeMap::from([(path, Some(text))]);
+        for e in &plan.sheet_edits {
+            match e {
+                SheetEdit::Add {
+                    file, new_file: true, ..
+                } => {
+                    let p = root_dir.join(file);
+                    if !p.exists() {
+                        changes.insert(p, Some(empty_schematic(doc.version(), "10.0")));
+                    }
+                }
+                SheetEdit::Remove {
+                    file,
+                    delete_file: true,
+                    ..
+                } => {
+                    changes.insert(root_dir.join(file), None);
+                }
+                _ => {}
+            }
+        }
+        let target = plan.target_sheet.clone();
+        let edits = plan.sheet_edits.clone();
+        let (verification, _, backup_path) = self
+            .commit_files(plan, &changes, move |staged| {
+                let instance = match &target {
+                    Some(t) if !t.is_root() => staged.tree.instances().into_iter().find(|i| i.ids == t.ids).cloned(),
+                    _ => Some(staged.tree.root.clone()),
+                };
+                match instance.and_then(|i| staged.design(&i)) {
+                    Some(d) => kicad_domain::sheet_edit::check_sheets(&edits, &d),
+                    None => vec!["the sheet the plan is on is not in the changed project".into()],
+                }
+            })
+            .await?;
+        let counts = plan.counts();
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: counts.wires,
+            labels_created: counts.labels,
+            undo_steps: 0,
+            verification,
+            verified: true,
+            backup_path,
+            moved: 0,
+            removed: 0,
+            fields_changed: 0,
+            placements_checked: plan.sheet_edits.len(),
+            placement_problems: vec![],
+        })
+    }
+
     /// Applies a plan to one sub-sheet's file (Phase 17). The whole project is copied to a staging
     /// folder beside it with the changed sheet in place, `kicad-cli` reads the netlist of the
     /// staged root, and only when every expected net is there does the changed file replace the
@@ -859,6 +1095,9 @@ impl FileSession {
                 ErrorCode::StalePlan,
                 "the schematic changed since the plan was made; make a new plan",
             ));
+        }
+        if !plan.sheet_edits.is_empty() {
+            return self.apply_sheet_edits_file(plan).await;
         }
         if let Some(target) = plan.target_sheet.as_ref().filter(|t| !t.is_root()) {
             return self.apply_on_sheet(plan, target).await;
