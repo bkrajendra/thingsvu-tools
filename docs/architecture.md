@@ -335,6 +335,30 @@ flowchart LR
     LIVE -->|"snapshot"| CLI["kicad-cli<br/>render (isometric, zoom),<br/>sch png (cropped),<br/>ipc2581, odb, ipcd356"]
 ```
 
+### Signal integrity and layout checks (Phase 16)
+
+Phase 16 adds numbers the board's geometry and stackup give, each from a closed-form formula that says it is an estimate:
+
+- **The stackup** (`kicad_domain::impedance::Stackup`) comes from `GetBoardStackup` in a live session and from `(setup (stackup …))` in the file (`kicad_sexpr::stackup`). Each copper layer is a microstrip (an outer layer over its nearest copper) or a stripline (between two), and `pcb_impedance` gives impedances, the widths for a target, and net class checks.
+- **Layout checks** (`kicad_domain::layout_checks`) run in `pcb_review` on the pours' fill (now with holes): signals over gaps in the pour next to them, unstitched squares and layer changes with no return via, and tracks too narrow for a given current (IPC-2221, with the stackup's copper).
+- **Differential pairs** (`kicad_domain::diff_pairs`) are measured from the tracks; a pair is routed as two offsets of one centre line, and a meander lengthens the shorter side. Both plans go through the router's clearance check (`routing::plan_routes`) and `pcb_apply_plan`. KiCad's Specctra export has no pair information, so Freerouting routes around pairs drawn this way.
+
+```mermaid
+flowchart LR
+    LIVE["Live board (API)"] -->|"GetBoardStackup"| STACK["Stackup<br/>copper, dielectrics, εr"]
+    FILE[".kicad_pcb<br/>(setup (stackup))"] --> STACK
+    STACK --> IMP["impedance.rs<br/>microstrip, stripline,<br/>coupled pairs"]
+    IMP --> PIMP["pcb_impedance<br/>widths, class checks"]
+    LIVE -->|"zone_fills<br/>(pieces + holes)"| LC["layout_checks.rs<br/>return path, stitching,<br/>current (IPC-2221)"]
+    STACK --> LC
+    LC --> REVIEW["pcb_review"]
+    MODEL["Board model<br/>tracks, vias, pads"] --> DP["diff_pairs.rs<br/>measure, pair paths,<br/>meander"]
+    IMP -->|"delay"| DP
+    DP --> PDP["pcb_diff_pairs"]
+    DP --> PLAN["pcb_diff_pair_plan<br/>pcb_length_match_plan"]
+    PLAN -->|"routing::plan_routes<br/>clearance"| APPLY["pcb_apply_plan<br/>DRC before and after"]
+```
+
 ### Manufacturing outputs (Phase 13)
 
 `pcb_export` and `pcb_fab_package` work on one snapshot of the board (the live board saved as a copy, or the file itself), so the checks, the outputs, and their read-back all see the same board. What the board model leaves out (the `Edge.Cuts` shapes, silkscreen extents, drilled holes, rule areas, footprint attributes, fields, and 3D models, the board thickness) is read from that copy by `kicad-sexpr::fab`. The checks (`kicad-domain::fab`) come first; a failed one stops the export unless the user accepts it, and the acceptance is written to the checks report. The outputs are made by `kicad-cli` into a scratch folder, read back (the Gerber job file for the layer count and outline, `kicad-cli gerber info --strict` for every Gerber and drill file, the drill hits against the board's holes, the placement rows against the parts, the zips reopened) and only then copied into the project. `pcb_mechanical_info` turns the same facts into the neutral `mech-model`, which has no KiCad types, for the enclosure tools to come.

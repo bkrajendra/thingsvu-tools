@@ -367,7 +367,7 @@ How releases are made: [releasing](docs/releasing.md).
 - **Now (also):** manufacturing outputs (Gerbers, drill, BOM and placement files, STEP) with checks before export, and a mechanical summary of the board
 - **Now (also):** editing the board without touching files: ripping up, re-widening, and locking tracks, net classes and design rules, full footprint geometry, reloading a board or schematic that changed on disk, checkpoints you can diff and restore, no-connect flags, power flags, pin swaps, and symbol search, and control over what the autorouter routes and keeps
 - **Now (also):** finishing a board: page size and title block, pad and text edits, footprints updated from the library, board text and a silkscreen tidy measured as KiCad draws it, pour islands and per-pad connections, stitching vias, copper pockets per net, angled 3D renders and cropped schematic renders, IPC-2581, ODB++, and IPC-D-356 exports, and a PCBWay preset; part lookups through the pcbparts MCP
-- **Next (Phase 16, see [docs/workflow-gaps-plan.md](docs/workflow-gaps-plan.md)):** differential pairs, impedance from the stackup, and layout checks (return paths, stitching density, power track width)
+- **Now (also):** signal integrity and layout checks: track and pair widths for an impedance from the stackup, differential pairs measured, routed together, and length-matched with meanders, and review findings for signals over ground gaps, sparse stitching, missing return vias, and tracks too narrow for their current
 - **Also open:** hierarchical schematics
 - **Later:** 3D enclosure design driven from your PCB, so the whole embedded product comes together in one workflow
 
