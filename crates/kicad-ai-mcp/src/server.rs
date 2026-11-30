@@ -858,8 +858,15 @@ pub struct PlanArgs {
     /// (e.g. "Device:R"), "value", optional "reference_preference", "footprint", "fields"}], "nets":
     /// [{"name", "pins": [{"component_id", "pin_number"}]}], optional "no_connects": [{"component_id",
     /// "pin_number"}] (pins left open, each gets a no-connect flag; not in a net) and "power_flags":
-    /// ["+5V"] (nets that get a PWR_FLAG part)}. Coordinates are chosen by the layout.
+    /// ["+5V"] (nets that get a PWR_FLAG part)}. Coordinates are chosen by the layout. A net may have
+    /// "port": {"kind": "hierarchical" | "global", "shape": "input" | "output" | "bidirectional" |
+    /// "tri_state" | "passive"}: it leaves the sheet through a label of that kind.
     pub circuit: serde_json::Value,
+    /// The sheet instance to build the circuit on (see sch_hierarchy); default the root. Make the
+    /// sheet first with sch_sheet_plan; a sheet file used by several instances is refused (build
+    /// it once, then add instances and annotate).
+    #[serde(default)]
+    pub sheet: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1105,6 +1112,52 @@ impl KicadAiServer {
     }
 
     /// Validates, lays out, and stores a plan; returns its client view.
+    /// A circuit plan for one sheet instance (Phase 17.5): new references avoid every sheet's,
+    /// the layout goes below what is on the sheet, ports get their labels, and names their path.
+    async fn make_plan_on(
+        &self,
+        session: &Arc<AnySession>,
+        spec: CircuitSpec,
+        sheet: Option<&str>,
+    ) -> Result<serde_json::Value, ToolError> {
+        let target = self.sheet_of(session, sheet).await?;
+        let tree = session.hierarchy().await?;
+        if !tree.is_hierarchical() && target.is_none() && spec.nets.iter().all(|n| n.port.is_none()) {
+            return self.make_plan(session, spec).await;
+        }
+        if let Some(t) = &target {
+            if tree.instances_of(&t.file).len() > 1 {
+                return Err(ToolError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "{} is used by {} sheets; build the circuit on a sheet used once, then add instances \
+                         (sch_sheet_plan) and annotate (sch_annotate_plan)",
+                        t.file,
+                        tree.instances_of(&t.file).len()
+                    ),
+                ));
+            }
+        }
+        let ids = kicad_domain::library_ids_for(&spec);
+        let library = session.library_symbols(&ids).await?;
+        let mut references = std::collections::BTreeSet::new();
+        for i in tree.instances() {
+            let s = if i.is_root() { None } else { Some(i) };
+            references.extend(session.list_symbols_on(s).await?.into_iter().map(|s| s.reference));
+        }
+        let here = session.list_symbols_on(target.as_ref()).await?;
+        let existing = kicad_domain::plan::ExistingDocument {
+            references,
+            max_y: here
+                .iter()
+                .map(|s| kicad_domain::Nm::from_mm(s.position_mm.y).unwrap_or_default())
+                .max(),
+        };
+        let mut plan = plan_circuit(&spec, &library, &existing);
+        kicad_domain::hierarchy::finish_circuit_plan(&mut plan, &spec, &library, target.as_ref());
+        self.store_plan(session, plan).await
+    }
+
     async fn make_plan(&self, session: &Arc<AnySession>, spec: CircuitSpec) -> Result<serde_json::Value, ToolError> {
         let ids = kicad_domain::library_ids_for(&spec);
         let library = session.library_symbols(&ids).await?;
@@ -2085,7 +2138,7 @@ afterwards, and findings (errors block applying)."
                 )
             }
         };
-        match self.make_plan(&session, spec).await {
+        match self.make_plan_on(&session, spec, args.sheet.as_deref()).await {
             Ok(view) => envelope::ok(&cid, view, live(&session), vec![]),
             Err(e) => envelope::error(&cid, &e),
         }

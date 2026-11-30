@@ -375,6 +375,140 @@ pub struct SheetContext {
     pub ports: BTreeMap<String, BTreeMap<String, Option<BTreeSet<String>>>>,
 }
 
+/// Finishes a circuit plan made for a sheet (Phase 17.5): nets the spec marks as ports get a
+/// hierarchical or global label (the label the layout put on the net becomes it, or one is put on
+/// one of the net's pins), and on a sub-sheet the expected names carry the sheet's path, except
+/// for nets named by power symbols and global labels, and hierarchical ones, which the parent
+/// names.
+pub fn finish_circuit_plan(
+    plan: &mut crate::plan::OperationPlan,
+    spec: &crate::circuit::CircuitSpec,
+    library: &BTreeMap<crate::ids::LibraryId, crate::plan::LibrarySymbol>,
+    target: Option<&SheetInstance>,
+) {
+    use crate::plan::Operation;
+    let ports: BTreeMap<&str, crate::circuit::PortSpec> = spec
+        .nets
+        .iter()
+        .filter_map(|n| Some((n.name.as_str(), n.port?)))
+        .filter(|(_, p)| p.kind != LabelScope::Local)
+        .collect();
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    for op in &mut plan.operations {
+        if let Operation::AddLabel {
+            net,
+            position,
+            direction,
+        } = op
+        {
+            if let Some(p) = ports.get(net.as_str()) {
+                if done.insert(net.clone()) {
+                    *op = Operation::AddPortLabel {
+                        net: net.clone(),
+                        position: *position,
+                        direction: *direction,
+                        scope: p.kind,
+                        shape: p.shape,
+                    };
+                }
+            }
+        }
+    }
+    for (name, p) in &ports {
+        if done.contains(*name) {
+            continue;
+        }
+        let Some(net) = spec.nets.iter().find(|n| n.name == *name) else {
+            continue;
+        };
+        let spot = net.pins.iter().find_map(|pin| {
+            let reference = plan.references.get(&pin.component_id)?;
+            plan.operations.iter().find_map(|op| match op {
+                Operation::PlaceSymbol {
+                    reference: r,
+                    library_id,
+                    position,
+                    orientation,
+                    ..
+                } if r == reference => {
+                    let lp = library
+                        .get(library_id)?
+                        .pins
+                        .iter()
+                        .find(|q| q.number == pin.pin_number)?;
+                    Some((
+                        *position + orientation.apply(lp.local)?,
+                        lp.outward.transformed(*orientation),
+                    ))
+                }
+                _ => None,
+            })
+        });
+        match spot {
+            Some((at, outward)) => plan.operations.push(Operation::AddPortLabel {
+                net: (*name).to_owned(),
+                position: at,
+                direction: outward,
+                scope: p.kind,
+                shape: p.shape,
+            }),
+            None => plan.findings.push(Finding {
+                severity: Severity::Error,
+                code: "PORT_NOT_PLACED",
+                message: format!("the port {name} has no part pin to put its label on"),
+                objects: vec![(*name).to_owned()],
+            }),
+        }
+    }
+    // Nets named everywhere (power symbols, global labels) join the same names on other sheets.
+    let powered: BTreeSet<String> = plan
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            Operation::PlacePowerSymbol { net, .. } => Some(net.clone()),
+            _ => None,
+        })
+        .collect();
+    for e in &mut plan.expected_nets {
+        if powered.contains(&e.name) || ports.get(e.name.as_str()).is_some_and(|p| p.kind == LabelScope::Global) {
+            e.at_least = true;
+        }
+    }
+    let Some(target) = target.filter(|t| !t.is_root()) else {
+        if ports.values().any(|p| p.kind == LabelScope::Hierarchical) {
+            plan.findings.push(Finding {
+                severity: Severity::Error,
+                code: "HIER_LABEL_ON_ROOT",
+                message: "a hierarchical port on the root sheet connects to nothing; plan the circuit on a sub-sheet (sheet), or make it global".into(),
+                objects: vec![],
+            });
+        }
+        return;
+    };
+    for e in &mut plan.expected_nets {
+        if powered.contains(&e.name) || e.name.starts_with("Net-(") {
+            continue;
+        }
+        match ports.get(e.name.as_str()).map(|p| p.kind) {
+            Some(LabelScope::Global) => {}
+            Some(LabelScope::Hierarchical) => {
+                e.name = scoped_net_name(LabelScope::Local, &target.path, &e.name)
+                    .trim_start_matches('/')
+                    .to_owned();
+                e.name_open = true;
+            }
+            _ => {
+                e.name = scoped_net_name(LabelScope::Local, &target.path, &e.name)
+                    .trim_start_matches('/')
+                    .to_owned()
+            }
+        }
+    }
+    let mut t = target.clone();
+    t.children.clear();
+    plan.target_sheet = Some(t);
+}
+
 /// Turns the expected nets of a label plan made on a [`sheet_view`] into KiCad's names and
 /// connections across the hierarchy (Phase 17.3): names back as KiCad gives them; a local label on
 /// a sub-sheet names the net with the sheet's path (`CH1/IN`); in a file several instances use,

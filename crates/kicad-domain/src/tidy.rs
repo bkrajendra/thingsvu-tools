@@ -159,6 +159,7 @@ pub fn tidy_spec(design: &SchematicDesign, nets: &[NetInfo]) -> Result<CircuitSp
             net_specs.push(NetSpec {
                 name: net.name.trim_start_matches('/').to_owned(),
                 pins,
+                port: None,
             });
         }
     }

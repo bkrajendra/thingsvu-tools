@@ -489,6 +489,26 @@ impl Session {
             })
             .await
             .map_err(|e| from_ipc_error(&e, false))?;
+        drop(inner);
+        // KiCad copies only the root sheet, and a copy asked for by sheet path is the root again
+        // (17.4 probe), so the sub-sheets come from their files: a sub-sheet edit not yet saved is
+        // not in the copy.
+        let tree = self.hierarchy().await?;
+        if tree.is_hierarchical() {
+            let from = self.document_path().parent().unwrap_or(Path::new(".")).to_owned();
+            let mut done = std::collections::BTreeSet::new();
+            for i in tree.instances().into_iter().filter(|i| !i.is_root()) {
+                if done.insert(i.file.clone()) {
+                    let to = dir.join(&i.file);
+                    if let Some(parent) = to.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::copy(from.join(&i.file), &to).map_err(|e| {
+                        ToolError::new(ErrorCode::KicadError, format!("cannot copy the sheet {}: {e}", i.file))
+                    })?;
+                }
+            }
+        }
         Ok(target)
     }
 }

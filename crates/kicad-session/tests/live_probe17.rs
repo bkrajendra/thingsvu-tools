@@ -1109,3 +1109,77 @@ async fn editing_inside_sub_sheets() {
         Err(e) => println!("PROBE2 cli netlist ERR {e:?}"),
     }
 }
+
+/// Part 6: does a copy of the document (as ERC takes) include the sub-sheets and their unsaved
+/// changes?
+#[tokio::test]
+async fn save_copy_of_a_hierarchy() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let installs = kicad_cli_runner::discover(&[]).await;
+    let Some(dir) = copy_demo("multichannel", "copy") else {
+        return;
+    };
+    let session = Session::open_headless(
+        &SessionConfig::default(),
+        &installs,
+        OpenTarget::Existing(dir.join("multichannel_mixer.kicad_sch")),
+    )
+    .await
+    .unwrap();
+    let doc = session.document_specifier().clone();
+    let sheets = tree(&session, &doc).await;
+    let ch1 = on_sheet(&doc, &sheets[1].0);
+    let mm = 1_000_000i64;
+    let _: Result<CreateItemsResponse, _> = session
+        .raw_call(&CreateItems {
+            header: Some(ItemHeader {
+                document: Some(ch1),
+                ..Default::default()
+            }),
+            items: vec![Any::from_msg(&GlobalLabel {
+                position: Some(Vector2 {
+                    x_nm: 20 * mm,
+                    y_nm: 20 * mm,
+                }),
+                text: text("UNSAVED_PROBE", 20 * mm, 20 * mm),
+                ..Default::default()
+            })
+            .unwrap()],
+            container: None,
+        })
+        .await;
+    let out = std::env::temp_dir().join(format!("thingsvu-probe17-copyout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let copied = session.save_copy(&out).await;
+    println!("PROBE6 save_copy {copied:?}");
+    {
+        use kicad_ipc::proto::kiapi::common::commands::{SaveCopyOfDocument, SaveOptions};
+        let r = session
+            .raw_client()
+            .await
+            .call_any(&SaveCopyOfDocument {
+                document: Some(on_sheet(&doc, &sheets[1].0)),
+                path: out.join("channel_strip.kicad_sch").display().to_string(),
+                options: Some(SaveOptions {
+                    overwrite: true,
+                    include_project: false,
+                }),
+            })
+            .await;
+        println!("PROBE6 copy of CH1 by sheet path: {:?}", r.map(|_| ()));
+    }
+    for f in std::fs::read_dir(&out).unwrap() {
+        let f = f.unwrap();
+        let t = std::fs::read_to_string(f.path()).unwrap_or_default();
+        println!(
+            "PROBE6 file {:?} {} bytes, has UNSAVED_PROBE {}",
+            f.file_name(),
+            t.len(),
+            t.contains("UNSAVED_PROBE")
+        );
+    }
+}

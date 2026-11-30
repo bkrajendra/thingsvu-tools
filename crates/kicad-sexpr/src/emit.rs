@@ -656,7 +656,13 @@ pub fn add_plan(
     project: &str,
 ) -> Result<String, EmitError> {
     let text = doc.text();
-    let sheet = doc.uuid();
+    // New symbols get an instance record for the plan's sheet instance (Phase 17.5).
+    let instance = plan
+        .target_sheet
+        .as_ref()
+        .filter(|t| !t.is_root())
+        .map(|t| t.uuid_path().trim_start_matches('/').to_owned());
+    let sheet = instance.as_deref().unwrap_or(doc.uuid());
     let def_of = |id: &LibraryId| {
         defs.get(id)
             .or_else(|| doc.embedded(&library_id_text(id)))

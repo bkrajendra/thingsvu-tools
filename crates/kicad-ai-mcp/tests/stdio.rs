@@ -7593,3 +7593,125 @@ async fn live_repeated_sheet_annotated() {
             .await;
     }
 }
+
+/// Phase 17.5: a hierarchical design built with plans: a root with a connector, a power sheet,
+/// and a channel sheet used twice, headless and file.
+#[tokio::test]
+async fn live_hierarchical_design_from_plans() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let r = |id: &str, value: &str| json!({ "id": id, "library_id": "Device:R", "value": value });
+    let pin = |c: &str, p: &str| json!({ "component_id": c, "pin_number": p });
+    for provider in ["headless", "file"] {
+        let dir = std::env::temp_dir().join(format!("thingsvu-mcp-hier-build-{provider}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("mixer.kicad_sch");
+        let mut mcp = Mcp::start().await;
+        let opened = mcp
+            .call(
+                "session_open",
+                json!({ "schematic_path": root, "create": true, "provider": provider }),
+            )
+            .await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["result"]["session_id"].clone();
+        let key = |n: &str| format!("hier-build-{provider}-{n}-{}", std::process::id());
+        let step = |name: &'static str, plan: Value| (name, plan);
+        let mut plans = Vec::new();
+        plans.push(step(
+            "root",
+            json!({ "tool": "sch_plan_changes", "args": { "circuit": { "schema_version": 1, "name": "root",
+                "components": [{ "id": "j1", "library_id": "Connector:Conn_01x03_Pin", "value": "IO" }],
+                "nets": [{ "name": "SIG", "pins": [pin("j1", "1")] }, { "name": "GND", "pins": [pin("j1", "2")] }, { "name": "MIX", "pins": [pin("j1", "3")] }],
+                "power_flags": ["GND"] } } }),
+        ));
+        plans.push(step(
+            "sheets",
+            json!({ "tool": "sch_sheet_plan", "args": { "add": [
+                { "name": "Power", "x_mm": 120, "y_mm": 40 }, { "name": "Channel", "x_mm": 120, "y_mm": 80 }] } }),
+        ));
+        plans.push(step(
+            "power",
+            json!({ "tool": "sch_plan_changes", "args": { "sheet": "Power", "circuit": { "schema_version": 1, "name": "power",
+                "components": [r("r1", "10k"), r("r2", "10k")],
+                "nets": [{ "name": "VBUS", "pins": [pin("r1", "1")], "port": { "kind": "global", "shape": "input" } },
+                         { "name": "VOUT", "pins": [pin("r1", "2"), pin("r2", "1")], "port": { "kind": "hierarchical", "shape": "output" } },
+                         { "name": "GND", "pins": [pin("r2", "2")] }], "power_flags": ["VBUS"] } } }),
+        ));
+        plans.push(step(
+            "channel",
+            json!({ "tool": "sch_plan_changes", "args": { "sheet": "/Channel/", "circuit": { "schema_version": 1, "name": "channel",
+                "components": [r("r1", "1k"), { "id": "c1", "library_id": "Device:C", "value": "100n" }],
+                "nets": [{ "name": "IN", "pins": [pin("r1", "1")], "port": { "kind": "hierarchical", "shape": "input" } },
+                         { "name": "OUT", "pins": [pin("r1", "2"), pin("c1", "1")], "port": { "kind": "hierarchical", "shape": "output" } },
+                         { "name": "GND", "pins": [pin("c1", "2")] }] } } }),
+        ));
+        plans.push(step(
+            "wire",
+            json!({ "tool": "sch_sheet_plan", "args": { "sync": [{ "sheet": "Power" }, { "sheet": "Channel" }],
+                "connect": [{ "sheet": "Channel", "pin": "IN", "to": "J1.1" }, { "sheet": "Channel", "pin": "OUT", "to": "J1.3" }] } }),
+        ));
+        plans.push(step(
+            "copy",
+            json!({ "tool": "sch_sheet_plan", "args": { "add": [{ "name": "Channel2", "file": "channel.kicad_sch", "x_mm": 120, "y_mm": 110,
+                "pins": [{ "name": "IN", "shape": "input" }, { "name": "OUT", "shape": "output" }] }] } }),
+        ));
+        plans.push(step("annotate", json!({ "tool": "sch_annotate_plan", "args": {} })));
+        plans.push(step(
+            "join",
+            json!({ "tool": "sch_sheet_plan", "args": { "connect": [
+                { "sheet": "Power", "pin": "VOUT", "to": "J1.1" }, { "sheet": "Channel2", "pin": "IN", "to": "J1.1" },
+                { "sheet": "Channel2", "pin": "OUT", "to": "J1.3" }] } }),
+        ));
+        for (name, step) in plans {
+            let mut args = step["args"].clone();
+            args["session_id"] = id.clone();
+            let plan = mcp.call(step["tool"].as_str().unwrap(), args).await;
+            println!("BUILD {provider} {name}: findings {}", plan["result"]["findings"]);
+            assert_eq!(plan["result"]["can_apply"], true, "{name}: {plan}");
+            let applied = apply_sch_plan(&mut mcp, &id, &plan, &key(name)).await;
+            assert_eq!(applied["ok"], true, "{name}: {applied}");
+            assert_eq!(applied["result"]["verified"], true, "{name}: {applied}");
+        }
+        let h = mcp.call("sch_hierarchy", json!({ "session_id": id })).await;
+        println!(
+            "BUILD {provider} sheets {} findings {}",
+            h["result"]["sheets"], h["result"]["findings"]
+        );
+        assert_eq!(h["result"]["count"], 4, "{h}");
+        let nets = mcp.call("sch_get_netlist", json!({ "session_id": id })).await;
+        let sig = nets["result"]["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| {
+                n["pins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["reference"] == "J1" && p["pin"] == "1")
+            })
+            .unwrap()
+            .clone();
+        let refs: std::collections::BTreeSet<String> = sig["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| format!("{}.{}", p["reference"].as_str().unwrap(), p["pin"].as_str().unwrap()))
+            .collect();
+        println!("BUILD {provider} J1.1 net {} {refs:?}", sig["name"]);
+        // J1.1, both channels' R.1, and the divider's middle (R1.2 and R2.1 on the power sheet).
+        assert!(refs.len() >= 5, "{refs:?}");
+        let erc = mcp.call("sch_run_erc", json!({ "session_id": id })).await;
+        println!("BUILD {provider} ERC {}", erc["result"]);
+        assert_eq!(erc["result"]["errors"], 0, "{erc}");
+        if provider == "headless" {
+            mcp.call("sch_save", json!({ "session_id": id })).await;
+        }
+        mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+            .await;
+    }
+}

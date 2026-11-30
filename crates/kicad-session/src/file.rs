@@ -681,7 +681,11 @@ impl FileSession {
         let mut changes = BTreeMap::new();
         for (file, list) in by_file {
             let (path, doc) = &sheets.files[&file];
-            let project = doc.project_name().map(str::to_owned).unwrap_or_else(|| stem.clone());
+            let project = doc
+                .project_name()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| stem.clone());
             let root_file = *path == self.document_path;
             let edits: Vec<(String, String, String)> = list
                 .iter()
@@ -756,7 +760,11 @@ impl FileSession {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let project = doc.project_name().map(str::to_owned).unwrap_or_else(|| stem.clone());
+        let project = doc
+            .project_name()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| stem.clone());
         let mut text = kicad_sexpr::apply_sheet_edits(&doc, &plan.sheet_edits, &project, &instance)
             .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot write the sheet edits: {e}")))?;
         if !plan.operations.is_empty() {
@@ -859,7 +867,11 @@ impl FileSession {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let project = doc.project_name().map(str::to_owned).unwrap_or_else(|| stem.clone());
+        let project = doc
+            .project_name()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| stem.clone());
         let new_text = add_plan(doc, plan, &defs, &project).map_err(|e| {
             ToolError::new(
                 ErrorCode::KicadError,
@@ -1442,6 +1454,20 @@ impl FileSession {
             .unwrap_or_else(|| "copy.kicad_sch".into());
         let target = dir.join(name);
         std::fs::copy(&self.document_path, &target).map_err(|e| io_error("copy", &self.document_path, e))?;
+        // Every sheet of a hierarchical design, at the same place relative to the root (Phase 17).
+        if let Ok(sheets) = kicad_sexpr::hierarchy::load(&self.document_path) {
+            let root_dir = self.document_path.parent().unwrap_or(Path::new(".")).to_owned();
+            for (path, _) in sheets.files.values() {
+                if *path == self.document_path {
+                    continue;
+                }
+                let to = dir.join(path.strip_prefix(&root_dir).unwrap_or(path.as_path()));
+                if let Some(parent) = to.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::copy(path, &to).map_err(|e| io_error("copy", path, e))?;
+            }
+        }
         let project = self.document_path.with_extension("kicad_pro");
         if project.is_file() {
             let _ = std::fs::copy(&project, dir.join(project.file_name().unwrap_or_default()));

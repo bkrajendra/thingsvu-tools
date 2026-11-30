@@ -1001,6 +1001,7 @@ pub fn layout(
                         .filter(|p| ids.contains(&p.component_id))
                         .cloned()
                         .collect(),
+                    port: None,
                 })
                 .filter(|net| !net.pins.is_empty())
                 .collect(),

@@ -62,6 +62,20 @@ pub struct PinRef {
 pub struct NetSpec {
     pub name: String,
     pub pins: Vec<PinRef>,
+    /// A net that leaves the sheet (Phase 17.5): a hierarchical label (joins the sheet symbol's
+    /// pin of that name on the parent) or a global label (joins every net of the name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<PortSpec>,
+}
+
+/// How a net leaves its sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortSpec {
+    /// `hierarchical` or `global`.
+    pub kind: crate::hierarchy::LabelScope,
+    #[serde(default)]
+    pub shape: crate::schematic::LabelShape,
 }
 
 impl CircuitSpec {
