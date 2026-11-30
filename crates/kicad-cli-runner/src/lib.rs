@@ -12,6 +12,7 @@ pub mod export;
 pub mod fab;
 pub mod freerouting;
 pub mod install;
+pub mod library;
 pub mod netlist;
 pub mod pcb;
 mod run;

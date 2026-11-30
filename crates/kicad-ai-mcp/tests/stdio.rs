@@ -117,6 +117,9 @@ async fn lists_tools_and_returns_envelopes() {
             "checkpoint_restore",
             "fp_get",
             "fp_search",
+            "lib_apply_plan",
+            "lib_check",
+            "lib_import_plan",
             "parts_lookup",
             "pcb_apply_plan",
             "pcb_autoroute_plan",
@@ -198,6 +201,8 @@ async fn lists_tools_and_returns_envelopes() {
     let named: std::collections::BTreeSet<&str> = mcp
         .instructions
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        // A DRC violation type, not a tool.
+        .filter(|w| *w != "lib_footprint_mismatch")
         .filter(|w| {
             [
                 "pcb_",
@@ -206,6 +211,7 @@ async fn lists_tools_and_returns_envelopes() {
                 "fp_",
                 "bom_",
                 "parts_",
+                "lib_",
                 "checkpoint_",
                 "session_",
             ]
@@ -7800,4 +7806,168 @@ async fn live_hierarchical_design_from_plans() {
         mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
             .await;
     }
+}
+
+/// The synthetic parts of `tests/fixtures/parts`.
+fn part_fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/parts")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// Phase 18: three parts that KiCad's libraries do not have are imported into a new project's
+/// library (a module, a regulator with a placeholder 3D box, a USB-C connector on KiCad's own
+/// footprint and model), checked, placed by a circuit plan, put on a board, rendered, and listed in
+/// the BOM by part number; a footprint missing a pad is refused.
+#[tokio::test]
+async fn live_parts_imported_into_the_project_library() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-libimport-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sch = dir.join("gadget.kicad_sch");
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": sch, "create": true, "provider": "headless" }),
+        )
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    mcp.call("sch_save", json!({ "session_id": id })).await;
+
+    // A broken footprint is refused.
+    let broken = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "session_id": id, "parts": [{ "mpn": "TV-LDO33", "symbol_text": part_fixture("tv-ldo33.kicad_sym"),
+                    "footprint_text": part_fixture("tv-broken.kicad_mod") }] }),
+        )
+        .await;
+    assert_eq!(broken["ok"], true, "{broken}");
+    assert_eq!(broken["result"]["can_apply"], false, "{broken}");
+    assert!(broken.to_string().contains("PIN_WITHOUT_PAD"), "{broken}");
+    let refused = mcp
+        .call(
+            "lib_apply_plan",
+            json!({ "plan_id": broken["result"]["plan_id"], "confirm": true, "idempotency_key": format!("lib-broken-{}", std::process::id()) }),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+
+    let plan = mcp
+        .call(
+            "lib_import_plan",
+            json!({ "session_id": id, "parts": [
+                { "mpn": "TV-LDO33", "symbol_text": part_fixture("tv-ldo33.kicad_sym"), "footprint_text": part_fixture("tv-ldo33.kicad_mod"),
+                  "manufacturer": "Thingsvu Test Parts", "lcsc": "C000001", "description": "3.3 V LDO" },
+                { "mpn": "TV-WIFI-MOD", "symbol_text": part_fixture("tv-wifi-mod.kicad_sym"), "footprint_text": part_fixture("tv-wifi-mod.kicad_mod"),
+                  "manufacturer": "Thingsvu Test Parts" },
+                { "mpn": "TV-USBC-6P", "symbol_text": part_fixture("tv-usbc-6p.kicad_sym"),
+                  "use_footprint": "Connector_USB:USB_C_Receptacle_GCT_USB4125-xx-x_6P_TopMnt_Horizontal" } ] }),
+        )
+        .await;
+    println!("LIB plan {}", plan["result"]);
+    assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+    let parts = plan["result"]["plan"]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["model"]["kind"], "placeholder", "{plan}");
+    assert_eq!(parts[0]["footprint_id"], "thingsvu:SOT95P280X110-5N");
+    assert!(
+        plan.to_string().contains("PAD_WITHOUT_PIN"),
+        "the module's exposed pad: {plan}"
+    );
+    assert_eq!(
+        parts[2]["footprint_id"],
+        "Connector_USB:USB_C_Receptacle_GCT_USB4125-xx-x_6P_TopMnt_Horizontal"
+    );
+    let applied = mcp
+        .call(
+            "lib_apply_plan",
+            json!({ "plan_id": plan["result"]["plan_id"], "confirm": true, "idempotency_key": format!("lib-apply-{}", std::process::id()) }),
+        )
+        .await;
+    println!("LIB applied {}", applied["result"]);
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert!(dir.join("libraries/thingsvu.kicad_sym").is_file());
+    assert!(dir
+        .join("libraries/thingsvu.3dshapes/SOT95P280X110-5N-placeholder.wrl")
+        .is_file());
+    let found = mcp
+        .call("sym_search", json!({ "query": "TV-LDO33", "session_id": id }))
+        .await;
+    assert!(found.to_string().contains("thingsvu:TV-LDO33"), "{found}");
+    let checked = mcp
+        .call(
+            "lib_check",
+            json!({ "symbol": "thingsvu:TV-USBC-6P", "session_id": id }),
+        )
+        .await;
+    assert_eq!(checked["result"]["ok"], true, "{checked}");
+
+    // Placed by a circuit plan in the session that restarted to load the library.
+    let pin = |c: &str, p: &str| json!({ "component_id": c, "pin_number": p });
+    let circuit = json!({ "schema_version": 1, "name": "gadget",
+        "components": [
+            { "id": "j1", "library_id": "thingsvu:TV-USBC-6P", "value": "TV-USBC-6P" },
+            { "id": "u1", "library_id": "thingsvu:TV-LDO33", "value": "TV-LDO33" },
+            { "id": "u2", "library_id": "thingsvu:TV-WIFI-MOD", "value": "TV-WIFI-MOD" } ],
+        "nets": [
+            { "name": "VBUS", "pins": [pin("j1", "A9"), pin("j1", "B9"), pin("u1", "1"), pin("u1", "3")] },
+            { "name": "GND", "pins": [pin("j1", "A12"), pin("j1", "B12"), pin("j1", "SH"), pin("u1", "2"), pin("u2", "9")] },
+            { "name": "+3V3", "pins": [pin("u1", "5"), pin("u2", "1"), pin("u2", "2")] } ],
+        "no_connects": [pin("j1", "A5"), pin("j1", "B5"), pin("u1", "4"), pin("u2", "3"), pin("u2", "4"), pin("u2", "5"), pin("u2", "6"), pin("u2", "7"), pin("u2", "8")] });
+    let plan = mcp
+        .call("sch_plan_changes", json!({ "session_id": id, "circuit": circuit }))
+        .await;
+    assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+    let applied = apply_sch_plan(&mut mcp, &id, &plan, &format!("lib-place-{}", std::process::id())).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    mcp.call("sch_save", json!({ "session_id": id })).await;
+    let bom = mcp.call("bom_get", json!({ "session_id": id })).await.to_string();
+    for mpn in ["TV-LDO33", "TV-WIFI-MOD", "TV-USBC-6P", "C000001"] {
+        assert!(bom.contains(mpn), "{mpn} in the BOM: {bom}");
+    }
+    mcp.call("session_close", json!({ "session_id": id })).await;
+
+    // On a board, with their footprints and models.
+    let pcb = dir.join("gadget.kicad_pcb");
+    std::fs::write(
+        &pcb,
+        "(kicad_pcb (version 20261018) (generator \"pcbnew\") (generator_version \"10.99\")\n)\n",
+    )
+    .unwrap();
+    let board = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let bid = board["result"]["session_id"].clone();
+    let update = mcp
+        .call("pcb_update_from_schematic_plan", json!({ "session_id": bid }))
+        .await;
+    assert_eq!(update["result"]["new_footprints"], 3, "{update}");
+    let applied = mcp
+        .call(
+            "pcb_apply_plan",
+            json!({ "session_id": bid, "plan_id": update["result"]["plan_id"], "confirm": true, "idempotency_key": format!("lib-board-{}", std::process::id()) }),
+        )
+        .await;
+    assert_eq!(applied["result"]["footprints_on_board"], 3, "{applied}");
+    let render = mcp
+        .call(
+            "pcb_render",
+            json!({ "session_id": bid, "width": 800, "height": 600, "perspective": true }),
+        )
+        .await;
+    assert_eq!(render["ok"], true, "{render}");
+    let review = mcp.call("pcb_review", json!({ "session_id": bid })).await;
+    println!("LIB board review {}", review["result"]["issues"]);
+    assert!(review.to_string().contains("PLACEHOLDER_3D_MODEL"), "{review}");
+    mcp.call("pcb_close", json!({ "session_id": bid, "discard_unsaved": true }))
+        .await;
 }

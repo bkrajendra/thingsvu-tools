@@ -453,6 +453,14 @@ impl FileSession {
         Ok(self.read()?.design())
     }
 
+    /// Forgets the symbol libraries read so far, so a library changed on disk is read again
+    /// (Phase 18: after an import into the project library).
+    pub fn forget_libraries(&self) {
+        if let Ok(mut l) = self.libraries.lock() {
+            l.clear();
+        }
+    }
+
     /// The project's sheet tree, from the root file and every sheet file below it (Phase 17).
     pub async fn hierarchy(&self) -> Result<SheetTree, ToolError> {
         Ok(self.sheets()?.tree)

@@ -24,6 +24,8 @@ use crate::plans::{plan_view, PlanStore, StoredPlan};
 mod checkpoint_tools;
 #[path = "fab_tools.rs"]
 mod fab_tools;
+#[path = "library_tools.rs"]
+mod library_tools;
 #[path = "pcb_tools.rs"]
 mod pcb_tools;
 
@@ -63,7 +65,9 @@ session_status say when the file changed on disk or the editor has unsaved chang
 session_reload read the file again; checkpoint_create, checkpoint_diff, and checkpoint_restore keep \
 and restore copies of the project's files. To order a board: bom_review lists what the parts need \
 (footprints, values, MPN, supplier numbers), parts_lookup turns that into the calls to make on the \
-pcbparts MCP (a separate server the assistant has; the installer offers to add it), \
+pcbparts MCP (a separate server the assistant has; the installer offers to add it), a part with no \
+KiCad library symbol is brought into the project library with lib_import_plan and lib_apply_plan (from \
+cse_get_kicad's symbol and footprint text, checked; lib_check checks any library part), \
 sch_set_fields_plan records the answers, bom_export writes the BOM, and pcb_fab_package makes the Gerber, drill, BOM, and placement files for a board \
 house (pcb_export for a single kind of file). Save with sch_save or pcb_save (a file session is \
 saved whenever a plan is applied). Close sessions with session_close or pcb_close when done.";
@@ -92,6 +96,8 @@ struct State {
     boards: Mutex<BTreeMap<String, Arc<kicad_session::BoardSession>>>,
     /// Updates of a board from its schematic that were planned and wait to be applied.
     pending_updates: Mutex<BTreeMap<String, pcb_tools::PendingUpdate>>,
+    /// Library imports planned and applied (Phase 18).
+    lib_plans: Mutex<library_tools::LibPlans>,
 }
 
 #[derive(Clone)]
@@ -1020,8 +1026,13 @@ impl KicadAiServer {
                 intended: Mutex::new(BTreeMap::new()),
                 boards: Mutex::new(BTreeMap::new()),
                 pending_updates: Mutex::new(BTreeMap::new()),
+                lib_plans: Mutex::new(Default::default()),
             }),
-            tool_router: Self::tool_router() + Self::pcb_router() + Self::fab_router() + Self::checkpoint_router(),
+            tool_router: Self::tool_router()
+                + Self::pcb_router()
+                + Self::fab_router()
+                + Self::checkpoint_router()
+                + Self::library_router(),
         }
     }
 

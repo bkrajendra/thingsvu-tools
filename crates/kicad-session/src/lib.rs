@@ -17,6 +17,7 @@ mod freshness;
 mod headless;
 #[cfg(windows)]
 mod job;
+pub mod library_import;
 mod mutate;
 pub mod registry;
 mod schematic;

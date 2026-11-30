@@ -242,3 +242,13 @@ Observed 30 Nov 2026 on copies of KiCad's `complex_hierarchy` (one sheet file us
 | Saves | Saving an untouched hierarchical design and one with a label added works; only the sheet symbol case above fails |
 | Copies of a hierarchical document (17.5) | `SaveCopyOfDocument` writes the root sheet only, and a copy asked for with a sub-sheet's path in the document is the root again; so checks made on a copy (ERC, exports) take the sub-sheets from their files, and a sub-sheet edit not yet saved is not in them |
 | Board update by symbol path (17.8) | `ImportNetlist` with `NMM_UUID` adds one footprint per symbol of every sheet instance and, after a re-annotation, changes the footprints' references ("Change R1 reference designator to R201") instead of replacing them. With the schematic's headless server still running, an import on the board's server did not answer within 30 s once; with the schematic closed it answers at once |
+
+## Parts from pcbparts into a project library (Phase 18.0 probe)
+
+Observed 30 Nov 2026 (`live_probe18.rs`, and three `cse_get_kicad` calls on the pcbparts MCP).
+
+| Topic | Observation |
+|---|---|
+| What `cse_get_kicad` returns | For `AP2112K-3.3TRG1`: a symbol library in KiCad 6's format (`version 20211014`, generator `SamacSys_ECAD_Model`), one symbol named by the part number, reference prefix `IC`, fields `Manufacturer_Name`, `Manufacturer_Part_Number`, `Height` (mm), and a `Footprint` without a library nickname; pins mostly `passive`, an NC pin `no_connect`; and a footprint in KiCad 5's `(module …)` format with courtyard, fab, and silkscreen and a `(model NAME.stp)` reference to a file that is not supplied. Windows line endings. For `ESP32-S3-WROOM-1-N8R8` the call failed (`CSE model download failed (HTTP 503)`), for `USB4105-GF-A` there is no model: the service is not always there and not every part has one |
+| `kicad-cli sym upgrade` / `fp upgrade` | Both bring those files to the current format (`20261015` symbols, `20261018` footprint with uuids and `(property "Reference" …)`); `fp upgrade` works on a `.pretty` folder |
+| A project library added while KiCad runs | A headless server that is already running does not find a library added to the project's `sym-lib-table` (`symbol 'thingsvu:PROBE_PART' not found` for 40 s), not even after `RevertDocument`; a new server opened on the same file finds it within 4 s. So after an import a headless session restarts its server, and an editor user reloads the libraries |

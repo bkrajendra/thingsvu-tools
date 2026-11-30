@@ -283,6 +283,65 @@ impl Session {
         })
     }
 
+    /// Starts the session's headless KiCad again on its document, keeping the session (Phase 18):
+    /// a running server does not see a library added to the project's tables, and the API can
+    /// neither add a table entry (`AddLibraryTableEntry` is unhandled) nor reload the table
+    /// (18.0). Refused with unsaved changes, which the restart would lose; for a GUI session it
+    /// is not available (the user reloads the libraries in KiCad).
+    pub async fn restart(&self, config: &SessionConfig) -> Result<(), ToolError> {
+        if self.provider != Provider::Headless {
+            return Err(ToolError::new(
+                ErrorCode::FeatureUnavailable,
+                "only a headless session can be restarted; in the editor, reload the libraries (Preferences > Manage Symbol Libraries)",
+            ));
+        }
+        let cli = self
+            .cli
+            .clone()
+            .ok_or_else(|| ToolError::new(ErrorCode::KicadNotFound, "the session has no kicad-cli"))?;
+        let mut inner = self.inner.lock().await;
+        if Self::unsaved_changes(&mut inner, &self.document).await != Some(false) {
+            return Err(ToolError::new(
+                ErrorCode::InvalidArgument,
+                "the schematic has unsaved changes; save it (sch_save) before the session restarts to load new libraries",
+            ));
+        }
+        let socket = config
+            .runtime_dir
+            .join(format!("{}-{}.sock", self.id, new_session_id()));
+        let (server, mut client) = HeadlessServer::start(
+            &cli.cli,
+            socket,
+            &format!("thingsvu-kicad-ai-{}", self.id),
+            config.start_timeout,
+            config.request_timeout,
+        )
+        .await?;
+        let _: OpenDocumentResponse = client
+            .call(&OpenDocument {
+                r#type: DocumentType::DoctypeSchematic as i32,
+                path: self.document_path.display().to_string(),
+            })
+            .await
+            .map_err(|e| from_ipc_error(&e, false))?;
+        if let Err(e) = client
+            .call_any(&LoadAllLibraries {
+                r#type: vec![LibraryType::LtSymbol as i32],
+            })
+            .await
+        {
+            if !e.is_unhandled() {
+                return Err(from_ipc_error(&e, false));
+            }
+        }
+        // The old server stops when it is dropped.
+        inner.client = client;
+        inner.server = Some(server);
+        drop(inner);
+        self.freshness.reset(&self.document_path);
+        Ok(())
+    }
+
     /// Connects to a KiCad GUI that registered itself through the plugin. `schematic` selects the
     /// open project whose root schematic it is; without it, the instance must have exactly one
     /// schematic open. Nothing is started or stopped.

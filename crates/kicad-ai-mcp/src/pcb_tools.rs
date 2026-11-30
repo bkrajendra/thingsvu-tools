@@ -1713,12 +1713,46 @@ impl KicadAiServer {
                     let text = std::fs::read_to_string(&path).map_err(|e| {
                         ToolError::new(ErrorCode::KicadError, format!("cannot read {}: {e}", path.display()))
                     })?;
-                    kicad_sexpr::Document::parse(text).ok().map(|d| (path, d.design()))
+                    // Every sheet's parts, each instance with its references (Phase 17).
+                    let whole = kicad_sexpr::hierarchy::load(&path).ok().map(|sheets| {
+                        let designs = sheets.designs();
+                        let mut all = designs.get("/").cloned().unwrap_or_default();
+                        for (p, d) in designs {
+                            if p != "/" {
+                                all.symbols.extend(d.symbols);
+                            }
+                        }
+                        all
+                    });
+                    whole
+                        .or_else(|| kicad_sexpr::Document::parse(text).ok().map(|d| d.design()))
+                        .map(|d| (path, d))
                 }
                 Err(e) if args.schematic_path.is_some() => return Err(e),
                 Err(_) => None,
             };
             let mut issues = kicad_domain::board::review(&data, schematic.as_ref().map(|(_, d)| d));
+            // Parts whose 3D model is a placeholder box made by an import (Phase 18).
+            let placeholders: Vec<String> = data
+                .footprints
+                .iter()
+                .filter(|f| {
+                    libs.text(&f.lib_id)
+                        .is_some_and(|t| t.contains("-placeholder.wrl"))
+                })
+                .map(|f| f.reference.clone())
+                .collect();
+            if !placeholders.is_empty() {
+                issues.push(kicad_domain::board::BoardIssue {
+                    code: "PLACEHOLDER_3D_MODEL",
+                    severity: kicad_domain::Severity::Warning,
+                    message: format!(
+                        "{} show a placeholder box in 3D (made at import from the courtyard and height), not the real part; add the real model before a mechanical check",
+                        placeholders.join(", ")
+                    ),
+                    references: placeholders,
+                });
+            }
             // Layout checks (Phase 16.3).
             use kicad_domain::layout_checks as lc;
             let mut limits = Vec::new();
@@ -3649,7 +3683,7 @@ impl KicadAiServer {
         })
     }
 
-    fn next_pcb_plan_id(&self) -> String {
+    pub(crate) fn next_pcb_plan_id(&self) -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         format!(

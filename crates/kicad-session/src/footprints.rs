@@ -82,6 +82,15 @@ impl FootprintLibraries {
     }
 
     /// One footprint, by `Library:Name`.
+    /// The text of a footprint file, by `Library:Name` (Phase 18: its 3D model path).
+    pub fn text(&self, id: &str) -> Option<String> {
+        let (library, name) = id.split_once(':')?;
+        if name.contains(['/', '\\']) || name.starts_with('.') {
+            return None;
+        }
+        std::fs::read_to_string(self.libraries.get(library)?.join(format!("{name}.kicad_mod"))).ok()
+    }
+
     pub fn get(&self, id: &str) -> Option<FootprintInfo> {
         let (library, name) = id.split_once(':')?;
         // Names are not paths.

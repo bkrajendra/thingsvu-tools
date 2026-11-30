@@ -174,6 +174,7 @@ pub fn plan_lookups(source: &dyn PartsSource, review: &BomReview, only: &[String
             "Take the part from the results, not from memory; if several fit, prefer a basic or preferred JLCPCB part in stock, and ask the user when the choice matters (voltage, tolerance, current).",
             "Before ordering, confirm stock of the final parts (jlc_stock_check).",
             "A line with no good match is better left without a number than given a wrong one.",
+            "A chosen part that KiCad's libraries do not have (sym_search finds nothing for it): fetch its symbol and footprint with cse_get_kicad on the parts service, then bring them into the project library with lib_import_plan (kicad_symbol as symbol_text, kicad_footprint as footprint_text, the MPN, manufacturer, LCSC, datasheet) and lib_apply_plan; the part is then thingsvu:<MPN>.",
         ],
     }
 }
