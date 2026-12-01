@@ -23,10 +23,10 @@ use serde::Deserialize;
 use super::{envelope, provider_name, round2, KicadAiServer, ProviderArg};
 
 #[path = "intent_tools.rs"]
-mod intent_tools;
+pub(super) mod intent_tools;
 
 #[path = "estimate_tools.rs"]
-mod estimate_tools;
+pub(super) mod estimate_tools;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +191,9 @@ pub struct PcbReviewArgs {
     /// How near a signal's layer change a via of the pour's net must be, mm (default 2).
     #[serde(default)]
     pub return_via_mm: Option<f64>,
+    /// Keep the review's verdict in the project's journal.
+    #[serde(default)]
+    pub record: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1873,7 +1876,7 @@ impl KicadAiServer {
 
     #[tool(
         name = "pcb_review",
-        description = "Review the board: DRC results and unrouted connections, footprints that overlap or \\nreach outside the outline, a missing outline, parts and footprints that the schematic and the board do not \\nshare (the schematic next to the board, or schematic_path), connectors far from the edge, decoupling \\ncapacitors far from the IC they serve, and pads on no net. Courtyards come from the footprints \\n(estimated when unknown). Layout checks (live sessions, from the pours' fill): signals running over a gap in \\nthe pour next to their layer (RETURN_PATH_GAP), squares inside both outer pours of a net with no via of it \\n(STITCHING_SPARSE, stitch_cell_mm), and signal layer changes with no via of a poured net within return_via_mm \\n(NO_RETURN_VIA). currents [{net, amps, temperature_rise_c}] checks those nets' track widths (TRACK_TOO_NARROW, \\nIPC-2221 with the stackup's copper). Findings are warnings to look at, not proof a board is wrong. Read-only."
+        description = "Review the board: DRC results and unrouted connections, footprints that overlap or \\nreach outside the outline, a missing outline, parts and footprints that the schematic and the board do not \\nshare (the schematic next to the board, or schematic_path), connectors far from the edge, decoupling \\ncapacitors far from the IC they serve, and pads on no net. Courtyards come from the footprints \\n(estimated when unknown). Layout checks (live sessions, from the pours' fill): signals running over a gap in \\nthe pour next to their layer (RETURN_PATH_GAP), squares inside both outer pours of a net with no via of it \\n(STITCHING_SPARSE, stitch_cell_mm), and signal layer changes with no via of a poured net within return_via_mm \\n(NO_RETURN_VIA). currents [{net, amps, temperature_rise_c}] checks those nets' track widths (TRACK_TOO_NARROW, \\nIPC-2221 with the stackup's copper). Nets and parts that look like mains, high voltage, or a battery and are \nnot declared in the intent give HAZARD_UNDECLARED (hazards block). A readiness block gives the board's verdict \n(ready, candidate, blocked, needs_input) with each finding's stage, fix tool, and whether retrying helps; \nrecord: true keeps it in the project's journal. Findings are warnings to look at, not proof a board is wrong. Read-only."
     )]
     pub async fn pcb_review(&self, Parameters(args): Parameters<PcbReviewArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -1995,14 +1998,17 @@ impl KicadAiServer {
                 }
                 None => serde_json::json!({ "ran": false, "note": "no intent: pcb_estimate takes rails in the call" }),
             };
+            // Mains, high voltage, and batteries (Phase 22.3).
+            let dir = super::readiness_tools::project_dir(board.document_path());
+            let (found, hazards) = super::readiness_tools::board_hazards(&dir, &data);
+            issues.extend(found);
             let drc = self.run_drc(&cid, &board, false, true).await.ok();
-            Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p), layout, estimates))
+            Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p), layout, estimates, hazards, dir))
         }
         .await;
         match result {
-            Ok((data, issues, drc, schematic, layout, estimates)) => envelope::ok(
-                &cid,
-                serde_json::json!({
+            Ok((data, issues, drc, schematic, layout, estimates, hazards, dir)) => {
+                let mut body = serde_json::json!({
                     "footprints": data.footprints.len(),
                     "outline": data.outline.map(rect),
                     "schematic_compared": schematic.map(|p| p.display().to_string()),
@@ -2011,10 +2017,15 @@ impl KicadAiServer {
                     "drc_note": if drc.is_none() { Some("DRC could not be run on this board") } else { None },
                     "layout_checks": layout,
                     "estimates": estimates,
-                }),
-                board_provenance(&board),
-                vec![],
-            ),
+                    "hazards": hazards,
+                });
+                body["readiness"] = super::readiness_tools::board_readiness(
+                    &dir,
+                    &body,
+                    &super::readiness_tools::board_fingerprints(&data),
+                );
+                envelope::ok(&cid, body, board_provenance(&board), vec![])
+            }
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -2853,7 +2864,14 @@ layer count. The stackup is read back and compared."
         }
         .await;
         match result {
-            Ok((plan, measured, fp)) => self.store_edit_plan_with(&cid, &board, plan, fp, Some(measured)).await,
+            Ok((plan, measured, fp)) => {
+                // What the server chose for the user (Phase 22.2), kept in the journal.
+                let extras = serde_json::json!({
+                    "measured": measured,
+                    "assumed": ["where a width, clearance, or via was not given, each net's class gave it (listed under measured.rules)"],
+                });
+                self.store_edit_plan_extras(&cid, &board, plan, fp, Some(extras)).await
+            }
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -3878,6 +3896,37 @@ layer count. The stackup is read back and compared."
         description = "Apply a board plan (pcb_update_from_schematic_plan, pcb_outline_plan, pcb_move_plan, pcb_place_plan, \\npcb_footprint_attrs_plan, pcb_route_plan, pcb_zone_plan, \\npcb_track_edit_plan, pcb_autoroute_plan) \\nafter the user has reviewed it (confirm: true). Refused if the board changed since planning. An update runs \\nthe netlist import, then checks that every footprint of the schematic is there and every pad is on the net \\nthe netlist gives it; an outline, a move, a placement, a route, or a pour is one change (one undo step in the editor) and is read back: \\nthe outline, every footprint's place, turn, side, and lock, every pad's place and net, and DRC before and after (not for a move): \\nthe zones are refilled first, the counts by type are given before and after, and only the violations that are new are listed. A change that fails \\nthese checks is rolled back and the board read again to confirm it is as it was, unless \\nkeep_if_unverified is true. A headless board is not saved (use pcb_save); in the editor the change appears live and can be \\nundone there. Repeating the same idempotency_key returns the earlier result. With checkpoint: a label, the project is kept first (checkpoint_create), so a change that deletes can be taken back."
     )]
     pub async fn pcb_apply_plan(&self, Parameters(args): Parameters<PcbApplyArgs>) -> CallToolResult {
+        // A repair plan (Phase 22.4): its steps are planned and applied in turn.
+        if args.plan_id.starts_with("repairplan-") {
+            let cid = envelope::correlation_id();
+            if let Err(e) = self.refuse_if_read_only() {
+                return envelope::error(&cid, &e);
+            }
+            if !args.confirm {
+                return envelope::error(
+                    &cid,
+                    &ToolError::new(
+                        ErrorCode::InvalidArgument,
+                        "confirm must be true; show the plan to the user first",
+                    ),
+                );
+            }
+            if !(8..=128).contains(&args.idempotency_key.len()) {
+                return envelope::error(
+                    &cid,
+                    &ToolError::new(ErrorCode::InvalidArgument, "idempotency_key must be 8-128 characters"),
+                );
+            }
+            return self
+                .apply_repair(
+                    &args.session_id,
+                    &args.plan_id,
+                    &args.idempotency_key,
+                    args.checkpoint.clone(),
+                    args.keep_if_unverified,
+                )
+                .await;
+        }
         let Some(label) = args.checkpoint.clone().filter(|_| args.confirm) else {
             return self.apply_plan_core(args).await;
         };
@@ -3905,7 +3954,7 @@ layer count. The stackup is read back and compared."
         result
     }
 
-    async fn apply_plan_core(&self, args: PcbApplyArgs) -> CallToolResult {
+    pub(super) async fn apply_plan_core(&self, args: PcbApplyArgs) -> CallToolResult {
         let cid = envelope::correlation_id();
         if let Err(e) = self.refuse_if_read_only() {
             return envelope::error(&cid, &e);

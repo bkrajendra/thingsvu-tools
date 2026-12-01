@@ -484,19 +484,37 @@ flowchart LR
     F --> OUT["pcb_estimate /<br/>pcb_review estimates"]
 ```
 
-## Planned: Phase 22
+### Readiness, journal, safety, repairs, part identity (Phase 22)
 
-Not built yet. The plan, its decisions (Y1 to Y6), and its risks are in [readiness-plan.md](readiness-plan.md); this is where each piece goes.
+Built on top of the reviews; the plan and its decisions (Y1 to Y6) are in [readiness-plan.md](readiness-plan.md).
 
 | Piece | Crate and module | Fits in as |
 |---|---|---|
-| Finding registry and verdict (22.1) | `kicad-domain::findings` | A `readiness` block in the reviews and `pcb_fab_package`; `design_readiness` (read only) |
-| Journal (22.2) | `kicad-session::journal` (writing), `kicad-ai-mcp` (every apply) | `.thingsvu/journal.jsonl`; `journal_list` |
-| Safety limits (22.3) | `kicad-domain::intent` (new kinds), `kicad-domain::hazards` | Intent rules as now; `HAZARD_UNDECLARED` in the reviews |
-| Repair plans (22.4) | `kicad-ai-mcp` (repair_tools.rs), plans from the existing tools | `sch_repair_plan`, `pcb_repair_plan`, applied as any plan |
-| Part identity and ratings (22.5) | `kicad-domain::bom`, `kicad-domain::ratings` | Fields written by `lib_apply_plan` and `sch_set_fields_plan`; findings in `bom_review` |
+| Finding registry and verdict (22.1) | `kicad-domain::findings` | Every code with its stage, weight, fix tool, and retry (a test reads every crate's source so it cannot drift); `assess` gives the verdict; a `readiness` block in `sch_review`, `bom_review`, `pcb_review`, and `pcb_fab_package`; `design_readiness` merges them; `readiness_accept` writes `.thingsvu/accepted.json` |
+| Journal (22.2) | `kicad-session::journal` (the file), `readiness_tools.rs` (`after_tool`) | The server's `call_tool` remembers each plan as shown (`assumed`, `skipped`, a hash) and journals every apply, acceptance, and `record: true` review into `.thingsvu/journal.jsonl`; `journal_list` |
+| Safety limits (22.3) | `kicad-domain::intent` (`high_voltage`, declarations), `kicad-domain::hazards` | IPC-2221 Table 6-1 spacing as `thingsvu:<class>:clearance` and `:creepage` rules; `HAZARD_UNDECLARED` and `BATTERY_UNPROTECTED` in `sch_review` and `pcb_review` |
+| Repair plans (22.4) | `kicad-domain::repair`, `repair_tools.rs` | `sch_repair_plan`, `pcb_repair_plan`; applied through `sch_apply_plan` / `pcb_apply_plan`, each step planned again and applied in turn, then compared with the review after |
+| Part identity and ratings (22.5) | `kicad-domain::identity`, `kicad-domain::ratings` | `thingsvu_source` / `thingsvu_check` written by `lib_apply_plan` (on the library symbol) and `sch_set_fields_plan` with `source`; `PART_UNVERIFIED`, `PART_CHANGED`, `RATING_LOW`, `RATING_EXCEEDED`, `RATING_UNKNOWN` in `bom_review` |
 
-## How Phases 17 to 21 fit together
+```mermaid
+flowchart LR
+    SR["sch_review<br/>+ ERC + hazards"] --> REG["findings.rs<br/>code: stage, weight,<br/>fix tool, retry"]
+    BR["bom_review<br/>+ ratings + identity"] --> REG
+    PR["pcb_review<br/>+ DRC + hazards"] --> REG
+    ACC[".thingsvu/accepted.json"] --> VER
+    REG --> VER["assess()<br/>ready / candidate /<br/>blocked / needs_input"]
+    VER --> DR["design_readiness"]
+    REG --> REP["repair.rs<br/>determined fixes"]
+    REP --> RT["sch_ / pcb_repair_plan<br/>existing plans, applied in turn"]
+    RT -->|"review again:<br/>fixed, remaining, new"| PR
+    CT["call_tool<br/>after_tool()"] --> J[".thingsvu/journal.jsonl"]
+    INT["intent: high_voltage,<br/>battery, low_voltage"] --> HZ["hazards.rs"]
+    HZ --> SR
+    HZ --> PR
+    INT -->|"clearance, creepage"| DRC["KiCad DRC"]
+```
+
+## How Phases 17 to 22 fit together
 
 All built; the plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md). The full estimates (21b: pours as resistor grids, part heat, via arrays, crosstalk, a SPICE or field-solver hand-off) are for later, planned on their own.
 
@@ -529,6 +547,16 @@ flowchart TB
     BOARD --> EST
     INT -->|"sources, loads, targets"| EST
     EST --> REV["pcb_review / pcb_estimate"]
+    subgraph READY["Readiness (Phase 22, built)"]
+        VERD["findings.rs + hazards.rs<br/>+ ratings.rs + identity.rs<br/>verdict per stage"]
+        REPAIR["repair plans<br/>re-checked"]
+        JOUR["journal.jsonl<br/>every apply"]
+    end
+    REV --> VERD
+    PLIB -->|"thingsvu_source,<br/>thingsvu_check"| VERD
+    VERD --> REPAIR
+    REPAIR -->|"existing plans"| BOARD
+    BOARD -.->|"each apply"| JOUR
 ```
 
 ## Releases

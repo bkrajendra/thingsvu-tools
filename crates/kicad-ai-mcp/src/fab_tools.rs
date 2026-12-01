@@ -781,6 +781,20 @@ Every file is read back before it is copied into the project. Nothing is uploade
                 })
                 .await;
         }
+        // The checks' verdict (Phase 22.1).
+        let dir = self
+            .board(&args.session_id)
+            .await
+            .ok()
+            .map(|b| super::readiness_tools::project_dir(b.document_path()));
+        let mut r = self.fab_package_now(args).await;
+        if let Some(dir) = dir {
+            super::readiness_tools::add_fab_readiness(&mut r, &dir);
+        }
+        r
+    }
+
+    async fn fab_package_now(&self, args: PcbFabPackageArgs) -> CallToolResult {
         let cid = envelope::correlation_id();
         if let Err(e) = self.refuse_if_read_only() {
             return envelope::error(&cid, &e);

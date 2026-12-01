@@ -129,7 +129,7 @@ pub struct LibCheckArgs {
 /// An import plan waiting to be applied, and what each idempotency key did.
 #[derive(Default)]
 pub struct LibPlans {
-    plans: BTreeMap<String, ImportPlan>,
+    pub(super) plans: BTreeMap<String, ImportPlan>,
     applied: BTreeMap<String, (String, serde_json::Value)>,
 }
 
@@ -257,6 +257,23 @@ sizes and drills, pin 1. Nothing is written; returns a plan_id for lib_apply_pla
                     model_path: p.model_path.as_ref().map(PathBuf::from),
                     model_from_footprint: p.model_from_footprint.clone(),
                     height_mm: p.height_mm,
+                    source: match (&p.zip_path, &p.symbol_path) {
+                        (Some(z), _) => Some(format!(
+                            "zip:{}",
+                            std::path::Path::new(z)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        )),
+                        (None, Some(s)) => Some(format!(
+                            "file:{}",
+                            std::path::Path::new(s)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        )),
+                        (None, None) => Some("text".to_owned()),
+                    },
                 };
                 if let Some(z) = &p.zip_path {
                     let z = PathBuf::from(z);

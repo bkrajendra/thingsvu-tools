@@ -9,7 +9,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = r"usage: kicad-ai-mcp [--kicad-cli <path>]... [--read-only] [--freerouting <path>] [--java <path>]
-                    [--log-dir <path>] [--no-log-file]
+                    [--log-dir <path>] [--no-log-file] [--no-journal]
 
 MCP server for KiCad over stdio. Logs go to stderr and to a daily rotating file (the last 7 days
 are kept); set RUST_LOG to change the level.
@@ -20,6 +20,8 @@ are kept); set RUST_LOG to change the level.
                        (or $THINGSVU_FREEROUTING, or freerouting in config.json, which
                        install.ps1 -WithFreerouting writes); autorouting is off without it
   --java <path>        Java for a Freerouting jar (or $THINGSVU_JAVA, $JAVA_HOME, the PATH)
+  --no-journal         do not keep each project's journal of applied plans (.thingsvu/journal.jsonl;
+                       or THINGSVU_JOURNAL=off, or journal: false in config.json)
   --log-dir <path>     folder for log files (default: %LOCALAPPDATA%\thingsvu\kicad-ai\logs,
                        or $THINGSVU_LOG_DIR)
   --no-log-file        log to stderr only
@@ -47,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--java" => java = Some(PathBuf::from(args.next().ok_or("--java needs a path")?)),
             "--log-dir" => log_dir = Some(PathBuf::from(args.next().ok_or("--log-dir needs a path")?)),
             "--no-log-file" => log_dir = None,
+            "--no-journal" => options.no_journal = true,
             "--help" | "-h" => {
                 eprintln!("{USAGE}");
                 return Ok(());
@@ -61,6 +64,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = kicad_session::registry::config_file();
     options.freerouting = kicad_cli_runner::freerouting::Freerouting::configured(router_jar, java, Some(&config));
+    // The journal (Y2) and the derating factors (Y5) from config.json.
+    let settings: Option<serde_json::Value> = std::fs::read_to_string(&config)
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
+    if settings
+        .as_ref()
+        .and_then(|s| s.get("journal"))
+        .and_then(|j| j.as_bool())
+        == Some(false)
+        || std::env::var("THINGSVU_JOURNAL")
+            .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+    {
+        options.no_journal = true;
+    }
+    let mut derating_note = None;
+    if let Some(d) = settings.as_ref().and_then(|s| s.get("derating")) {
+        match serde_json::from_value::<kicad_domain::ratings::Derating>(d.clone()) {
+            Ok(d) => match d.validate() {
+                Ok(()) => options.derating = d,
+                Err(e) => derating_note = Some(format!("config.json: {e}; the defaults are used")),
+            },
+            Err(e) => {
+                derating_note = Some(format!(
+                    "config.json: derating is not understood ({e}); the defaults are used"
+                ))
+            }
+        }
+    }
 
     // stdout is reserved for MCP messages. A log folder that cannot be used is not fatal: the
     // server still runs and logs to stderr.
@@ -98,10 +129,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(note) = log_note {
         tracing::warn!("{note}");
     }
+    if let Some(note) = derating_note {
+        tracing::warn!("{note}");
+    }
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         read_only = options.read_only,
+        journal = !options.no_journal,
         freerouting = ?options.freerouting.as_ref().map(|f| f.program.display().to_string()),
         log_dir = ?log_dir,
         "kicad-ai-mcp starting on stdio"

@@ -35,8 +35,46 @@ pub enum IntentKindArg {
     Length,
     /// A net poured on layers.
     Plane,
+    /// Mains or high voltage: volts (working; RMS with ac: true), where (internal,
+    /// external_uncoated, external_coated). Clearance and creepage to every other net from
+    /// IPC-2221 Table 6-1.
+    HighVoltage,
     /// Nothing beyond the board's rules.
     Default,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclarationKindArg {
+    /// The nets are a battery's (give protected, and how in protection; volts for the ratings check).
+    Battery,
+    /// The nets or parts only look like a hazard (give the reason).
+    LowVoltage,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclarationArg {
+    pub kind: DeclarationKindArg,
+    #[serde(default)]
+    pub nets: Vec<String>,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    /// Parts (references), for low_voltage.
+    #[serde(default)]
+    pub parts: Vec<String>,
+    /// Why: required for low_voltage.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Battery: whether it is protected (required).
+    #[serde(default)]
+    pub protected: Option<bool>,
+    /// Battery: how (a protection IC, a fuse, a reverse-polarity FET).
+    #[serde(default)]
+    pub protection: Option<String>,
+    /// Battery: its voltage.
+    #[serde(default)]
+    pub volts: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -84,6 +122,15 @@ pub struct ClassIntentArg {
     /// The copper layers a plane is poured on.
     #[serde(default)]
     pub layers: Vec<String>,
+    /// Power: the rail's voltage (for the ratings check). High voltage: the working voltage.
+    #[serde(default)]
+    pub volts: Option<f64>,
+    /// High voltage: AC (volts is RMS; the peak is used).
+    #[serde(default)]
+    pub ac: Option<bool>,
+    /// High voltage: internal, external_uncoated (default), or external_coated.
+    #[serde(default, rename = "where")]
+    pub where_: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -97,6 +144,13 @@ pub struct PcbIntentPlanArgs {
     /// Classes whose intent is dropped (their derived rules go; the net class stays).
     #[serde(default)]
     pub remove_classes: Vec<String>,
+    /// Declarations to add (Phase 22.3): battery nets, or nets and parts that only look like a
+    /// hazard (low_voltage, with a reason). One declaration per net clears its hazard.
+    #[serde(default)]
+    pub declare: Vec<DeclarationArg>,
+    /// Drop the declarations that name these nets, patterns, or parts.
+    #[serde(default)]
+    pub remove_declarations: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -164,7 +218,10 @@ fn class_intent(a: &ClassIntentArg) -> Result<ClassIntent, ToolError> {
     .unwrap_or_default();
     let kind = match a.kind {
         IntentKindArg::Power => json!({ "kind": "power", "amps": a.amps, "temperature_rise_c": a.temperature_rise_c,
-            "max_drop_mv": a.max_drop_mv, "source": a.source, "loads": a.loads }),
+            "max_drop_mv": a.max_drop_mv, "source": a.source, "loads": a.loads, "volts": a.volts }),
+        IntentKindArg::HighVoltage => {
+            json!({ "kind": "high_voltage", "volts": a.volts, "ac": a.ac, "where": a.where_ })
+        }
         IntentKindArg::Impedance => {
             json!({ "kind": "impedance", "z0_ohm": a.z0_ohm, "tolerance_pct": a.tolerance_pct })
         }
@@ -194,6 +251,9 @@ fn class_intent(a: &ClassIntentArg) -> Result<ClassIntent, ToolError> {
         ("min_mm", a.min_mm.is_some()),
         ("match_tolerance_mm", a.match_tolerance_mm.is_some()),
         ("layers", !a.layers.is_empty()),
+        ("volts", a.volts.is_some()),
+        ("ac", a.ac.is_some()),
+        ("where", a.where_.is_some()),
     ]
     .into_iter()
     .filter(|(_, g)| *g)
@@ -211,6 +271,41 @@ fn class_intent(a: &ClassIntentArg) -> Result<ClassIntent, ToolError> {
         o.extend(map);
     }
     serde_json::from_value(v).map_err(|e| bad_arg(format!("{}: {e}", a.class)))
+}
+
+fn declaration(a: &DeclarationArg) -> Result<intent::Declaration, ToolError> {
+    let kind = match a.kind {
+        DeclarationKindArg::Battery => {
+            let protected = a.protected.ok_or_else(|| {
+                bad_arg("a battery declaration says whether it is protected (protected: true or false)")
+            })?;
+            intent::DeclarationKind::Battery {
+                protected,
+                protection: a.protection.clone().unwrap_or_default(),
+                volts: a.volts,
+            }
+        }
+        DeclarationKindArg::LowVoltage => {
+            if a.protected.is_some() || a.protection.is_some() || a.volts.is_some() {
+                return Err(bad_arg(
+                    "protected, protection, and volts belong to a battery declaration",
+                ));
+            }
+            intent::DeclarationKind::LowVoltage
+        }
+    };
+    let reason = a.reason.clone().unwrap_or_default();
+    if reason.len() > 500 || a.protection.as_ref().is_some_and(|p| p.len() > 500) {
+        return Err(bad_arg("reason and protection are at most 500 characters"));
+    }
+    Ok(intent::Declaration {
+        nets: a.nets.clone(),
+        patterns: a.patterns.clone(),
+        parts: a.parts.clone(),
+        kind,
+        reason: reason.trim().to_owned(),
+        at: kicad_domain::stamp::utc_now(),
+    })
 }
 
 /// The board's limits from its rules.
@@ -405,7 +500,11 @@ impl KicadAiServer {
 first tool for routing rules: per net class, kind power (amps, temperature_rise_c: widths per layer by IPC-2221, \
 vias per layer change), impedance (z0_ohm, tolerance_pct: widths per layer from the stackup), diff_pair \
 (zdiff_ohm, gap_mm, max_skew_mm, max_uncoupled_mm: width and gap per layer, skew and uncoupled rules), length \
-(max_mm, min_mm, match_tolerance_mm), plane (layers), or default; nets and patterns put nets in the class. \
+(max_mm, min_mm, match_tolerance_mm), plane (layers), high_voltage (volts, ac, where: internal, external_uncoated, \
+external_coated; clearance and creepage to every other net from IPC-2221 Table 6-1, as thingsvu:<class>:clearance \
+and :creepage rules DRC checks), or default; nets and patterns put nets in the class. declare adds battery \
+declarations (protected: true or false, protection, volts) and low_voltage ones (nets or parts that only look like \
+a hazard, with a reason); each clears pcb_review's HAZARD_UNDECLARED for its nets. Declare only what the user said. \
 Every derived value comes with its formula and inputs. The plan lists the rules it implies: net class \
 values, assignments, and custom DRC rules named thingsvu:<class>:…, so KiCad's DRC checks them. Apply with \
 pcb_apply_plan: the rules are written (as pcb_rules_plan's are) and the intent kept in the project's \
@@ -423,8 +522,15 @@ lower-level tools this uses."
         let result = async {
             let path = intent_path(&board);
             let stored = read_intent(&path)?;
-            if args.classes.is_empty() && args.remove_classes.is_empty() && stored.is_none() {
-                return Err(bad_arg("the board has no intent yet: give classes (intents to set)"));
+            if args.classes.is_empty()
+                && args.remove_classes.is_empty()
+                && args.declare.is_empty()
+                && args.remove_declarations.is_empty()
+                && stored.is_none()
+            {
+                return Err(bad_arg(
+                    "the board has no intent yet: give classes (intents to set) or declare",
+                ));
             }
             // With neither, the intent kept is derived again (after a stackup change).
             let mut file = stored.unwrap_or_default();
@@ -442,10 +548,26 @@ lower-level tools this uses."
                     None => file.classes.push(c),
                 }
             }
+            for name in &args.remove_declarations {
+                let before = file.declarations.len();
+                file.declarations
+                    .retain(|d| !(d.nets.contains(name) || d.patterns.contains(name) || d.parts.contains(name)));
+                if file.declarations.len() == before {
+                    return Err(bad_arg(format!("no declaration names {name}")));
+                }
+            }
+            for d in &args.declare {
+                file.declarations.push(declaration(d)?);
+            }
             let state = board.read_rules().await?;
             let data = board.read().await?;
             let stackup = board.stackup().await?;
             let mut findings = intent::validate(&file.classes, &data.nets, &stackup)?;
+            findings.extend(intent::validate_declarations(
+                &file.declarations,
+                &file.classes,
+                &data.nets,
+            )?);
             let (derivation, more) = intent::derive(&file.classes, &stackup, &limits(&state));
             findings.extend(more);
             let stale_before = intent::stale(before.derived.as_ref(), &derivation, &state);
@@ -536,6 +658,13 @@ lower-level tools this uses."
             "kind": "intent",
             "can_apply": true,
             "intent": file.classes,
+            "assumed": findings
+                .iter()
+                .filter(|f| f.code == "INTENT_DEFAULT_STACKUP")
+                .map(|f| f.message.clone())
+                .chain(std::iter::once("each derived value uses the formula and inputs listed with it".to_owned()))
+                .collect::<Vec<_>>(),
+            "declarations": file.declarations,
             "derived": derivation.classes.iter().map(derived_json).collect::<Vec<_>>(),
             "findings": findings,
             "stale_before": stale_before.iter().map(|(c, w)| json!({ "class": c, "why": w })).collect::<Vec<_>>(),

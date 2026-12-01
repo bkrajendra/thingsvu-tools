@@ -51,7 +51,7 @@ fn is_simulation_field(name: &str) -> bool {
 }
 
 /// A real part: not a power symbol or flag.
-fn is_part(s: &DesignSymbol) -> bool {
+pub fn is_part(s: &DesignSymbol) -> bool {
     !s.reference.starts_with('#')
 }
 
@@ -106,7 +106,13 @@ pub fn build(design: &SchematicDesign, options: &BomOptions) -> Bom {
     let custom_fields: BTreeSet<String> = parts
         .iter()
         .flat_map(|s| s.properties.iter())
-        .filter(|(k, v)| !STANDARD_FIELDS.contains(&k.as_str()) && !is_simulation_field(k) && !v.trim().is_empty())
+        .filter(|(k, v)| {
+            !STANDARD_FIELDS.contains(&k.as_str())
+                && !is_simulation_field(k)
+                // Part identity (Phase 22.5) is the tools' record, not something to order by.
+                && !k.starts_with("thingsvu_")
+                && !v.trim().is_empty()
+        })
         .map(|(k, _)| k.clone())
         .collect();
     let excluded: Vec<String> = parts

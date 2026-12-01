@@ -76,6 +76,9 @@ pub struct PcbEstimateArgs {
     /// the five hottest).
     #[serde(default)]
     pub all_elements: bool,
+    /// Keep the estimate in the project's journal.
+    #[serde(default)]
+    pub record: bool,
 }
 
 /// What the estimates of a board give.
@@ -204,6 +207,7 @@ impl KicadAiServer {
                         max_drop_mv,
                         source,
                         loads,
+                        ..
                     } => {
                         for n in nets {
                             let on = |p: &String| {

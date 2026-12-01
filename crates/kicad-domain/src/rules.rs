@@ -100,6 +100,8 @@ pub enum ConstraintKind {
     ConnectionWidth,
     SilkClearance,
     CourtyardClearance,
+    /// Along the surface (KiCad 9 and later; probed on 10.99 in Phase 22.0).
+    Creepage,
 }
 
 impl ConstraintKind {
@@ -121,6 +123,7 @@ impl ConstraintKind {
             ConstraintKind::ConnectionWidth => "connection_width",
             ConstraintKind::SilkClearance => "silk_clearance",
             ConstraintKind::CourtyardClearance => "courtyard_clearance",
+            ConstraintKind::Creepage => "creepage",
         }
     }
 
@@ -134,7 +137,7 @@ impl ConstraintKind {
     }
 }
 
-pub const ALL_KINDS: [ConstraintKind; 15] = [
+pub const ALL_KINDS: [ConstraintKind; 16] = [
     ConstraintKind::Clearance,
     ConstraintKind::TrackWidth,
     ConstraintKind::Length,
@@ -150,6 +153,7 @@ pub const ALL_KINDS: [ConstraintKind; 15] = [
     ConstraintKind::ConnectionWidth,
     ConstraintKind::SilkClearance,
     ConstraintKind::CourtyardClearance,
+    ConstraintKind::Creepage,
 ];
 
 /// One constraint of a custom rule: lengths in nm, a via count as a plain number.

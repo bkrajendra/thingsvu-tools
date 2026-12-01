@@ -94,14 +94,14 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 
 Read only. Pours are not modelled in any session (21b).
 
-## Planned capabilities (Phase 22)
+## Readiness, journal, safety, repairs, part identity (Phase 22)
 
-Not built yet; see [readiness-plan.md](readiness-plan.md).
+See [readiness-plan.md](readiness-plan.md). The verdict reports a check that could not run (the layout checks in a file session, ERC with no kicad-cli) as `not_run`, so such a design is at best a candidate.
 
 | Capability | Headless | GUI | File |
 |---|---|---|---|
 | Readiness verdict (`design_readiness`, `readiness` blocks) | ipc + kicad-cli | ipc | project_file + kicad-cli |
 | Journal (`.thingsvu/journal.jsonl`, `journal_list`) | project_file | project_file | project_file |
-| Safety intent (`high_voltage`, `battery`) | ipc rules | ipc rules | project_file (`.kicad_dru`) |
+| Safety intent (`high_voltage` class, `battery` and `low_voltage` declarations) | ipc rules | ipc rules | project_file (`.kicad_dru`) |
 | Repair plans (`sch_repair_plan`, `pcb_repair_plan`) | as the plans they use | as the plans they use | as the plans they use |
 | Part identity and ratings | ipc fields | ipc fields | schematic file |

@@ -43,6 +43,9 @@ pub enum IntentKind {
         source: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         loads: Vec<String>,
+        /// The rail's voltage, for the ratings check (Phase 22.5; else read from the net's name).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volts: Option<f64>,
     },
     /// A single-ended controlled impedance.
     Impedance {
@@ -74,6 +77,16 @@ pub enum IntentKind {
     },
     /// A net poured on these layers (a ground or supply plane).
     Plane { layers: Vec<String> },
+    /// Mains or high voltage (Phase 22.3): the working voltage (RMS when `ac`), and where the
+    /// class is routed. Its clearance and creepage to every other net come from IPC-2221
+    /// Table 6-1.
+    HighVoltage {
+        volts: f64,
+        #[serde(default)]
+        ac: bool,
+        #[serde(default, rename = "where")]
+        placement: HvPlacement,
+    },
     /// Nothing beyond the board's own rules.
     Default,
 }
@@ -86,8 +99,130 @@ impl IntentKind {
             IntentKind::DiffPair { .. } => "diff_pair",
             IntentKind::Length { .. } => "length",
             IntentKind::Plane { .. } => "plane",
+            IntentKind::HighVoltage { .. } => "high_voltage",
             IntentKind::Default => "default",
         }
+    }
+}
+
+/// Where a high-voltage class is routed, for IPC-2221 Table 6-1's column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HvPlacement {
+    /// Inner layers only (B1).
+    Internal,
+    /// Outer layers with no coating, up to 3050 m (B2).
+    #[default]
+    ExternalUncoated,
+    /// Outer layers with conformal coating over the assembly (A5).
+    ExternalCoated,
+}
+
+impl HvPlacement {
+    fn column(self) -> &'static str {
+        match self {
+            HvPlacement::Internal => "B1 (internal conductors)",
+            HvPlacement::ExternalUncoated => "B2 (external, uncoated, sea level to 3050 m)",
+            HvPlacement::ExternalCoated => "A5 (external, conformal coating over the assembly)",
+        }
+    }
+}
+
+/// IPC-2221 Table 6-1 (B1, B2, A5), mm, by the upper voltage of each row (DC or AC peak).
+const IPC2221_SPACING: [(f64, f64, f64, f64); 9] = [
+    (15.0, 0.05, 0.1, 0.13),
+    (30.0, 0.05, 0.1, 0.13),
+    (50.0, 0.1, 0.6, 0.13),
+    (100.0, 0.1, 0.6, 0.13),
+    (150.0, 0.2, 0.6, 0.4),
+    (170.0, 0.2, 1.25, 0.4),
+    (250.0, 0.2, 1.25, 0.4),
+    (300.0, 0.2, 1.25, 0.4),
+    (500.0, 0.25, 2.5, 0.8),
+];
+/// Above 500 V: mm per volt over 500 V (B1, B2, A5).
+const IPC2221_PER_VOLT: (f64, f64, f64) = (0.0025, 0.005, 0.00305);
+
+/// The minimum conductor spacing for `peak_volts` (DC or AC peak), with the table row used.
+pub fn ipc2221_spacing(peak_volts: f64, placement: HvPlacement) -> (f64, String) {
+    let pick = |r: (f64, f64, f64)| match placement {
+        HvPlacement::Internal => r.0,
+        HvPlacement::ExternalUncoated => r.1,
+        HvPlacement::ExternalCoated => r.2,
+    };
+    let mut lower = 0.0;
+    for (upper, b1, b2, a5) in IPC2221_SPACING {
+        if peak_volts <= upper {
+            let mm = pick((b1, b2, a5));
+            let from = if lower == 0.0 { 0.0 } else { lower + 1.0 };
+            return (
+                mm,
+                format!(
+                    "IPC-2221 Table 6-1, {}, row {from}-{upper} V: {mm} mm",
+                    placement.column()
+                ),
+            );
+        }
+        lower = upper;
+    }
+    let (_, b1, b2, a5) = IPC2221_SPACING[8];
+    let base = pick((b1, b2, a5));
+    let per = pick(IPC2221_PER_VOLT);
+    let mm = base + (peak_volts - 500.0) * per;
+    (
+        mm,
+        format!(
+            "IPC-2221 Table 6-1, {}, above 500 V: {base} mm + {per} mm/V x ({peak_volts:.0} - 500) V = {mm:.2} mm",
+            placement.column()
+        ),
+    )
+}
+
+/// What a declaration says about its nets (Phase 22.3): a battery, or that the nets are not a
+/// hazard after all (with a reason).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeclarationKind {
+    Battery {
+        /// Whether the battery is protected (over-current, reverse polarity; for lithium cells
+        /// over-charge and over-discharge), and how.
+        protected: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        protection: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volts: Option<f64>,
+    },
+    LowVoltage,
+}
+
+/// A declaration about nets or parts, kept in the intent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Declaration {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    /// Parts (references) it covers (low_voltage only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+    #[serde(flatten)]
+    pub kind: DeclarationKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+}
+
+impl Declaration {
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
+            DeclarationKind::Battery { .. } => "battery",
+            DeclarationKind::LowVoltage => "low_voltage",
+        }
+    }
+
+    pub fn covers(&self, net: &str) -> bool {
+        self.nets.iter().any(|n| n == net) || self.patterns.iter().any(|p| glob_matches(p, net))
     }
 }
 
@@ -161,6 +296,9 @@ pub struct IntentFile {
     /// What was derived when the intent was last applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived: Option<Derivation>,
+    /// Batteries and low-voltage declarations (Phase 22.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declarations: Vec<Declaration>,
 }
 
 impl Default for IntentFile {
@@ -169,6 +307,7 @@ impl Default for IntentFile {
             version: VERSION,
             classes: Vec::new(),
             derived: None,
+            declarations: Vec::new(),
         }
     }
 }
@@ -376,10 +515,138 @@ pub fn validate(classes: &[ClassIntent], nets: &[String], stackup: &Stackup) -> 
                     }
                 }
             }
+            IntentKind::HighVoltage { volts, .. } => {
+                if !(*volts > 0.0 && *volts <= 10_000.0) {
+                    return Err(bad(format!("{name}: volts is above 0 and at most 10000")));
+                }
+            }
             IntentKind::Default => {}
         }
     }
     Ok(findings)
+}
+
+/// Checks the declarations against the board's nets and the classes.
+pub fn validate_declarations(
+    declarations: &[Declaration],
+    classes: &[ClassIntent],
+    nets: &[String],
+) -> Result<Vec<IntentFinding>, ToolError> {
+    let mut findings = Vec::new();
+    for d in declarations {
+        let what = d.kind_name();
+        if d.nets.is_empty() && d.patterns.is_empty() && d.parts.is_empty() {
+            return Err(bad(format!("a {what} declaration names nets, patterns, or parts")));
+        }
+        if matches!(d.kind, DeclarationKind::LowVoltage) && d.reason.trim().is_empty() {
+            return Err(bad(
+                "a low_voltage declaration gives a reason (why the net or part is not a hazard)",
+            ));
+        }
+        if matches!(d.kind, DeclarationKind::Battery { .. }) && !d.parts.is_empty() {
+            return Err(bad(
+                "a battery declaration names nets (the battery's terminals), not parts",
+            ));
+        }
+        if let DeclarationKind::Battery { volts: Some(v), .. } = d.kind {
+            if !(v > 0.0 && v <= 1000.0) {
+                return Err(bad("a battery's volts is above 0 and at most 1000"));
+            }
+        }
+        for n in &d.nets {
+            if !nets.contains(n) {
+                return Err(bad(format!("{what}: the board has no net '{n}' (use pcb_list_nets)")));
+            }
+        }
+        for p in &d.patterns {
+            if !nets.iter().any(|n| glob_matches(p, n)) {
+                findings.push(IntentFinding {
+                    severity: Severity::Warning,
+                    code: "INTENT_PATTERN_EMPTY",
+                    class: what.to_owned(),
+                    message: format!("{what}: the pattern '{p}' matches no net on the board yet"),
+                });
+            }
+        }
+        if matches!(d.kind, DeclarationKind::LowVoltage) {
+            for c in classes
+                .iter()
+                .filter(|c| matches!(c.intent, IntentKind::HighVoltage { .. }))
+            {
+                for n in nets_of(c, nets) {
+                    if d.covers(&n) {
+                        return Err(bad(format!(
+                            "{n} is in the high_voltage class {} and declared low voltage; it cannot be both",
+                            c.class
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(findings)
+}
+
+/// What the intent declares about `nets`, for hazard detection.
+pub fn declared(file: &IntentFile, nets: &[String]) -> crate::hazards::Declared {
+    let mut out = crate::hazards::Declared::default();
+    for c in &file.classes {
+        if matches!(c.intent, IntentKind::HighVoltage { .. }) {
+            for n in nets_of(c, nets) {
+                out.high_voltage.insert(n, c.class.clone());
+            }
+        }
+    }
+    for d in &file.declarations {
+        for n in nets.iter().filter(|n| d.covers(n)) {
+            match &d.kind {
+                DeclarationKind::Battery { protected, .. } => {
+                    out.battery.insert(n.clone(), *protected);
+                }
+                DeclarationKind::LowVoltage => {
+                    out.low_voltage.insert(n.clone(), d.reason.clone());
+                }
+            }
+        }
+        if matches!(d.kind, DeclarationKind::LowVoltage) {
+            for p in &d.parts {
+                out.low_voltage_parts.insert(p.clone(), d.reason.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Each net's voltage the intent gives (a power class's or battery's `volts`, a high-voltage
+/// class's peak voltage), with where it came from; and each net's current (a power class's).
+pub fn rail_values(file: &IntentFile, nets: &[String]) -> (BTreeMap<String, (f64, String)>, BTreeMap<String, f64>) {
+    let mut volts = BTreeMap::new();
+    let mut amps = BTreeMap::new();
+    for c in &file.classes {
+        for n in nets_of(c, nets) {
+            match &c.intent {
+                IntentKind::Power { amps: a, volts: v, .. } => {
+                    amps.insert(n.clone(), *a);
+                    if let Some(v) = v {
+                        volts.insert(n, (*v, format!("the intent of {}", c.class)));
+                    }
+                }
+                IntentKind::HighVoltage { volts: v, ac, .. } => {
+                    let peak = if *ac { v * std::f64::consts::SQRT_2 } else { *v };
+                    volts.insert(n, (peak, format!("the intent of {} (peak)", c.class)));
+                }
+                _ => {}
+            }
+        }
+    }
+    for d in &file.declarations {
+        if let DeclarationKind::Battery { volts: Some(v), .. } = d.kind {
+            for n in nets.iter().filter(|n| d.covers(n)) {
+                volts.insert(n.clone(), (v, "its battery declaration".to_owned()));
+            }
+        }
+    }
+    (volts, amps)
 }
 
 fn rule(name: String, class: &str, layer: Option<&str>, constraints: Vec<RuleConstraint>) -> CustomRule {
@@ -619,6 +886,47 @@ pub fn derive(classes: &[ClassIntent], stackup: &Stackup, limits: &Limits) -> (D
                     layers.join(", ")
                 ));
             }
+            IntentKind::HighVoltage { volts, ac, placement } => {
+                let peak = if *ac { volts * std::f64::consts::SQRT_2 } else { *volts };
+                let (mm, row) = ipc2221_spacing(peak, *placement);
+                let mm = r3(mm.max(limits.min_clearance_mm));
+                d.class_values_mm.insert("clearance".into(), mm);
+                d.layers.push(LayerValue {
+                    layer: "all".into(),
+                    width_mm: 0.0,
+                    min_width_mm: 0.0,
+                    max_width_mm: None,
+                    gap_mm: Some(mm),
+                    min_gap_mm: Some(mm),
+                    max_gap_mm: None,
+                    z_ohm: None,
+                    formula: format!(
+                        "{row}; for {} {volts} V{}",
+                        if *ac { "AC" } else { "DC" },
+                        if *ac {
+                            format!(", peak {peak:.0} V (x 1.414)")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                });
+                d.rules.push(format!("{prefix}clearance"));
+                d.rules.push(format!("{prefix}creepage"));
+                d.notes.push(format!(
+                    "every other net keeps {mm} mm from the class, through the air (clearance) and along the board's surface (creepage); KiCad's DRC checks both. IPC-2221's spacing is a minimum for bare boards: a product that must meet a safety standard (IEC 62368-1, IEC 60664-1) may need more, and slots in the board"
+                ));
+                if peak > 500.0 {
+                    warn(
+                        "INTENT_HV_ABOVE_TABLE",
+                        format!("{class}: {peak:.0} V is above the table's 500 V rows; its per-volt figure is used ({mm} mm); check the spacing against the standard your product must meet"),
+                    );
+                }
+                if *placement == HvPlacement::Internal {
+                    d.notes.push(
+                        "internal spacing assumes the class is routed only on inner layers; on an outer layer it needs external spacing (set where: external_uncoated)".into(),
+                    );
+                }
+            }
             IntentKind::Default => {}
         }
         out.push(d);
@@ -715,6 +1023,22 @@ pub fn custom_rules(classes: &[ClassIntent], derivation: &Derivation) -> Vec<Cus
                     cs.push(constraint(ConstraintKind::Skew, None, None, Some(*t)));
                 }
                 out.push(rule(format!("{prefix}length"), class, None, cs));
+            }
+            IntentKind::HighVoltage { .. } => {
+                if let Some(mm) = d.class_values_mm.get("clearance") {
+                    out.push(rule(
+                        format!("{prefix}clearance"),
+                        class,
+                        None,
+                        vec![constraint(ConstraintKind::Clearance, Some(*mm), None, None)],
+                    ));
+                    out.push(rule(
+                        format!("{prefix}creepage"),
+                        class,
+                        None,
+                        vec![constraint(ConstraintKind::Creepage, Some(*mm), None, None)],
+                    ));
+                }
             }
             IntentKind::Plane { .. } | IntentKind::Default => {}
         }
@@ -1164,5 +1488,74 @@ mod tests {
     fn a_via_carries_about_an_amp() {
         let a = via_amps(0.3, 10.0);
         assert!((0.5..2.0).contains(&a), "{a}");
+    }
+
+    #[test]
+    fn high_voltage_gives_ipc2221_clearance_and_creepage() {
+        // IPC-2221 Table 6-1 rows, B1 / B2 / A5.
+        assert_eq!(ipc2221_spacing(12.0, HvPlacement::ExternalUncoated).0, 0.1);
+        assert_eq!(ipc2221_spacing(48.0, HvPlacement::ExternalUncoated).0, 0.6);
+        assert_eq!(ipc2221_spacing(325.0, HvPlacement::ExternalUncoated).0, 2.5);
+        assert_eq!(ipc2221_spacing(325.0, HvPlacement::Internal).0, 0.25);
+        assert_eq!(ipc2221_spacing(325.0, HvPlacement::ExternalCoated).0, 0.8);
+        // Above 500 V: the 500 V figure and the per-volt figure over it.
+        let (mm, row) = ipc2221_spacing(1000.0, HvPlacement::ExternalUncoated);
+        assert!((mm - 5.0).abs() < 1e-9, "{mm}");
+        assert!(row.contains("above 500 V"), "{row}");
+        // 230 V AC is 325 V peak: 2.5 mm on bare outer layers, as clearance and creepage rules.
+        let nets: Vec<String> = ["AC_L", "AC_N", "+5V", "VBAT", "GND"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let classes: Vec<ClassIntent> = serde_json::from_value(serde_json::json!([
+            { "class": "MAINS", "nets": ["AC_L", "AC_N"], "kind": "high_voltage", "volts": 230, "ac": true }
+        ]))
+        .unwrap();
+        assert!(validate(&classes, &nets, &four_layer()).is_ok());
+        let (d, findings) = derive(&classes, &four_layer(), &limits());
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(d.classes[0].class_values_mm["clearance"], 2.5);
+        assert!(
+            d.classes[0].layers[0].formula.contains("301-500 V"),
+            "{}",
+            d.classes[0].layers[0].formula
+        );
+        let rules = custom_rules(&classes, &d);
+        let kinds: Vec<(&str, ConstraintKind)> =
+            rules.iter().map(|r| (r.name.as_str(), r.constraints[0].kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("thingsvu:MAINS:clearance", ConstraintKind::Clearance),
+                ("thingsvu:MAINS:creepage", ConstraintKind::Creepage)
+            ]
+        );
+        assert_eq!(rules[1].constraints[0].min, Some(2_500_000));
+        // Declarations: a battery and a low-voltage net; the hazard view sees all three.
+        let mut file = IntentFile {
+            classes,
+            ..Default::default()
+        };
+        file.declarations = serde_json::from_value(serde_json::json!([
+            { "kind": "battery", "nets": ["VBAT"], "protected": true, "protection": "DW01 and FS8205", "volts": 4.2 },
+            { "kind": "low_voltage", "nets": ["+5V"], "reason": "a USB rail" }
+        ]))
+        .unwrap();
+        assert!(validate_declarations(&file.declarations, &file.classes, &nets).is_ok());
+        let d = declared(&file, &nets);
+        assert_eq!(d.high_voltage.len(), 2);
+        assert_eq!(d.battery.get("VBAT"), Some(&true));
+        assert!(d.low_voltage.contains_key("+5V"));
+        let (volts, _) = rail_values(&file, &nets);
+        assert_eq!(volts["VBAT"].0, 4.2);
+        assert!((volts["AC_L"].0 - 325.27).abs() < 0.01);
+        // A low-voltage declaration on a high-voltage net, or without a reason, is refused.
+        let both: Vec<Declaration> =
+            serde_json::from_value(serde_json::json!([{ "kind": "low_voltage", "nets": ["AC_L"], "reason": "x" }]))
+                .unwrap();
+        assert!(validate_declarations(&both, &file.classes, &nets).is_err());
+        let no_reason: Vec<Declaration> =
+            serde_json::from_value(serde_json::json!([{ "kind": "low_voltage", "nets": ["+5V"] }])).unwrap();
+        assert!(validate_declarations(&no_reason, &file.classes, &nets).is_err());
     }
 }

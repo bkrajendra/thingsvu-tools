@@ -52,6 +52,7 @@ fn constraint_type(k: kicad_domain::rules::ConstraintKind) -> kicad_ipc::proto::
         K::ConnectionWidth => T::CrctConnectionWidth,
         K::SilkClearance => T::CrctSilkClearance,
         K::CourtyardClearance => T::CrctCourtyardClearance,
+        K::Creepage => T::CrctCreepage,
     }
 }
 

@@ -1,6 +1,6 @@
 # Plan: readiness, evidence, safety limits, repair plans, and part identity (Phase 22)
 
-Status: planned 1 Dec 2026, after v0.16.0. Decisions Y1 to Y6 need the project owner's review before the phase starts. The task list is in [tasks.md](tasks.md), Phase 22. This page holds the reasoning: what each piece is for, what already exists, how it fits, and the decisions.
+Status: planned and built 1 Dec 2026, released as v0.17.0. The project owner took the recommended choice for each of Y1 to Y6, with the refinements listed under [Decisions](#decisions). The task list, with a review note per task, is in [tasks.md](tasks.md), Phase 22. This page holds the reasoning: what each piece is for, what already exists, how it fits, and the decisions.
 
 ## Why
 
@@ -113,16 +113,18 @@ Ratings: a part's voltage, power, and current from its fields (`Voltage`, `Power
 
 **Exit criteria.** On the regulator board: the verdict is `blocked` while it is unrouted, with the routing stage, the codes, and the tools to use; a repair plan fixes silkscreen on pads and stale intent, and the re-check marks them fixed; routed and DRC-clean it is `candidate` with its warnings listed, and `ready` once they are fixed or accepted; the journal holds every apply with its checks, assumptions, and DRC before and after; a net named `AC_L` makes the verdict `needs_input` until a `high_voltage` intent gives a clearance that DRC enforces; a 6.3 V capacitor on a 5 V rail is `RATING_LOW`; an imported part shows where it came from, and editing its footprint makes it `PART_CHANGED`.
 
-## Decisions for the project owner's review
+## Decisions
 
-| | Decision | Proposal |
+Taken by the project owner on 1 Dec 2026: the recommended choice for each, with these refinements.
+
+| | Decision | Taken |
 |---|---|---|
-| Y1 | What `ready` means | Every check of the stage ran, no blocking findings, and no warnings left unless accepted. Accepting is per code and object, with a reason, kept in `.thingsvu/accepted.json`, listed in every verdict. Alternative: warnings never stop `ready` (too lenient for ordering boards) |
-| Y2 | The journal | On by default, `.thingsvu/journal.jsonl`, append-only, rotated at 5 MB, meant to be committed with the project; a server setting turns it off. Alternative: off by default (the history is lost by default) |
-| Y3 | Hazard detection | Heuristic, so it can raise false alarms; it stops at `needs_input`, never refuses an edit, and one declaration per net (`low_voltage` with a reason, or a `high_voltage` / `battery` intent) clears it for good. The tools never say a design is safe |
-| Y4 | Repair scope | Only the determined fixes in the table; never locked items; one round by default, three at most, stopping when nothing changes; "fixed" only from a re-check |
-| Y5 | Derating | Capacitors rated at least 1.5 × the rail voltage (2 × for tantalum and polymer); fuses and ferrites at least 1.25 × the rail current. Server settings can change both |
-| Y6 | Identity fields | `thingsvu_source` and `thingsvu_check`, hidden, written only through plans, never on parts the user did not touch through a plan |
+| Y1 | What `ready` means | Strict: every check of the stage ran, no blocking findings, and every warning fixed or accepted. Accepting is per code and object, with a reason and who, kept in `.thingsvu/accepted.json`, listed in every verdict. **Refinements:** an acceptance lapses when its object changes (a part's symbol, value, footprint, place, side, or turn; a net's tracks and vias), and is then listed as lapsed; findings that only inform (`RATING_UNKNOWN`, `PART_UNVERIFIED`) never stop `ready`. Blocking findings cannot be accepted, and hazards are declared, not accepted |
+| Y2 | The journal | On by default, `.thingsvu/journal.jsonl`, append-only, meant to be committed with the project; `"journal": false` in config.json, `--no-journal`, or `THINGSVU_JOURNAL=off` turns it off. **Refinements:** an entry holds a summary, the checks and DRC counts before and after, and a hash of the plan as shown, not the plan; at 5 MB it moves to `journal.1.jsonl`; reviews and estimates are recorded only with `record: true` |
+| Y3 | Hazard detection | A heuristic that stops at `needs_input`, never refuses an edit, and never says a design is safe. **Triggers:** net names with AC, MAINS, LINE, LIVE, NEUTRAL, VAC, a net named L or N, HV, a voltage of 50 V or more in the name; varistors, X and Y capacitors, mains connectors and AC-DC modules, transformers, isolators between two grounds; batteries (VBAT, BAT, CELL, battery holders, chargers). One declaration per net clears it: a `high_voltage` class, a `battery` declaration, or `low_voltage` with a reason |
+| Y4 | Repair scope | Only the determined fixes in the table; never locked items; one round by default, three at most, stopping when a round fixes nothing; "fixed" only from the review afterwards. **Refinement:** repairs never move parts or route; such findings are listed with their tool |
+| Y5 | Derating | Ceramic and aluminium capacitors rated at least 1.5 × the rail voltage, tantalum and polymer 2 ×; fuses and ferrites at least 1.25 × the rail current. **Refinement:** resistor power at least 2 × what it dissipates, where that is known (across a rail and ground, V²/R; between two rails with intent currents, I²R). `"derating"` in config.json changes any factor. Below the rail itself is `RATING_EXCEEDED` (blocks) |
+| Y6 | Identity fields | `thingsvu_source` and `thingsvu_check`, hidden, written only by the tools (`lib_apply_plan` on the library symbol, `sch_set_fields_plan` with `source` for a lookup's answers), never on parts the user did not touch through a plan; `sch_set_fields_plan` refuses them as fields. They are left out of the BOM's columns |
 
 ## Risks
 

@@ -32,11 +32,25 @@ mod jobs;
 mod library_tools;
 #[path = "pcb_tools.rs"]
 mod pcb_tools;
+#[path = "readiness_tools.rs"]
+mod readiness_tools;
+#[path = "repair_tools.rs"]
+mod repair_tools;
 #[path = "vendor_zip.rs"]
 mod vendor_zip;
 
 const INSTRUCTIONS: &str =
-    "KiCad schematic and board tools. Start with session_status to see the KiCad installs and what each \
+    "KiCad schematic and board tools. Asked whether a design is done or ready to order, call \
+design_readiness (with the schematic's and the board's sessions): one verdict, ready, candidate, \
+blocked, or needs_input, per stage and overall, with each finding's fix tool and the next three steps; it covers \
+the checks it lists, never more. For findings, sch_repair_plan and pcb_repair_plan build one plan of the fixes \
+that have a single right answer (silkscreen, stale intent, footprints from the library, annotation), apply it \
+with sch_apply_plan or pcb_apply_plan, and the review runs again to say what was fixed; everything else is \
+listed with its tool. A warning the user decides is fine is accepted with readiness_accept (their reason). \
+Mains, high-voltage, and battery nets stop the verdict at needs_input until declared with pcb_intent_plan \
+(a high_voltage class gives IPC-2221 clearance and creepage rules; battery and low_voltage declarations); \
+never decide that for the user. Every apply is kept in the project's journal (journal_list). \
+Start with session_status to see the KiCad installs and what each \
 session can do, then session_open (a .kicad_sch) or pcb_open (a .kicad_pcb), or create: true for a \
 new schematic. Use the headless or gui provider with KiCad 11; with KiCad 10 (or a file no editor \
 has open) use the file provider, which edits the file itself and checks the result with kicad-cli \
@@ -90,6 +104,10 @@ pub struct Options {
     pub read_only: bool,
     /// The optional external autorouter; none unless configured.
     pub freerouting: Option<kicad_cli_runner::freerouting::Freerouting>,
+    /// Do not write the project journal (Y2: it is on unless turned off).
+    pub no_journal: bool,
+    /// How far under their ratings parts must work (Y5).
+    pub derating: kicad_domain::ratings::Derating,
 }
 
 struct State {
@@ -109,6 +127,10 @@ struct State {
     lib_plans: Mutex<library_tools::LibPlans>,
     /// Background jobs (Phase 19.6).
     jobs: jobs::Jobs,
+    /// Plans as they were shown, for the journal (Phase 22.2).
+    plan_notes: Mutex<BTreeMap<String, readiness_tools::PlanNote>>,
+    /// Repair plans waiting to be applied (Phase 22.4).
+    repairs: Mutex<BTreeMap<String, repair_tools::RepairPending>>,
 }
 
 #[derive(Clone)]
@@ -329,6 +351,27 @@ pub struct SheetPlanArgs {
 }
 
 /// A session and, in a hierarchical design, one sheet of it (Phase 17).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SchReviewArgs {
+    pub session_id: String,
+    /// The sheet instance to review (see sch_hierarchy); default the root.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    /// Keep the review's verdict in the project's journal.
+    #[serde(default)]
+    pub record: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BomReviewArgs {
+    pub session_id: String,
+    /// Keep the review's verdict in the project's journal.
+    #[serde(default)]
+    pub record: bool,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SheetArgs {
@@ -757,6 +800,11 @@ pub struct SetFieldsPlanArgs {
     /// several times the fields are shared by every instance.
     #[serde(default)]
     pub sheet: Option<String>,
+    /// Where the part numbers came from, when they are a lookup's answers (e.g. `pcbparts`): each
+    /// part given an LCSC or MPN here is recorded as coming from it (thingsvu_source
+    /// `pcbparts:<number>`, thingsvu_check `lookup`), so bom_review can tell it apart.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1039,6 +1087,8 @@ impl KicadAiServer {
                 pending_updates: Mutex::new(BTreeMap::new()),
                 lib_plans: Mutex::new(Default::default()),
                 jobs: jobs::Jobs::default(),
+                plan_notes: Mutex::new(BTreeMap::new()),
+                repairs: Mutex::new(BTreeMap::new()),
             }),
             tool_router: Self::tool_router()
                 + Self::pcb_router()
@@ -1047,7 +1097,9 @@ impl KicadAiServer {
                 + Self::library_router()
                 + Self::job_router()
                 + Self::intent_router()
-                + Self::estimate_router(),
+                + Self::estimate_router()
+                + Self::readiness_router()
+                + Self::repair_router(),
         }
     }
 
@@ -2202,9 +2254,11 @@ reports whether sch_tidy_plan can redraw it (it handles one sheet of parts joine
 and power symbols, with no-connect flags kept on their pins; buses, global labels, and hierarchical sheets are refused) and how \
 much it would change. `sheet` reviews one sheet of a hierarchical design (default the root); a \
 hierarchical design also gets a `hierarchy` block with the checks between sheet pins and labels across \
-every sheet. Read-only. Use sch_render to see it."
+every sheet. A `readiness` block gives the schematic's verdict (ready, candidate, blocked, needs_input) from these \
+checks, KiCad's ERC, and hazard detection (mains, high-voltage, and battery nets and parts), each finding with \
+the tool that fixes it. record: true keeps it in the project's journal. Read-only. Use sch_render to see it."
     )]
-    pub async fn sch_review(&self, Parameters(args): Parameters<SheetArgs>) -> CallToolResult {
+    pub async fn sch_review(&self, Parameters(args): Parameters<SchReviewArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         let session = match self.session(&args.session_id).await {
             Ok(s) => s,
@@ -2262,34 +2316,31 @@ every sheet. Read-only. Use sch_render to see it."
             .collect();
         let counts = plan.counts();
         let tidy_possible = blockers.is_empty() && sheet.is_none();
-        envelope::ok(
-            &cid,
-            serde_json::json!({
-                "sheet": sheet.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| "/".into()),
-                "hierarchy": hierarchy,
-                "parts": design.symbols.len() - power,
-                "power_symbols": power,
-                "wires": design.wires.len(),
-                "labels": design.labels.len(),
-                "junctions": design.junctions.len(),
-                "notes_and_graphics": design.annotations,
-                "unsupported_items": design.unsupported,
-                "problems": problems,
-                "readability": plan.readability_before,
-                "tidy": {
-                    "possible": tidy_possible,
-                    "sub_sheet": sheet.is_some().then_some("sch_tidy_plan redraws the root sheet only"),
-                    "blockers": blockers,
-                    "would_move": counts.moves,
-                    "would_remove": counts.removals,
-                    "would_remove_items": plan.removals.iter().map(|r| r.description.clone()).collect::<Vec<_>>(),
-                    "would_add": plan.operations.len(),
-                    "already_tidy": plan.findings.iter().any(|f| f.code == "NOTHING_TO_CHANGE"),
-                },
-            }),
-            live(&session),
-            vec![],
-        )
+        let mut body = serde_json::json!({
+            "sheet": sheet.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| "/".into()),
+            "hierarchy": hierarchy,
+            "parts": design.symbols.len() - power,
+            "power_symbols": power,
+            "wires": design.wires.len(),
+            "labels": design.labels.len(),
+            "junctions": design.junctions.len(),
+            "notes_and_graphics": design.annotations,
+            "unsupported_items": design.unsupported,
+            "problems": problems,
+            "readability": plan.readability_before,
+            "tidy": {
+                "possible": tidy_possible,
+                "sub_sheet": sheet.is_some().then_some("sch_tidy_plan redraws the root sheet only"),
+                "blockers": blockers,
+                "would_move": counts.moves,
+                "would_remove": counts.removals,
+                "would_remove_items": plan.removals.iter().map(|r| r.description.clone()).collect::<Vec<_>>(),
+                "would_add": plan.operations.len(),
+                "already_tidy": plan.findings.iter().any(|f| f.code == "NOTHING_TO_CHANGE"),
+            },
+        });
+        body["readiness"] = self.sch_readiness(&session, &body).await;
+        envelope::ok(&cid, body, live(&session), vec![])
     }
 
     #[tool(
@@ -2583,16 +2634,25 @@ the same value written two ways (10k and 10K), parts left out of the BOM that go
 on top of each other, and parts with no manufacturer part number (field MPN), manufacturer, or supplier \
 part number (field LCSC, Mouser, DigiKey). Returns the issues and a list of lookups to do, each with a \
 search hint. The server looks nothing up itself: parts_lookup turns the lookups into the calls to make on \
-the pcbparts MCP, then record the answers with sch_set_fields_plan. Read-only."
+the pcbparts MCP, then record the answers with sch_set_fields_plan. Also checks each part's rating against \
+its rail (capacitor voltage, fuse and ferrite current, resistor power, with the derating factors; RATING_LOW, \
+RATING_EXCEEDED, RATING_UNKNOWN) and its identity (thingsvu_source and thingsvu_check, written by lib_apply_plan \
+and by recorded lookups: PART_UNVERIFIED, PART_CHANGED when its footprint or pins changed since it was checked). \
+A `readiness` block gives the parts' verdict. record: true keeps it in the project's journal. Read-only."
     )]
-    pub async fn bom_review(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
+    pub async fn bom_review(&self, Parameters(args): Parameters<BomReviewArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         let session = match self.session(&args.session_id).await {
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
         match self.project_design(&session).await {
-            Ok(design) => envelope::ok(&cid, kicad_domain::bom::review(&design), live(&session), vec![]),
+            Ok(design) => {
+                let mut body = serde_json::to_value(kicad_domain::bom::review(&design)).unwrap_or_default();
+                let readiness = self.bom_extras(&session, &design, &mut body).await;
+                body["readiness"] = readiness;
+                envelope::ok(&cid, body, live(&session), vec![])
+            }
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -2710,8 +2770,46 @@ else changes and every net is checked unchanged after applying; each field is re
             })
             .collect();
         let plan = async {
+            let mut edits = edits;
+            let identity_fields = [kicad_domain::identity::SOURCE_FIELD, kicad_domain::identity::CHECK_FIELD];
+            if edits
+                .iter()
+                .any(|e| e.fields.iter().any(|(k, _)| identity_fields.contains(&k.as_str())))
+            {
+                return Err(ToolError::new(
+                    ErrorCode::InvalidArgument,
+                    "thingsvu_source and thingsvu_check are written by the tools (lib_apply_plan, or source here for a lookup's answers)",
+                ));
+            }
             let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
             let design = session.design_on(sheet.as_ref()).await?;
+            // A lookup's answers carry where they came from (Phase 22.5).
+            if let Some(source) = args.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if source.len() > 40 || source.contains(char::is_whitespace) {
+                    return Err(ToolError::new(ErrorCode::InvalidArgument, "source is one short word, e.g. pcbparts"));
+                }
+                for e in &mut edits {
+                    let get = |k: &str| e.fields.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+                    let Some(number) = get("LCSC").or_else(|| get("MPN")).filter(|n| !n.trim().is_empty()) else {
+                        continue;
+                    };
+                    let Some(s) = design.symbols.iter().find(|s| s.reference == e.reference) else { continue };
+                    // A part with a record (an import's, with its checks) keeps it.
+                    if s.properties.contains_key(kicad_domain::identity::SOURCE_FIELD) {
+                        continue;
+                    }
+                    let footprint = get("Footprint").unwrap_or_else(|| s.footprint.clone());
+                    let ids = kicad_domain::identity::fields(
+                        &format!("{source}:{}", number.trim()),
+                        "lookup",
+                        &kicad_domain::stamp::today(),
+                        &s.library_id,
+                        &footprint,
+                        None,
+                    );
+                    e.fields.extend(ids);
+                }
+            }
             let nets = session.netlist().await?;
             let mut plan = kicad_domain::bom::plan_set_fields(&design, &nets, &edits);
             plan.target_sheet = sheet.map(|mut s| {
@@ -3037,6 +3135,17 @@ returns the earlier result."
                     "confirm must be true; show the plan to the user first",
                 ),
             );
+        }
+        if args.plan_id.starts_with("repairplan-") {
+            if !(8..=128).contains(&args.idempotency_key.len()) {
+                return envelope::error(
+                    &cid,
+                    &ToolError::new(ErrorCode::InvalidArgument, "idempotency_key must be 8–128 characters"),
+                );
+            }
+            return self
+                .apply_repair(&args.session_id, &args.plan_id, &args.idempotency_key, None, false)
+                .await;
         }
         match self.session(&args.session_id).await {
             Ok(session) => {
@@ -3429,6 +3538,21 @@ applying, and verification."
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for KicadAiServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let name = request.name.to_string();
+        let args = request.arguments.clone().unwrap_or_default();
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let response = self.tool_router.call(tcc).await?;
+        if let rmcp::model::CallToolResponse::Complete(result) = &response {
+            self.after_tool(&name, &args, result).await;
+        }
+        Ok(response)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))

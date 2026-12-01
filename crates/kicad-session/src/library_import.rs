@@ -41,6 +41,9 @@ pub struct PartRequest {
     pub model_from_footprint: Option<String>,
     /// The part's height, for a placeholder box (default: the symbol's `Height` field).
     pub height_mm: Option<f64>,
+    /// Where the part came from (`zip:<file>`, `text`, `file:<name>`), written to the symbol's
+    /// `thingsvu_source` field with its checks in `thingsvu_check` (Phase 22.5).
+    pub source: Option<String>,
 }
 
 /// One part, ready to write.
@@ -264,7 +267,7 @@ pub async fn plan_import(
         for (n, v) in &req.fields {
             fields.push((n.clone(), v.clone(), true));
         }
-        let (symbol_text, symbol_facts) =
+        let (mut symbol_text, symbol_facts) =
             kicad_sexpr::library::prepare_symbol(&symbol_lib, req.symbol_name.as_deref(), &symbol_name, &fields)
                 .map_err(|e| err(format!("{mpn}: {e}")))?;
         // The 3D model (X2: nothing is downloaded).
@@ -359,6 +362,29 @@ pub async fn plan_import(
             None => (None, ModelSource::None),
         };
         findings.extend(check_part(Some(&symbol_facts), footprint.as_ref()));
+        // Where the part came from and what was checked (Phase 22.5): hidden fields on the
+        // library symbol, which every placed copy inherits.
+        if let Some(source) = &req.source {
+            let pins: Vec<String> = symbol_facts.pins.iter().map(|p| p.0.clone()).collect();
+            let pads: Vec<String> = footprint
+                .as_ref()
+                .map(|f| f.pads.iter().map(|p| p.number.clone()).collect())
+                .unwrap_or_default();
+            let identity = kicad_domain::identity::fields(
+                source,
+                kicad_domain::identity::result_of(&findings),
+                &kicad_domain::stamp::today(),
+                &symbol_name,
+                &footprint_id,
+                footprint.as_ref().map(|_| (pins.as_slice(), pads.as_slice())),
+            );
+            fields.retain(|(n, _, _)| !identity.contains_key(n));
+            fields.extend(identity.into_iter().map(|(n, v)| (n, v, true)));
+            symbol_text =
+                kicad_sexpr::library::prepare_symbol(&symbol_lib, req.symbol_name.as_deref(), &symbol_name, &fields)
+                    .map_err(|e| err(format!("{mpn}: {e}")))?
+                    .0;
+        }
         if existing_symbols.contains(&symbol_name) && !replace {
             findings.push(Finding {
                 severity: Severity::Error,

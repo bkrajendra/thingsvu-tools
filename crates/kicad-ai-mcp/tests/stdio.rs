@@ -115,11 +115,13 @@ async fn lists_tools_and_returns_envelopes() {
             "checkpoint_diff",
             "checkpoint_list",
             "checkpoint_restore",
+            "design_readiness",
             "fp_get",
             "fp_search",
             "job_cancel",
             "job_status",
             "job_wait",
+            "journal_list",
             "lib_apply_plan",
             "lib_check",
             "lib_import_plan",
@@ -153,6 +155,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_place_plan",
             "pcb_reload",
             "pcb_render",
+            "pcb_repair_plan",
             "pcb_review",
             "pcb_route_plan",
             "pcb_rules",
@@ -166,6 +169,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_track_edit_plan",
             "pcb_update_from_schematic_plan",
             "pcb_zone_plan",
+            "readiness_accept",
             "sch_annotate_plan",
             "sch_apply_plan",
             "sch_arrange_plan",
@@ -186,6 +190,7 @@ async fn lists_tools_and_returns_envelopes() {
             "sch_plan_changes",
             "sch_reconnect_plan",
             "sch_render",
+            "sch_repair_plan",
             "sch_review",
             "sch_run_erc",
             "sch_save",
@@ -7159,6 +7164,19 @@ async fn live_hierarchy_read_tools() {
 }
 
 /// Applies a schematic plan with a fresh key and returns the result.
+/// The reference of the BOM line with this value.
+async fn ref_of_value(mcp: &mut Mcp, id: &Value, value: &str) -> String {
+    let bom = mcp.call("bom_get", json!({ "session_id": id })).await;
+    bom["result"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["value"] == value)
+        .and_then(|r| r["references"][0].as_str())
+        .unwrap_or_else(|| panic!("no {value} in {bom}"))
+        .to_owned()
+}
+
 async fn apply_sch_plan(mcp: &mut Mcp, id: &Value, plan: &Value, key: &str) -> Value {
     assert_eq!(plan["ok"], true, "{plan}");
     mcp.call(
@@ -7942,6 +7960,62 @@ async fn live_parts_imported_into_the_project_library() {
     for mpn in ["TV-LDO33", "TV-WIFI-MOD", "TV-USBC-6P", "C000001"] {
         assert!(bom.contains(mpn), "{mpn} in the BOM: {bom}");
     }
+    assert!(
+        !bom.contains("thingsvu_check"),
+        "the identity record is not a BOM column: {bom}"
+    );
+
+    // Phase 22.5: each imported part shows where it came from and what was checked; a new
+    // footprint makes it PART_CHANGED; the identity fields are the tools' own.
+    let lib = std::fs::read_to_string(dir.join("libraries/thingsvu.kicad_sym")).unwrap();
+    assert!(
+        lib.contains("\"thingsvu_source\" \"text\""),
+        "the library symbol keeps its source"
+    );
+    let review = mcp.call("bom_review", json!({ "session_id": id })).await;
+    println!("IDENTITY {}", review["result"]["identity"]);
+    let ids = review["result"]["identity"].as_array().unwrap().clone();
+    assert_eq!(ids.len(), 3, "{review}");
+    assert!(
+        ids.iter().all(|p| p["state"] == "verified" && p["source"] == "text"),
+        "{review}"
+    );
+    let ldo_ref = ref_of_value(&mut mcp, &id, "TV-LDO33").await;
+    let changed = mcp
+        .call(
+            "sch_set_fields_plan",
+            json!({ "session_id": id, "edits": [{ "reference": ldo_ref, "fields": { "Footprint": "Package_TO_SOT_SMD:SOT-23-5" } }] }),
+        )
+        .await;
+    let applied = apply_sch_plan(&mut mcp, &id, &changed, &format!("lib-change-{}", std::process::id())).await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    let refused = mcp
+        .call(
+            "sch_set_fields_plan",
+            json!({ "session_id": id, "edits": [{ "reference": ldo_ref, "fields": { "thingsvu_source": "made up" } }] }),
+        )
+        .await;
+    assert_eq!(
+        refused["ok"], false,
+        "the identity fields are the tools' own: {refused}"
+    );
+    let review = mcp.call("bom_review", json!({ "session_id": id })).await;
+    let issues = review["result"]["issues"].to_string();
+    println!("IDENTITY after {} issues {issues}", review["result"]["identity"]);
+    assert!(
+        review["result"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "PART_CHANGED" && i["references"][0] == ldo_ref.as_str()),
+        "{issues}"
+    );
+    assert!(
+        review["result"]["readiness"]["warnings"]
+            .to_string()
+            .contains("PART_CHANGED"),
+        "{review}"
+    );
     mcp.call("session_close", json!({ "session_id": id })).await;
 
     // On a board, with their footprints and models.
@@ -9138,6 +9212,517 @@ async fn live_estimates() {
     assert!(
         est["result"]["findings"].to_string().contains("IMPEDANCE_STEP"),
         "{est}"
+    );
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// The items of a readiness block's list (`blocking`, `needs_input`, `warnings`, `informs`).
+fn readiness_items<'a>(r: &'a Value, list: &str) -> Vec<&'a Value> {
+    r[list].as_array().map(|a| a.iter().collect()).unwrap_or_default()
+}
+
+fn has_code(r: &Value, list: &str, code: &str) -> bool {
+    readiness_items(r, list).iter().any(|i| i["code"] == code)
+}
+
+/// Phase 22 exit criteria on the regulator board (G1, G2, G4, G5): blocked while unrouted, with the
+/// routing stage, the codes, and the tool to use; a repair plan fixes silkscreen on pads and stale
+/// intent, and the review afterwards marks them fixed; routed, its warnings are listed (candidate)
+/// and accepted with reasons (ready); a 6.3 V capacitor on +5V is RATING_LOW; a footprint the
+/// library symbol names is put back by sch_repair_plan; the journal holds every apply with its
+/// checks, assumptions, and DRC before and after.
+#[tokio::test]
+async fn live_readiness_repair_and_journal() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") || !freerouting_configured() {
+        eprintln!("skipped: set KICAD_LIVE=1 and configure Freerouting");
+        return;
+    }
+    let pcb = board_fixture("ready", false);
+    let dir = pcb.parent().unwrap().to_path_buf();
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("ready-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
+    let place = mcp
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"],
+        true
+    );
+
+    // 1. Unrouted: blocked, at the routing stage, with the tool to use.
+    let ready = mcp.call("design_readiness", json!({ "board_session_id": id })).await;
+    assert_eq!(ready["ok"], true, "{ready}");
+    let r = &ready["result"];
+    println!("READY unrouted verdict {} next {}", r["verdict"], r["next"]);
+    assert_eq!(r["verdict"], "blocked", "{r}");
+    let unrouted = readiness_items(r, "blocking")
+        .into_iter()
+        .find(|i| i["code"] == "drc:unconnected_items")
+        .cloned()
+        .unwrap_or_else(|| panic!("unrouted connections block: {r}"));
+    assert_eq!(unrouted["stage"], "routing");
+    assert_eq!(unrouted["retry"], "after_fix");
+    assert!(
+        unrouted["fix"].as_str().unwrap().contains("pcb_autoroute_plan"),
+        "{unrouted}"
+    );
+    assert!(r["next"][0].as_str().unwrap().contains("pcb_autoroute_plan"), "{r}");
+    let routing = r["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "routing")
+        .unwrap();
+    assert_eq!(routing["verdict"], "blocked");
+    // The schematic was not given, and the verdict says so.
+    assert!(
+        r["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "sch_review" && c["ran"] == false),
+        "{r}"
+    );
+    assert!(r["note"].as_str().unwrap().contains("not a guarantee"), "{r}");
+
+    // 2. Intent, then its class changed by hand: stale.
+    let intent = mcp
+        .call(
+            "pcb_intent_plan",
+            json!({ "session_id": id, "classes": [{ "class": "P5V", "kind": "power", "nets": ["+5V"], "amps": 0.5 }] }),
+        )
+        .await;
+    assert_eq!(intent["ok"], true, "{intent}");
+    assert!(intent["result"]["assumed"].is_array(), "{intent}");
+    assert_eq!(apply_board(&mut mcp, &id, &intent, &key("intent")).await["ok"], true);
+    let by_hand = mcp
+        .call(
+            "pcb_rules_plan",
+            json!({ "session_id": id, "net_classes": [{ "name": "P5V", "track_width_mm": 0.15 }] }),
+        )
+        .await;
+    assert_eq!(apply_board(&mut mcp, &id, &by_hand, &key("by-hand")).await["ok"], true);
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rd = &review["result"]["readiness"];
+    assert!(has_code(rd, "warnings", "INTENT_STALE"), "{rd}");
+    let silk_before: Vec<String> = readiness_items(rd, "warnings")
+        .iter()
+        .chain(readiness_items(rd, "blocking").iter())
+        .filter_map(|i| i["code"].as_str())
+        .filter(|c| c.starts_with("drc:silk_"))
+        .map(str::to_owned)
+        .collect();
+    println!("READY silk before {silk_before:?}");
+
+    // 3. The repair plan: silkscreen and the stale intent, applied as one plan, then checked.
+    let repair = mcp
+        .call("pcb_repair_plan", json!({ "session_id": id, "rounds": 2 }))
+        .await;
+    assert_eq!(repair["ok"], true, "{repair}");
+    let tools: Vec<&str> = repair["result"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["tool"].as_str())
+        .collect();
+    println!(
+        "READY repair steps {tools:?} not automatic {}",
+        repair["result"]["not_automatic"].as_array().unwrap().len()
+    );
+    assert!(tools.contains(&"pcb_intent_plan"), "{repair}");
+    if !silk_before.is_empty() {
+        assert!(tools.contains(&"pcb_silk_tidy_plan"), "{repair}");
+    }
+    assert!(
+        repair["result"]["not_automatic"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["finding"] == "drc:unconnected_items"),
+        "routing is not a repair: {repair}"
+    );
+    let repaired = apply_board(&mut mcp, &id, &repair, &key("repair")).await;
+    println!(
+        "READY repaired fixed {} remaining {} new {} outcomes {}",
+        repaired["result"]["fixed"],
+        repaired["result"]["remaining"],
+        repaired["result"]["new"],
+        repaired["result"]["outcomes"]
+    );
+    assert_eq!(repaired["ok"], true, "{repaired}");
+    let outcome = |code: &str| -> Vec<String> {
+        repaired["result"]["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["code"] == code)
+            .map(|o| o["result"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(outcome("INTENT_STALE"), vec!["fixed"], "{repaired}");
+    if silk_before.iter().any(|c| c == "drc:silk_over_copper") {
+        assert_eq!(
+            outcome("drc:silk_over_copper"),
+            vec!["fixed"],
+            "silkscreen on pads: {repaired}"
+        );
+    }
+    let again = apply_board(&mut mcp, &id, &repair, &key("repair-again")).await;
+    assert_eq!(again["ok"], false, "a repair plan is applied once: {again}");
+
+    // 4. Routed: no blocker left at the routing stage.
+    let plan = mcp
+        .call(
+            "pcb_autoroute_plan",
+            json!({ "session_id": id, "passes": 20, "time_limit_s": 180 }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let routed = apply_board(&mut mcp, &id, &plan, &key("route")).await;
+    assert_eq!(routed["ok"], true, "{routed}");
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rd = review["result"]["readiness"].clone();
+    println!(
+        "READY routed verdict {} blocking {} warnings {}",
+        rd["verdict"], rd["blocking"], rd["warnings"]
+    );
+    assert!(!has_code(&rd, "blocking", "drc:unconnected_items"), "{rd}");
+    assert!(
+        rd["checks"].as_array().unwrap().iter().all(|c| c["ran"] == true),
+        "{rd}"
+    );
+    assert_eq!(rd["blocking"], json!([]), "routed and DRC-clean: {rd}");
+    // A battery declared without protection: a warning, so a candidate.
+    let declare = mcp
+        .call(
+            "pcb_intent_plan",
+            json!({ "session_id": id, "declare": [{ "kind": "battery", "nets": ["+5V"], "protected": false, "volts": 5.0 }] }),
+        )
+        .await;
+    assert_eq!(declare["ok"], true, "{declare}");
+    assert_eq!(apply_board(&mut mcp, &id, &declare, &key("battery")).await["ok"], true);
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rd = review["result"]["readiness"].clone();
+    println!("READY declared verdict {} warnings {}", rd["verdict"], rd["warnings"]);
+    assert_eq!(rd["verdict"], "candidate", "its warnings remain: {rd}");
+    assert!(has_code(&rd, "warnings", "BATTERY_UNPROTECTED"), "{rd}");
+
+    // 5. Each warning accepted with a reason: ready, and the acceptances are listed.
+    let blocked = mcp
+        .call(
+            "readiness_accept",
+            json!({ "session_id": id, "code": "NO_OUTLINE", "reason": "test" }),
+        )
+        .await;
+    assert_eq!(blocked["ok"], false, "a blocking finding cannot be accepted: {blocked}");
+    for w in rd["warnings"].as_array().unwrap() {
+        let objects: Vec<&str> = w["objects"]
+            .as_array()
+            .map(|o| o.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let objects = if objects.is_empty() { vec![""] } else { objects };
+        for o in objects {
+            let accepted = mcp
+                .call(
+                    "readiness_accept",
+                    json!({ "session_id": id, "code": w["code"], "object": o, "reason": "looked at for the test board: acceptable here", "by": "test" }),
+                )
+                .await;
+            assert_eq!(accepted["ok"], true, "{accepted}");
+        }
+    }
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rd = &review["result"]["readiness"];
+    println!(
+        "READY accepted verdict {} accepted {}",
+        rd["verdict"],
+        rd["accepted"].as_array().unwrap().len()
+    );
+    assert_eq!(rd["verdict"], "ready", "{rd}");
+    assert!(!rd["accepted"].as_array().unwrap().is_empty());
+    assert!(dir.join(".thingsvu/accepted.json").is_file());
+
+    // 6. The schematic: a 6.3 V capacitor on +5V, and U1's footprint cleared and put back.
+    let sch = dir.join("regulator.kicad_sch");
+    let s = mcp
+        .call("session_open", json!({ "schematic_path": sch, "provider": "file" }))
+        .await;
+    assert_eq!(s["ok"], true, "{s}");
+    let sid = s["result"]["session_id"].clone();
+    let edit = mcp
+        .call(
+            "sch_set_fields_plan",
+            json!({ "session_id": sid, "edits": [
+                { "reference": "C1", "fields": { "Value": "10u 6.3V" } },
+                { "reference": "U1", "fields": { "Footprint": "" } } ] }),
+        )
+        .await;
+    assert_eq!(
+        apply_sch_plan(&mut mcp, &sid, &edit, &key("sch-edit")).await["ok"],
+        true
+    );
+    let bom = mcp
+        .call("bom_review", json!({ "session_id": sid, "record": true }))
+        .await;
+    let low = bom["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "RATING_LOW" && i["references"][0] == "C1")
+        .cloned()
+        .unwrap_or_else(|| panic!("C1 is RATING_LOW: {}", bom["result"]["issues"]));
+    println!("READY rating {}", low["message"]);
+    assert!(low["message"].as_str().unwrap().contains("7.5 V"), "{low}");
+    assert!(
+        has_code(&bom["result"]["readiness"], "blocking", "MISSING_FOOTPRINT"),
+        "{bom}"
+    );
+    let fix = mcp.call("sch_repair_plan", json!({ "session_id": sid })).await;
+    assert_eq!(fix["ok"], true, "{fix}");
+    println!("READY sch repair {}", fix["result"]["steps"]);
+    let step = fix["result"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tool"] == "sch_footprint_plan")
+        .cloned()
+        .unwrap_or_else(|| panic!("{fix}"));
+    assert_eq!(step["arguments"]["assign"][0]["reference"], "U1", "{step}");
+    assert!(
+        step["arguments"]["assign"][0]["footprint"]
+            .as_str()
+            .unwrap()
+            .contains("SOT-223"),
+        "{step}"
+    );
+    let fixed = apply_sch_plan(&mut mcp, &sid, &fix, &key("sch-repair")).await;
+    println!("READY sch repaired {}", fixed["result"]["outcomes"]);
+    assert_eq!(fixed["ok"], true, "{fixed}");
+    assert!(
+        fixed["result"]["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["code"] == "MISSING_FOOTPRINT" && o["result"] == "fixed"),
+        "{fixed}"
+    );
+    // A lookup's answer for a part with no record is recorded with its source.
+    let looked = mcp
+        .call(
+            "sch_set_fields_plan",
+            json!({ "session_id": sid, "source": "pcbparts", "edits": [{ "reference": "R3", "fields": { "LCSC": "C25804" } }] }),
+        )
+        .await;
+    assert_eq!(
+        apply_sch_plan(&mut mcp, &sid, &looked, &key("lookup")).await["ok"],
+        true
+    );
+    let bom = mcp.call("bom_review", json!({ "session_id": sid })).await;
+    let r3 = bom["result"]["identity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["reference"] == "R3")
+        .cloned()
+        .unwrap_or_else(|| panic!("{bom}"));
+    assert_eq!(r3["source"], "pcbparts:C25804", "{r3}");
+    assert_eq!(r3["check"]["result"], "lookup", "{r3}");
+
+    // 7. The whole design: one verdict, from three reviews.
+    let all = mcp
+        .call(
+            "design_readiness",
+            json!({ "session_id": sid, "board_session_id": id, "record": true }),
+        )
+        .await;
+    assert_eq!(all["ok"], true, "{all}");
+    println!(
+        "READY design verdict {} reviews {} next {}",
+        all["result"]["verdict"], all["result"]["reviews"], all["result"]["next"]
+    );
+    assert_eq!(all["result"]["reviews"].as_array().unwrap().len(), 3, "{all}");
+    assert!(all["result"]["warnings"].to_string().contains("RATING_LOW"), "{all}");
+
+    // 8. The journal: every apply, with its checks, assumptions, and DRC before and after.
+    let journal = mcp
+        .call("journal_list", json!({ "session_id": id, "limit": 200 }))
+        .await;
+    assert_eq!(journal["ok"], true, "{journal}");
+    let entries = journal["result"]["entries"].as_array().unwrap();
+    println!("READY journal {} entries", entries.len());
+    let applies: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "apply").collect();
+    // outline, place, intent, rules, repair, route; sch edit, sch repair, lookup.
+    assert!(applies.len() >= 9, "{journal}");
+    assert!(
+        applies
+            .iter()
+            .all(|e| e["files"].is_object() && e["provenance"]["kicad_version"].is_string()),
+        "{journal}"
+    );
+    let repair_entry = applies
+        .iter()
+        .find(|e| e["plan_id"] == repair["result"]["plan_id"])
+        .unwrap_or_else(|| panic!("the repair is in the journal: {journal}"));
+    assert_eq!(repair_entry["tool"], "pcb_apply_plan");
+    assert!(
+        repair_entry["summary"].as_str().unwrap().contains("pcb_repair_plan"),
+        "{repair_entry}"
+    );
+    let route_entry = applies
+        .iter()
+        .find(|e| e["plan_id"] == plan["result"]["plan_id"])
+        .unwrap_or_else(|| panic!("the route is in the journal: {journal}"));
+    assert!(route_entry["drc_before"]["errors"].is_u64(), "{route_entry}");
+    assert_eq!(route_entry["drc_after"]["unrouted"], 0, "{route_entry}");
+    assert!(
+        applies
+            .iter()
+            .any(|e| e["assumed"].as_array().is_some_and(|a| !a.is_empty())),
+        "a plan's assumptions are kept: {journal}"
+    );
+    assert!(entries.iter().any(|e| e["kind"] == "accept"), "{journal}");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "review" && e["tool"] == "design_readiness" && e["record"]["verdict"].is_string()),
+        "{journal}"
+    );
+    let only = mcp
+        .call("journal_list", json!({ "project_path": dir, "tool": "sch_apply_plan" }))
+        .await;
+    assert!(only["result"]["entries"].as_array().unwrap().len() >= 3, "{only}");
+    let text = std::fs::read_to_string(dir.join(".thingsvu/journal.jsonl")).unwrap();
+    assert!(
+        !text.contains(&dir.display().to_string()),
+        "paths are relative to the project"
+    );
+    mcp.call("session_close", json!({ "session_id": sid })).await;
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// Phase 22.3: a net named AC_L stops the safety stage at needs_input; a high_voltage intent (230 V
+/// AC) gives IPC-2221's 2.5 mm as clearance and creepage rules that KiCad's DRC enforces, and the
+/// hazard is declared.
+#[tokio::test]
+async fn live_mains_net_needs_input_until_declared() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("mains", false);
+    let text = std::fs::read_to_string(&pcb).unwrap().replace("\"+5V\"", "\"AC_L\"");
+    std::fs::write(&pcb, text).unwrap();
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("mains-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
+
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rd = &review["result"]["readiness"];
+    let hazard = readiness_items(rd, "needs_input")
+        .into_iter()
+        .find(|i| i["code"] == "HAZARD_UNDECLARED" && i["objects"][0] == "AC_L")
+        .cloned()
+        .unwrap_or_else(|| panic!("AC_L needs input: {rd}"));
+    println!("MAINS hazard {}", hazard["message"]);
+    assert_eq!(hazard["stage"], "safety");
+    assert_eq!(hazard["retry"], "ask_user");
+    let safety = rd["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "safety")
+        .unwrap();
+    assert_eq!(safety["verdict"], "needs_input", "{rd}");
+    assert!(
+        review["result"]["hazards"]["suspected"]
+            .to_string()
+            .contains("\"mains\""),
+        "{review}"
+    );
+    // A hazard cannot be accepted away; it is declared.
+    let accepted = mcp
+        .call(
+            "readiness_accept",
+            json!({ "session_id": id, "code": "HAZARD_UNDECLARED", "object": "AC_L", "reason": "x" }),
+        )
+        .await;
+    assert_eq!(accepted["ok"], false, "{accepted}");
+
+    let plan = mcp
+        .call(
+            "pcb_intent_plan",
+            json!({ "session_id": id, "classes": [{ "class": "MAINS", "kind": "high_voltage", "nets": ["AC_L"], "volts": 230, "ac": true }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let derived = &plan["result"]["derived"][0];
+    println!("MAINS derived {derived}");
+    assert_eq!(derived["class_values_mm"]["clearance"], 2.5, "{plan}");
+    assert!(
+        derived["layers"][0]["formula"].as_str().unwrap().contains("IPC-2221"),
+        "{plan}"
+    );
+    let applied = apply_board(&mut mcp, &id, &plan, &key("intent")).await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    let rules = mcp.call("pcb_rules", json!({ "session_id": id })).await.to_string();
+    assert!(rules.contains("thingsvu:MAINS:clearance"), "{rules}");
+    assert!(rules.contains("thingsvu:MAINS:creepage"), "{rules}");
+    // KiCad's DRC enforces it: the regulator's parts sit closer than 2.5 mm to AC_L's pads.
+    let count = |t: &str| applied["result"]["drc"]["by_type_after"][t].as_u64().unwrap_or(0);
+    let before = |t: &str| applied["result"]["drc"]["by_type_before"][t].as_u64().unwrap_or(0);
+    println!(
+        "MAINS drc clearance {} -> {}, creepage {} -> {}",
+        before("clearance"),
+        count("clearance"),
+        before("creepage"),
+        count("creepage")
+    );
+    assert!(
+        count("clearance") + count("creepage") > before("clearance") + before("creepage"),
+        "{applied}"
+    );
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rd = &review["result"]["readiness"];
+    assert!(!rd.to_string().contains("HAZARD_UNDECLARED"), "{rd}");
+    assert!(
+        review["result"]["hazards"]["suspected"]
+            .to_string()
+            .contains("high_voltage class MAINS"),
+        "{review}"
     );
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
