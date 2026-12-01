@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T00:00:00Z",
+  "title": "Design System: thingsvu-tools",
+  "extensions": {
+    "colorMeta": {
+      "film": { "role": "neutral", "displayName": "Barrier Film", "canonical": "oklch(82.7% 0.006 239.8)", "tonalRamp": ["#0a0b0d", "#222528", "#3f4245", "#5e6264", "#7f8386", "#a2a6a8", "#c7c9cb", "#eeeeef"] },
+      "film-hi": { "role": "neutral", "displayName": "Film Highlight", "canonical": "#e4e7e9", "tonalRamp": ["#0a0b0d", "#222528", "#3f4245", "#5e6264", "#7f8386", "#a2a6a8", "#c7c9cb", "#eeeeef"] },
+      "film-lo": { "role": "neutral", "displayName": "Film Shade", "canonical": "#9ea3a7", "tonalRamp": ["#0a0b0d", "#222528", "#3f4245", "#5e6264", "#7f8386", "#a2a6a8", "#c7c9cb", "#eeeeef"] },
+      "stock": { "role": "neutral", "displayName": "Thermal Stock", "canonical": "oklch(97.3% 0.007 97.4)", "tonalRamp": ["#0c0b09", "#262521", "#43423e", "#62615d", "#83827e", "#a6a5a0", "#cac9c6", "#efeeed"] },
+      "print-white": { "role": "neutral", "displayName": "Print White", "canonical": "#ffffff", "tonalRamp": ["#0b0b0b", "#252525", "#424242", "#616161", "#828282", "#a5a5a5", "#c9c9c9", "#eeeeee"] },
+      "hic-blue": { "role": "neutral", "displayName": "HIC Card Blue-Grey", "canonical": "oklch(92.2% 0.013 251.6)", "tonalRamp": ["#090b0e", "#20262b", "#3d4349", "#5c6269", "#7d838a", "#9fa6ad", "#c5cacf", "#edeef0"] },
+      "ink": { "role": "primary", "displayName": "Label Black", "canonical": "oklch(19.6% 0 0)", "tonalRamp": ["#0b0b0b", "#252525", "#424242", "#616161", "#828282", "#a5a5a5", "#c9c9c9", "#eeeeee"] },
+      "ink-2": { "role": "neutral", "displayName": "Secondary Ink", "canonical": "oklch(37.2% 0.005 271.3)", "tonalRamp": ["#0b0b0d", "#242528", "#414245", "#606164", "#818286", "#a4a5a8", "#c8c9cb", "#eeeeef"] },
+      "yellow": { "role": "secondary", "displayName": "MSL Caution Yellow", "canonical": "oklch(83.4% 0.158 89.0)", "tonalRamp": ["#1a0500", "#431700", "#633700", "#855800", "#a87a00", "#cd9e00", "#e4c677", "#f7eed7"] },
+      "blue": { "role": "secondary", "displayName": "Indicator Blue", "canonical": "oklch(52.1% 0.169 261.4)", "tonalRamp": ["#000135", "#000e75", "#00379a", "#245abf", "#457ee6", "#67a2ff", "#a1caff", "#e2efff"] },
+      "pink": { "role": "tertiary", "displayName": "Not-Run Pink", "canonical": "oklch(73.7% 0.116 356.2)", "tonalRamp": ["#1f000c", "#4b0027", "#6f2044", "#934163", "#b86384", "#df85a7", "#f3b5ca", "#fce8ef"] }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "The product name on the hero label only; suffix drops to weight 400." },
+      "headline": { "displayName": "Headline", "purpose": "Section heads, max 16ch, balanced." },
+      "figure": { "displayName": "Figure", "purpose": "One monumental number per region." },
+      "title": { "displayName": "Title", "purpose": "Contents rows and traveler steps." },
+      "field-value": { "displayName": "Field Value", "purpose": "The value in a ruled field; one line, tabular." },
+      "lede": { "displayName": "Lede", "purpose": "Paragraph under a section head, max 54ch." },
+      "body": { "displayName": "Body", "purpose": "Reading text, max 62ch." },
+      "label": { "displayName": "Field Caption", "purpose": "Uppercase caption over a field value, in ink-2." },
+      "mono": { "displayName": "Mono", "purpose": "Commands, plan excerpts, filenames, barcode legend only." }
+    },
+    "shadows": [
+      { "name": "label-contact", "value": "0 1px 1px rgba(20,24,28,0.18), 0 10px 24px -8px rgba(20,24,28,0.35), 0 28px 48px -24px rgba(20,24,28,0.3)", "purpose": "Every piece of label stock stuck on the film; the system's only elevation." },
+      { "name": "dot-well", "value": "inset 0 1px 2px rgba(0,0,0,0.18)", "purpose": "The printed well of an indicator dot." }
+    ],
+    "motion": [
+      { "name": "ease-out", "value": "cubic-bezier(0.23, 1, 0.32, 1)", "purpose": "Strong ease-out for the dot turning and the button press." },
+      { "name": "dot-turn", "value": "520ms", "purpose": "Registered --on property 0 to 1: blue disc grows over pink. Never reverses." },
+      { "name": "hero-dot-stagger", "value": "500ms start, 380ms step", "purpose": "Hero checks turn one after another, once." },
+      { "name": "traveler-dot-delay", "value": "120ms after entering the upper 65% of the viewport", "purpose": "Each example step's dot turns as it is read, and stays turned." },
+      { "name": "press", "value": "scale(0.97) over 140ms", "purpose": "Download button active state." },
+      { "name": "color-state", "value": "160ms ease", "purpose": "Background and colour changes on tabs, copy, and download hover." },
+      { "name": "copied-hold", "value": "1800ms", "purpose": "How long the copy control reads Copied before resetting." },
+      { "name": "reduced-motion", "value": "no transition", "purpose": "Dots shown turned at once; smooth scroll off." }
+    ],
+    "breakpoints": [
+      { "name": "stack", "value": "960px", "purpose": "All grids collapse to one column; hero label straightens; sticky intro becomes static." },
+      { "name": "phone", "value": "640px", "purpose": "In-page nav hides; fields go two-up; download full width; command field stacks with copy below." }
+    ],
+    "layout": [
+      { "name": "wrap", "value": "76rem", "purpose": "Maximum content width, centred." },
+      { "name": "label-rotation", "value": "-2deg to 1.2deg", "purpose": "Labels sit askew on the film on wide screens." }
+    ]
+  },
+  "components": [
+    {
+      "name": "Download Button",
+      "kind": "button",
+      "refersTo": "button-download",
+      "description": "Primary action: the OS-detected build, with the filename in mono beneath.",
+      "html": "<a class=\"ds-download\" href=\"#\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 3v12m0 0l-5-5m5 5l5-5M4 19h16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span>Download for Windows<small>thingsvu-tools-v0.17.0-windows-x64.zip</small></span></a>",
+      "css": ".ds-download { display: inline-flex; align-items: center; gap: 0.85rem; padding: 0.85rem 1.35rem 0.85rem 1.05rem; background: #151515; color: #f7f6f1; border-radius: 3px; text-decoration: none; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 1.125rem; line-height: 1.15; transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1), background-color 160ms ease; } .ds-download svg { width: 1.4rem; height: 1.4rem; flex: none; } .ds-download small { display: block; font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace; font-weight: 500; font-size: 0.8125rem; opacity: 0.78; margin-top: 0.15rem; letter-spacing: -0.01em; } .ds-download:hover { background: #2b2b2b; } .ds-download:active { transform: scale(0.97); } .ds-download:focus-visible { outline: 2px solid #2c63c9; outline-offset: 3px; }"
+    },
+    {
+      "name": "Command Field with Copy",
+      "kind": "input",
+      "refersTo": "command-field",
+      "description": "The tear-off strip's one-line install command with the yellow copy control; blue when copied.",
+      "html": "<div class=\"ds-cmd\"><code>irm https://example.invalid/install.ps1 | iex</code><button class=\"ds-copy\" type=\"button\">Copy</button><button class=\"ds-copy ds-copy--done\" type=\"button\">Copied</button></div>",
+      "css": ".ds-cmd { display: flex; align-items: stretch; border: 1.5px solid #151515; border-radius: 3px; background: #ffffff; max-width: 34rem; } .ds-cmd code { flex: 1; min-width: 0; padding: 0.75rem 0.9rem; font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace; font-size: 0.875rem; line-height: 1.5; letter-spacing: -0.01em; color: #151515; overflow-x: auto; white-space: pre; } .ds-copy { flex: none; padding: 0 0.95rem; border: 0; border-left: 1.5px solid #151515; background: #f2c230; color: #151515; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 0.875rem; cursor: pointer; transition: background-color 160ms ease; } .ds-copy--done { background: #2c63c9; color: #ffffff; } .ds-copy:focus-visible { outline: 2px solid #2c63c9; outline-offset: 3px; }"
+    },
+    {
+      "name": "Platform Tabs",
+      "kind": "nav",
+      "refersTo": "os-tab",
+      "description": "Segmented platform switch on the tear-off strip; selected tab inverts to ink.",
+      "html": "<span class=\"ds-tabs\" role=\"tablist\"><button role=\"tab\" aria-selected=\"true\">Windows</button><button role=\"tab\" aria-selected=\"false\">Linux</button><button role=\"tab\" aria-selected=\"false\">macOS</button></span>",
+      "css": ".ds-tabs { display: inline-flex; border: 1.5px solid #151515; border-radius: 3px; overflow: hidden; } .ds-tabs button { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-size: 0.8125rem; font-weight: 600; padding: 0.3rem 0.7rem; border: 0; background: transparent; color: #151515; cursor: pointer; transition: background-color 160ms ease, color 160ms ease; } .ds-tabs button + button { border-left: 1.5px solid #151515; } .ds-tabs button[aria-selected='true'] { background: #151515; color: #f7f6f1; } .ds-tabs button:focus-visible { outline: 2px solid #2c63c9; outline-offset: -4px; }"
+    },
+    {
+      "name": "Label with Fields",
+      "kind": "card",
+      "refersTo": "label",
+      "description": "Thermal stock label ruled into caption-over-value fields, stuck on the film with the contact shadow.",
+      "html": "<article class=\"ds-label\"><div class=\"ds-label__head\">thingsvu<span>-tools</span></div><dl class=\"ds-fields\"><div><dt>Ver</dt><dd>0.17.0</dd></div><div><dt>P/N</dt><dd>kicad-ai-mcp</dd></div><div><dt>Lic</dt><dd>GPL-3.0</dd></div></dl></article>",
+      "css": ".ds-label { background: #f7f6f1; color: #151515; border: 1.5px solid #151515; border-radius: 3px; box-shadow: 0 1px 1px rgba(20,24,28,0.18), 0 10px 24px -8px rgba(20,24,28,0.35), 0 28px 48px -24px rgba(20,24,28,0.3); transform: rotate(-0.8deg); max-width: 30rem; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; } .ds-label__head { padding: 1.25rem; border-bottom: 1.5px solid #151515; font-weight: 800; font-stretch: 72%; font-size: 3rem; line-height: 0.9; letter-spacing: -0.035em; } .ds-label__head span { font-weight: 400; } .ds-fields { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1.5px solid #151515; } .ds-fields div { padding: 0.6rem 0.9rem; display: flex; flex-direction: column; gap: 0.1rem; border-left: 1px solid #151515; } .ds-fields div:first-child { border-left: 0; } .ds-fields dt { font-size: 0.6875rem; font-weight: 700; font-stretch: 85%; text-transform: uppercase; letter-spacing: 0.09em; color: #3f4043; } .ds-fields dd { margin: 0; font-weight: 700; font-stretch: 78%; font-size: 1.25rem; line-height: 1.1; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
+    },
+    {
+      "name": "Humidity Indicator Card",
+      "kind": "custom",
+      "refersTo": "indicator-card",
+      "description": "The state language: each check is a dot, blue when it ran, pink when it did not.",
+      "html": "<aside class=\"ds-hic\"><p class=\"ds-hic__title\">Checks on every apply</p><ol class=\"ds-dots\"><li><span class=\"ds-dot ds-dot--on\"></span>Read back</li><li><span class=\"ds-dot ds-dot--on\"></span>ERC</li><li><span class=\"ds-dot\"></span>DRC before &amp; after</li></ol><p class=\"ds-hic__key\"><span class=\"ds-dot ds-dot--sm ds-dot--on\"></span>checked <span class=\"ds-dot ds-dot--sm\"></span>not run, and said so</p></aside>",
+      "css": "@property --on { syntax: '<number>'; inherits: false; initial-value: 0; } .ds-hic { background: #dfe6ee; color: #151515; border-radius: 3px; box-shadow: 0 1px 1px rgba(20,24,28,0.18), 0 10px 24px -8px rgba(20,24,28,0.35), 0 28px 48px -24px rgba(20,24,28,0.3); padding: 1.25rem 1.35rem 1.1rem; transform: rotate(1.2deg); max-width: 18rem; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; } .ds-hic__title { margin: 0 0 0.9rem; font-weight: 800; font-stretch: 80%; font-size: 1.125rem; text-transform: uppercase; letter-spacing: 0.04em; } .ds-dots { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.7rem; } .ds-dots li { display: flex; align-items: center; gap: 0.75rem; font-weight: 600; } .ds-dot { --on: 0; flex: none; display: inline-block; width: 1.6rem; height: 1.6rem; border-radius: 50%; border: 1.5px solid #151515; background: radial-gradient(circle at 50% 50%, #2c63c9 0 calc(var(--on) * 72%), transparent calc(var(--on) * 72% + 0.5px)), #e48aac; box-shadow: inset 0 1px 2px rgba(0,0,0,0.18); transition: --on 520ms cubic-bezier(0.23, 1, 0.32, 1); } .ds-dot--on { --on: 1; } .ds-dot--sm { width: 0.85rem; height: 0.85rem; } .ds-hic__key { margin: 1rem 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.5rem; font-size: 0.8125rem; color: #3f4043; } @media (prefers-reduced-motion: reduce) { .ds-dot { transition: none; } }"
+    },
+    {
+      "name": "Caution Label",
+      "kind": "custom",
+      "refersTo": "caution-label",
+      "description": "The one yellow MSL caution label per region; carries the honest warning.",
+      "html": "<aside class=\"ds-caution\"><p class=\"ds-caution__title\">Caution</p><p>Early development. Review every design before you order it.</p></aside>",
+      "css": ".ds-caution { background: #f2c230; color: #151515; border: 1.5px solid #151515; border-radius: 3px; box-shadow: 0 1px 1px rgba(20,24,28,0.18), 0 10px 24px -8px rgba(20,24,28,0.35), 0 28px 48px -24px rgba(20,24,28,0.3); padding: 1rem 1.2rem 1.1rem; transform: rotate(-1.6deg); max-width: 24rem; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; } .ds-caution p { margin: 0; font-size: 0.9375rem; line-height: 1.45; } .ds-caution .ds-caution__title { display: flex; align-items: center; gap: 0.55rem; font-weight: 800; font-stretch: 78%; text-transform: uppercase; letter-spacing: 0.06em; font-size: 1rem; margin-bottom: 0.45rem; } .ds-caution__title::before { content: ''; width: 1.25rem; height: 1.1rem; flex: none; background: #151515; clip-path: polygon(50% 0, 100% 100%, 0 100%); }"
+    },
+    {
+      "name": "Verdict Chips and Stamp",
+      "kind": "chip",
+      "refersTo": "verdict-chip",
+      "description": "The four verdicts as printed chips, the current one inverted; the final verdict as a blue rubber stamp.",
+      "html": "<div class=\"ds-verdicts\"><span class=\"ds-chip ds-chip--current\">Ready</span><span class=\"ds-chip\">Candidate</span><span class=\"ds-chip\">Blocked</span><span class=\"ds-chip\">Needs input</span></div><p class=\"ds-stamp\"><span>Verdict</span>Ready</p>",
+      "css": ".ds-verdicts { display: flex; flex-wrap: wrap; gap: 0.35rem; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; } .ds-chip { font-weight: 800; font-stretch: 75%; text-transform: uppercase; letter-spacing: 0.02em; font-size: 0.9375rem; padding: 0.15rem 0.5rem; border: 1.5px solid #151515; border-radius: 2px; color: #151515; } .ds-chip--current { background: #151515; color: #f7f6f1; } .ds-stamp { display: inline-flex; align-items: baseline; gap: 0.2rem; margin: 1rem 0 0; padding: 0.2rem 0.9rem 0.35rem; border: 3px solid #2c63c9; border-radius: 4px; color: #2c63c9; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 800; font-stretch: 70%; text-transform: uppercase; font-size: 3rem; line-height: 1; letter-spacing: -0.01em; transform: rotate(-2deg); } .ds-stamp span { display: inline-block; margin-right: 0.6rem; vertical-align: 0.9em; font-size: 0.6875rem; font-weight: 700; font-stretch: 85%; letter-spacing: 0.09em; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Label on the Reel",
+    "overview": "The page is the packaging that arrives from the fab: a silver moisture-barrier bag with thermal labels stuck to it. Content never floats on a generic surface. It is printed on label stock, ruled into fields with black hairlines, small caps captions over large values, the way a reel label states part number, revision, and lot. Checks are humidity-indicator dots that have either turned blue or stayed pink. The one warning is a yellow moisture-sensitivity caution label. Barcodes are printed as data, encoded from the real version string.\n\nThe register is industrial and literal: dense where a label is dense, quiet on the film between labels. Labels sit slightly askew on the bag (between -2deg and 1.2deg), carry a soft contact shadow, and stay crisp-edged. The world refuses the dark terminal hero and the feature-card grid; claims become fields and checks become dots.",
+    "keyCharacteristics": [
+      "Silver film ground with a fixed sheen and faint noise; label stock for every block of content.",
+      "Field grammar: tiny uppercase caption, large condensed value, hairline rules between.",
+      "Three inks per region: black, yellow, blue. Pink appears only as \"not run\".",
+      "Labels are slightly rotated physical objects with a layered contact shadow.",
+      "Motion is the indicator turning: pink to blue, once, never back."
+    ],
+    "rules": [
+      { "name": "The Three Inks Rule", "body": "Any one label carries at most black, yellow, and blue. Pink is not a fourth ink; it exists only inside an unturned dot.", "section": "colors" },
+      { "name": "The Colour Is State Rule", "body": "Blue means a check ran, pink means it did not, yellow means caution. Never use these hues decoratively, and never show a dot as blue for a check that was not run.", "section": "colors" },
+      { "name": "The Caption Over Value Rule", "body": "A caption labels a value beside or below it, inside the same ruled field. Small caps text never floats alone above a section heading.", "section": "typography" },
+      { "name": "The Mono Is Literal Rule", "body": "JetBrains Mono only sets text a user could paste or a machine printed. Prose never goes mono.", "section": "typography" },
+      { "name": "The One Shadow Rule", "body": "There is one elevation: stuck on the bag. Do not add hover lifts, offset shadows, or a second shadow strength.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do put every block of content on label stock (`stock`) with the Label Contact shadow, and let the film show between labels.",
+      "Do state claims as fields: a small uppercase caption (0.6875rem, 0.09em) over a large condensed value, ruled with ink hairlines.",
+      "Do show every check as an indicator dot: blue only when it ran, pink when it did not, with the key nearby.",
+      "Do keep one yellow caution label per region for the honest warning.",
+      "Do tilt labels slightly (between -2deg and 1.2deg) on wide screens and straighten the hero label below 960px.",
+      "Do drive the one motion, the dot turning, with `cubic-bezier(0.23, 1, 0.32, 1)` over 520ms, and show the end state at once under reduced motion.",
+      "Do encode barcodes from real data (the version string) rather than drawing decorative bars."
+    ],
+    "donts": [
+      "Don't use a dark terminal hero or a grid of feature cards.",
+      "Don't add a fourth ink to a label or use pink for anything except a check that did not run.",
+      "Don't turn a dot back, or show a dot as checked for a check that was not run.",
+      "Don't add a second shadow strength, hover lifts, or offset shadows.",
+      "Don't set prose in JetBrains Mono, or set commands in Archivo.",
+      "Don't place uppercase captions above section headings as kickers; captions belong to fields."
+    ]
+  }
+}

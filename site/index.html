@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>thingsvu-tools · your AI assistant, working inside KiCad</title>
+  <meta name="description" content="An MCP server that lets your AI assistant design KiCad schematics and boards. Every change is a plan you confirm; every result is checked by KiCad itself.">
+  <meta name="theme-color" content="#c3c7ca">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <a class="wordmark" href="./" aria-label="thingsvu-tools home">thingsvu<span>-tools</span></a>
+    <nav aria-label="Primary">
+      <a href="#how">How it works</a>
+      <a href="#example">Example</a>
+      <a href="https://github.com/bkrajendra/thingsvu-tools#readme">Docs</a>
+      <a href="https://github.com/bkrajendra/thingsvu-tools">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- First viewport: the label -->
+    <section class="hero" aria-labelledby="hero-title">
+      <article class="label label--hero">
+        <div class="label__head">
+          <h1 id="hero-title">thingsvu<span>-tools</span></h1>
+          <p class="label__hook">Your AI assistant, working inside KiCad. It designs the schematic and the board as plans you confirm, and KiCad checks every one.</p>
+        </div>
+
+        <dl class="fields">
+          <div><dt>Ver</dt><dd data-version>0.17.0</dd></div>
+          <div><dt>P/N</dt><dd>kicad-ai-mcp</dd></div>
+          <div><dt>For</dt><dd>KiCad 11 &amp; 10</dd></div>
+          <div><dt>Speaks</dt><dd>MCP</dd></div>
+          <div><dt>Lic</dt><dd>GPL-3.0</dd></div>
+        </dl>
+
+        <div class="action">
+          <a class="download" id="download" href="https://github.com/bkrajendra/thingsvu-tools/releases/latest">
+            <svg class="download__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span><span id="download-label">Download</span><small id="download-file">from the latest release</small></span>
+          </a>
+          <p class="platforms" id="platforms">
+            <a href="https://github.com/bkrajendra/thingsvu-tools/releases/latest" data-os="windows">Windows x64</a>
+            <a href="https://github.com/bkrajendra/thingsvu-tools/releases/latest" data-os="linux">Linux x64</a>
+            <a href="#install" data-os="mac">macOS, from source</a>
+          </p>
+        </div>
+
+        <svg class="barcode" id="barcode" role="img" aria-label="Barcode reading THINGSVU-0.17.0" preserveAspectRatio="none"></svg>
+        <p class="barcode__text" data-barcode-text>*THINGSVU-0.17.0*</p>
+
+        <div class="strip" id="install">
+          <div class="strip__head">
+            <span class="strip__what" id="install-what">Install in one line · PowerShell</span>
+            <span class="strip__os" role="tablist" aria-label="Platform">
+              <button role="tab" data-tab="windows" aria-selected="true">Windows</button>
+              <button role="tab" data-tab="linux" aria-selected="false">Linux</button>
+              <button role="tab" data-tab="mac" aria-selected="false">macOS</button>
+            </span>
+          </div>
+          <div class="strip__cmd">
+            <code id="install-cmd">irm https://raw.githubusercontent.com/bkrajendra/thingsvu-tools/main/scripts/install.ps1 | iex</code>
+            <button class="copy" id="copy" type="button" aria-describedby="install-cmd">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+              <span id="copy-label">Copy</span>
+            </button>
+          </div>
+          <p class="strip__note" id="install-note">Checks the download against its published checksum, installs the server and the KiCad plugin, and offers to connect Claude Code and Claude Desktop.</p>
+        </div>
+      </article>
+
+      <aside class="indicator" aria-label="Checks on every applied plan">
+        <p class="indicator__title">Checks on every apply</p>
+        <ol class="dots" id="hero-dots">
+          <li><span class="dot" data-dot></span>Read back</li>
+          <li><span class="dot" data-dot></span>ERC</li>
+          <li><span class="dot" data-dot></span>DRC before &amp; after</li>
+          <li><span class="dot" data-dot></span>Verdict</li>
+        </ol>
+        <p class="indicator__key"><span class="dot dot--on" aria-hidden="true"></span>checked <span class="dot" aria-hidden="true"></span>not run, and said so</p>
+      </aside>
+
+      <aside class="caution" aria-label="Status">
+        <p class="caution__title">Caution</p>
+        <p>Early development. A tool for engineers, not a replacement for one: review every design before you order it.</p>
+      </aside>
+    </section>
+
+    <!-- What makes it different -->
+    <section class="how" id="how" aria-labelledby="how-title">
+      <h2 id="how-title">Built the way you already work in KiCad</h2>
+      <p class="lede">Most AI tools for hardware write files and hope. This one works through KiCad, asks before it changes anything, and tells you plainly what it checked and what it could not.</p>
+
+      <ol class="contents">
+        <li>
+          <h3><span class="cap">Plans</span>You see every change first</h3>
+          <p>The assistant never edits a <code>.kicad_sch</code> or <code>.kicad_pcb</code> by hand. It describes the change as a plan: the parts, the nets, the tracks, the rules. Nothing moves until you say yes. In the KiCad 11 editor, the change lands live and comes off with one undo.</p>
+          <p class="printed"><span class="cap">Undo</span>one step</p>
+        </li>
+        <li>
+          <h3><span class="cap">Checks</span>KiCad is the judge, not the model</h3>
+          <p>After every plan, the result is read back from KiCad and compared with what was promised, with ERC and DRC before and after. A check that could not run is reported as <em>not run</em>. It is never quietly counted as a pass.</p>
+          <p class="printed"><span class="cap">Not run</span>never a pass</p>
+        </li>
+        <li>
+          <h3><span class="cap">Intent</span>Say what the board needs, get the rules</h3>
+          <p>Tell it a rail carries 0.5&nbsp;A, a pair is 90&nbsp;Ω, or a net carries mains. It turns that into widths per layer and DRC rules from your stackup, each with its formula: IPC&#8209;2221 for current and spacing, closed-form estimates for impedance. Routed, it estimates drop, heat, and impedance as built.</p>
+          <p class="printed"><span class="cap">Rules</span>with their formulas</p>
+        </li>
+        <li>
+          <h3><span class="cap">Verdict</span>One honest answer to “is it done?”</h3>
+          <p>One verdict per stage and for the whole design. Each finding names the tool that fixes it. Fixes with one right answer come as a single repair plan, checked again afterwards. A net that looks like mains or a battery waits for you to say what it is.</p>
+          <p class="verdicts" aria-label="The four verdicts"><span>Ready</span><span>Candidate</span><span>Blocked</span><span>Needs input</span></p>
+        </li>
+        <li>
+          <h3><span class="cap">Journal</span>A record that outlives the chat</h3>
+          <p>Every applied plan goes into the project’s journal, with its checks, DRC before and after, what the server assumed, and the KiCad version that judged it. Checkpoints let you diff and take back anything. The parts keep a note of where they came from.</p>
+          <p class="printed"><span class="cap">Kept</span>every apply</p>
+        </li>
+      </ol>
+
+      <dl class="modes">
+        <div><dt>Live</dt><dd>In the KiCad 11 editor you have open, with undo.</dd></div>
+        <div><dt>Headless</dt><dd>A private KiCad in the background, no window.</dd></div>
+        <div><dt>Files</dt><dd>For KiCad 10: each edit checked with <code>kicad-cli</code> before it replaces the file.</dd></div>
+      </dl>
+    </section>
+
+    <!-- The example -->
+    <section class="example" id="example" aria-labelledby="example-title">
+      <div class="example__intro">
+        <h2 id="example-title">From one prompt to a board you can order</h2>
+        <p class="lede">A walk through the regulator board the project’s own live tests are run on. The routing, repair, and verdict figures below are from those runs against KiCad 11.</p>
+        <blockquote class="prompt">
+          <p>Design a USB-powered 3.3 V supply: a USB connector, a polyfuse, a Schottky diode, an AMS1117-3.3 with its decoupling, and a power LED. Two layers, 36&nbsp;×&nbsp;28&nbsp;mm. The 5&nbsp;V rail carries 0.5&nbsp;A. Get it ready for JLCPCB.</p>
+        </blockquote>
+      </div>
+
+      <ol class="traveler" id="traveler">
+        <li class="op" data-op>
+          <span class="dot" data-dot aria-hidden="true"></span>
+          <div>
+            <h3>Schematic</h3>
+            <p>A plan with every part, net, unused pin, and power flag. You read it, then confirm. Applied, the nets are read back from KiCad and ERC runs.</p>
+            <pre class="plan" aria-label="An excerpt of the plan's expected nets"><span>+5V </span> C1.1 C2.1 D1.1 U1.3
+<span>+3V3</span> C3.1 C4.1 C5.1 R3.1 U1.2
+<span>VBUS</span> F1.1 J1.1
+<span>GND </span> C1.2 C2.2 C3.2 C4.2 C5.2
+     D2.1 J1.2 U1.1</pre>
+            <p class="tools"><code>sch_plan_changes</code> <code>sch_apply_plan</code> <code>sch_run_erc</code></p>
+          </div>
+        </li>
+        <li class="op" data-op>
+          <span class="dot" data-dot aria-hidden="true"></span>
+          <div>
+            <h3>Parts</h3>
+            <p>The BOM review lists what an order lacks. Part numbers come from a parts lookup and are recorded on the symbols, marked as a lookup. A 10&nbsp;µF 6.3&nbsp;V capacitor on the 5&nbsp;V rail gets flagged: it needs 7.5&nbsp;V.</p>
+            <p class="tools"><code>bom_review</code> <code>parts_lookup</code> <code>sch_set_fields_plan</code></p>
+          </div>
+        </li>
+        <li class="op" data-op>
+          <span class="dot" data-dot aria-hidden="true"></span>
+          <div>
+            <h3>Board</h3>
+            <p>Footprints come in from the schematic, a 36&nbsp;×&nbsp;28&nbsp;mm outline goes round them, and the parts are placed with the connector on the left edge. Each change is read back pad by pad.</p>
+            <p class="tools"><code>pcb_update_from_schematic_plan</code> <code>pcb_outline_plan</code> <code>pcb_place_plan</code></p>
+          </div>
+        </li>
+        <li class="op" data-op>
+          <span class="dot" data-dot aria-hidden="true"></span>
+          <div>
+            <h3>Repair</h3>
+            <p>Before routing, one repair plan moved the silkscreen off the pads and re-derived a rule edited by hand. Then the review ran again. What remained was the routing itself, which no repair plan does: it is the next step.</p>
+            <dl class="readout">
+              <div><dt>Fixed</dt><dd>4</dd></div>
+              <div><dt>Remaining</dt><dd>1, unrouted</dd></div>
+              <div><dt>New</dt><dd>0</dd></div>
+            </dl>
+            <p class="tools"><code>pcb_repair_plan</code></p>
+          </div>
+        </li>
+        <li class="op" data-op>
+          <span class="dot" data-dot aria-hidden="true"></span>
+          <div>
+            <h3>Routing</h3>
+            <p>The 0.5&nbsp;A rail becomes a net class with IPC&#8209;2221 widths per layer, and the autorouter (Freerouting, optional) routes the board at those widths, with DRC before and after.</p>
+            <p class="figure"><span class="figure__num">18 → 0</span><span class="figure__cap">unrouted connections</span></p>
+            <dl class="readout">
+              <div><dt>DRC errors</dt><dd>0 → 0</dd></div>
+              <div><dt>DRC warnings</dt><dd>0 → 0</dd></div>
+            </dl>
+            <p class="tools"><code>pcb_intent_plan</code> <code>pcb_autoroute_plan</code></p>
+          </div>
+        </li>
+        <li class="op op--ready" data-op>
+          <span class="dot" data-dot aria-hidden="true"></span>
+          <div>
+            <h3>Ready to order</h3>
+            <p class="stamp"><span class="cap">Verdict</span>Ready</p>
+            <p>Every check ran and nothing blocks. Then Gerbers, drill, BOM, and placement in JLCPCB’s columns, zipped with the checks report, each file read back before it is copied into the project.</p>
+            <p class="tools"><code>design_readiness</code> <code>pcb_fab_package</code></p>
+          </div>
+        </li>
+      </ol>
+
+      <aside class="caution caution--note" aria-labelledby="mains-title">
+        <p class="caution__title" id="mains-title">When the board touches mains</p>
+        <p>Name a net <code>AC_L</code> and the safety stage stops at <strong>needs input</strong>. It is never guessed. Say “230&nbsp;V AC, outer layers, no coating” and the class gets IPC&#8209;2221’s 2.5&nbsp;mm as clearance and creepage rules. On the test board, KiCad’s DRC then reported 14 clearance violations that had passed before.</p>
+      </aside>
+    </section>
+
+    <!-- Close -->
+    <section class="close" aria-labelledby="close-title">
+      <article class="label label--close">
+        <h2 id="close-title">Put it on your bench</h2>
+        <p>Install it, open a project, and ask your assistant whether the board is ready. Then decide for yourself.</p>
+        <div class="close__actions">
+          <a class="download download--small" id="download-2" href="https://github.com/bkrajendra/thingsvu-tools/releases/latest">
+            <svg class="download__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="download-label-2">Download</span>
+          </a>
+          <a class="textlink" href="https://github.com/bkrajendra/thingsvu-tools#readme">Read the docs</a>
+          <a class="textlink" href="https://buymeacoffee.com/aszy3yb">Support the project</a>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>thingsvu-tools · GPL-3.0-or-later · Works with KiCad; not affiliated with the KiCad project.</p>
+    <p><a href="https://github.com/bkrajendra/thingsvu-tools/releases">Releases</a> · <a href="https://github.com/bkrajendra/thingsvu-tools/issues">Issues</a></p>
+  </footer>
+
+  <script src="main.js" defer></script>
+</body>
+</html>
