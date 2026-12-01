@@ -466,13 +466,27 @@ flowchart LR
     FILE -->|"stale?"| REV
 ```
 
-## Planned: Phase 21
+### Estimates (Phase 21)
 
-Phases 17 to 20 are built (see the sections above); Phase 21 is not. The plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md); this section is where each piece goes, so the crates keep their responsibilities.
+`kicad_domain::estimates` turns a net into a resistor network: each track a resistor from its layer's copper, each via barrel one per pair of neighbouring layers (lengths from the stackup), joined where copper touches, split where a branch meets a track's side, with pads as ideal nodes. A rail's drop comes from a nodal solve with the source at 0 V and the loads drawing their currents (meshes included); each element's current gives its I²R and IPC-2221 rise; controlled nets get the impedance of each width they are routed in and the steps between connected tracks. `pcb_estimate` (estimate_tools.rs) reads the sources, loads, currents, and targets from the intent (or the call), and `pcb_review` adds an `estimates` block and its findings. Everything is read only and carries its method; pours are left for 21b.
 
-| Piece | Crate and module | Fits in as |
-|---|---|---|
-| Estimates (21.1 to 21.5) | `kicad-domain::estimates` (resistance network, nodal solve, IPC-2221, impedance as routed) | Read only: `pcb_estimate` and a `pcb_review` block |
+```mermaid
+flowchart LR
+    BOARD["board: tracks, vias, pads"] --> NET["network()<br/>resistors and nodes"]
+    STK["stackup: copper, z"] --> NET
+    NET --> RAIL["rail()<br/>nodal solve:<br/>drop, current, I²R, rise"]
+    NET --> Z["routed_impedance()<br/>Z per width, steps"]
+    INT["intent.json<br/>amps, source, loads,<br/>Z targets"] --> RAIL
+    INT --> Z
+    CALL["pcb_estimate rails"] --> RAIL
+    RAIL --> F["findings: DROP_TOO_HIGH,<br/>TRACK_HOT, IMPEDANCE_STEP"]
+    Z --> F
+    F --> OUT["pcb_estimate /<br/>pcb_review estimates"]
+```
+
+## How Phases 17 to 21 fit together
+
+All built; the plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md). The full estimates (21b: pours as resistor grids, part heat, via arrays, crosstalk, a SPICE or field-solver hand-off) are for later, planned on their own.
 
 ```mermaid
 flowchart TB
@@ -497,7 +511,10 @@ flowchart TB
     RUL --> BOARD
     STK --> BOARD
     AR --> BOARD
-    BOARD --> EST["estimates.rs (Phase 21)<br/>resistance, drop,<br/>heat, routed Z0"]
+    subgraph ESTS["Estimates (Phase 21, built)"]
+        EST["estimates.rs<br/>resistance, drop,<br/>heat, routed Z0"]
+    end
+    BOARD --> EST
     INT -->|"sources, loads, targets"| EST
     EST --> REV["pcb_review / pcb_estimate"]
 ```

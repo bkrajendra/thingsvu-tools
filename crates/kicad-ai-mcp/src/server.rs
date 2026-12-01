@@ -61,7 +61,7 @@ pcb_move_plan, pcb_footprint_attrs_plan (DNP, BOM, position-file flags), pcb_foo
 zone connection; reference and value text), pcb_footprint_update_plan (a footprint from the library again, \
 or another library footprint, nets kept; mismatched: true for every lib_footprint_mismatch), pcb_silk_plan (board \
 text on silkscreen or copper), pcb_silk_tidy_plan (moves references off pads, parts, other text, and the edge), \
-pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off). Routing starts from intent: pcb_intent_plan says what each net class needs (power: amps; impedance: Z0; diff_pair: Zdiff, skew, \nuncoupled length; length; plane) and derives widths per layer and DRC rules from the stackup; pcb_intent reads it and what is stale; \nroute each pair with pcb_diff_pair_plan (locked), then pcb_autoroute_plan with by_intent; pcb_review checks the routing against the \nintent. Lower-level tools it builds on: pcb_impedance (widths for an impedance), pcb_diff_pairs (pair lengths, mismatch, gap), \npcb_length_match_plan (meanders); pcb_rules \
+pcb_zone_plan (pours, islands, per-pad connections), pcb_stitch_plan (stitching vias), pcb_connectivity (which copper of a net is cut off). Routing starts from intent: pcb_intent_plan says what each net class needs (power: amps; impedance: Z0; diff_pair: Zdiff, skew, \nuncoupled length; length; plane) and derives widths per layer and DRC rules from the stackup; pcb_intent reads it and what is stale; \nroute each pair with pcb_diff_pair_plan (locked), then pcb_autoroute_plan with by_intent; pcb_review checks the routing against the \nintent; pcb_estimate gives each power rail's DC drop to its loads, its hottest tracks (I²R, IPC-2221), and each controlled \nnet's impedance as routed, with its steps. Lower-level tools it builds on: pcb_impedance (widths for an impedance), pcb_diff_pairs (pair lengths, mismatch, gap), \npcb_length_match_plan (meanders); pcb_rules \
 and pcb_rules_plan read and change net classes, assignments, minimums, custom rules, severities, and \
 predefined sizes; pcb_stackup_plan sets the layer count and stackup (presets, dielectrics, finish); pcb_route_plan draws the \
 tracks you name, pcb_autoroute_plan routes with Freerouting (whole board, chosen nets, or all but \
@@ -1046,7 +1046,8 @@ impl KicadAiServer {
                 + Self::checkpoint_router()
                 + Self::library_router()
                 + Self::job_router()
-                + Self::intent_router(),
+                + Self::intent_router()
+                + Self::estimate_router(),
         }
     }
 

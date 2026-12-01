@@ -130,6 +130,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_connectivity",
             "pcb_diff_pair_plan",
             "pcb_diff_pairs",
+            "pcb_estimate",
             "pcb_export",
             "pcb_fab_package",
             "pcb_footprint_attrs_plan",
@@ -8797,6 +8798,346 @@ async fn live_routing_by_intent() {
             .unwrap_or_default()
             .contains("thingsvu:USB:pair:")),
         "{drc}"
+    );
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// The tracks of a net as (id, length mm, width mm, layer), from pcb_list_tracks.
+async fn net_tracks(mcp: &mut Mcp, id: &Value, net: &str) -> Vec<(String, f64, f64, String)> {
+    let listed = mcp
+        .call(
+            "pcb_list_tracks",
+            json!({ "session_id": id, "net": net, "limit": 1000 }),
+        )
+        .await;
+    listed["result"]["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let (a, b) = (&t["from"], &t["to"]);
+            let l = (b["x"].as_f64().unwrap() - a["x"].as_f64().unwrap())
+                .hypot(b["y"].as_f64().unwrap() - a["y"].as_f64().unwrap());
+            (
+                t["id"].as_str().unwrap().to_owned(),
+                l,
+                t["width"].as_f64().unwrap(),
+                t["layer"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// A route from `from` to the first of `to` that routes on F.Cu without a via, applied. Returns
+/// the pad reached and the new tracks.
+async fn route_one(
+    mcp: &mut Mcp,
+    id: &Value,
+    net: &str,
+    from: &str,
+    to: &[&str],
+    width: f64,
+    key: &str,
+) -> Option<(String, Vec<(String, f64, f64, String)>)> {
+    let before: Vec<String> = net_tracks(mcp, id, net).await.into_iter().map(|t| t.0).collect();
+    for pad in to {
+        let plan = mcp
+            .call(
+                "pcb_route_plan",
+                json!({ "session_id": id, "routes": [{ "points": [{ "pad": from }, { "pad": pad }], "layer": "F.Cu", "width_mm": width }] }),
+            )
+            .await;
+        if plan["ok"] != true || plan["result"]["measured"]["routes"][0]["vias"] != 0 {
+            println!("ESTIMATE no simple route {from} to {pad}: {}", plan["error"]["message"]);
+            continue;
+        }
+        let applied = apply_board(mcp, id, &plan, &format!("{key}-{pad}")).await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        let new: Vec<_> = net_tracks(mcp, id, net)
+            .await
+            .into_iter()
+            .filter(|t| !before.contains(&t.0))
+            .collect();
+        return Some((pad.to_string(), new));
+    }
+    None
+}
+
+/// The worst drop of a rail in a pcb_estimate result, mV.
+fn rail_drop(est: &Value, net: &str) -> f64 {
+    est["result"]["rails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["net"] == net)
+        .unwrap_or_else(|| panic!("no {net}: {est}"))["worst"]["drop_mv"]
+        .as_f64()
+        .unwrap()
+}
+
+/// Copper resistance by hand: 1.724e-8 ohm m at 20 C, +0.393% per C, at 25 C, 35 um copper.
+fn hand_ohms(tracks: &[(String, f64, f64, String)]) -> f64 {
+    let rho = 1.724e-8 * (1.0 + 0.00393 * 5.0);
+    tracks
+        .iter()
+        .map(|(_, l, w, _)| rho * (l * 1e-3) / (w * 1e-3 * 0.035e-3))
+        .sum()
+}
+
+/// Phase 21 exit criteria: on the regulator board, pcb_estimate gives each power rail's drop to
+/// each load and its hottest track, within 5% of a hand calculation; a narrowed track is reported
+/// too hot and too lossy; a controlled net's routed impedance is listed with its step.
+#[tokio::test]
+async fn live_estimates() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("estimate", false);
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-estimate-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let outline = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 36, "height_mm": 28, "origin": { "x_mm": 100, "y_mm": 80 } }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &outline, &key("outline")).await["result"]["verified"],
+        true
+    );
+    let place = mcp
+        .call(
+            "pcb_place_plan",
+            json!({ "session_id": id, "edge": [{ "reference": "J1", "edge": "left" }] }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &place, &key("place")).await["result"]["verified"],
+        true
+    );
+
+    // Nothing routed, no intent: nothing to estimate; a rail with no current is refused.
+    let empty = mcp.call("pcb_estimate", json!({ "session_id": id })).await;
+    assert_eq!(empty["ok"], true, "{empty}");
+    assert_eq!(empty["result"]["rails"], json!([]));
+    let refused = mcp
+        .call(
+            "pcb_estimate",
+            json!({ "session_id": id, "rails": [{ "net": "+3V3", "source": "U1.2" }] }),
+        )
+        .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+
+    // +3V3: the regulator's output to one load, then on to a second (a chain); +5V: one load.
+    let w = 0.3;
+    let (l1, r1) = route_one(
+        &mut mcp,
+        &id,
+        "+3V3",
+        "U1.2",
+        &["C3.1", "C4.1", "C5.1", "R3.1"],
+        w,
+        &key("a"),
+    )
+    .await
+    .expect("a simple route for +3V3");
+    let rest: Vec<&str> = ["C3.1", "C4.1", "C5.1", "R3.1"]
+        .into_iter()
+        .filter(|p| *p != l1)
+        .collect();
+    let (l2, r2) = route_one(&mut mcp, &id, "+3V3", &l1, &rest, w, &key("b"))
+        .await
+        .expect("a second simple route for +3V3");
+    let (l5, r5) = route_one(&mut mcp, &id, "+5V", "D1.1", &["U1.3", "C1.1", "C2.1"], 0.5, &key("c"))
+        .await
+        .expect("a simple route for +5V");
+    println!("ESTIMATE routed +3V3 U1.2-{l1}-{l2}, +5V D1.1-{l5}");
+
+    // The intent: +3V3 at 0.5 A to its two loads; +5V at 0.6 A.
+    let plan = mcp
+        .call(
+            "pcb_intent_plan",
+            json!({ "session_id": id, "classes": [
+                { "class": "P3V3", "kind": "power", "nets": ["+3V3"], "amps": 0.5, "source": "U1.2", "loads": [l1, l2], "max_drop_mv": 50 },
+                { "class": "P5V", "kind": "power", "nets": ["+5V"], "amps": 0.6, "source": "D1.1", "loads": [l5] } ] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("intent")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+
+    let est = mcp
+        .call("pcb_estimate", json!({ "session_id": id, "all_elements": true }))
+        .await;
+    println!("ESTIMATE {}", est["result"]);
+    assert_eq!(est["ok"], true, "{est}");
+    let rail = |net: &str| {
+        est["result"]["rails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["net"] == net)
+            .unwrap_or_else(|| panic!("no {net}: {est}"))
+            .clone()
+    };
+    let drop = |r: &Value, pad: &str| {
+        r["loads"].as_array().unwrap().iter().find(|l| l["pad"] == pad).unwrap()["drop_mv"]
+            .as_f64()
+            .unwrap()
+    };
+    let within = |got: f64, hand: f64| (got - hand).abs() <= hand * 0.05;
+    // By hand: 0.25 A to each +3V3 load; the first route carries both.
+    let (ra, rb) = (hand_ohms(&r1), hand_ohms(&r2));
+    let p3 = rail("+3V3");
+    assert_eq!(p3["method"], "nodal");
+    let (h1, h2) = (0.5 * ra * 1e3, (0.5 * ra + 0.25 * rb) * 1e3);
+    println!(
+        "ESTIMATE +3V3 {l1}: {} mV (hand {h1:.3}), {l2}: {} mV (hand {h2:.3})",
+        drop(&p3, &l1),
+        drop(&p3, &l2)
+    );
+    assert!(within(drop(&p3, &l1), h1), "{p3}");
+    assert!(within(drop(&p3, &l2), h2), "{p3}");
+    assert_eq!(p3["worst"]["pad"], l2.as_str());
+    let p5 = rail("+5V");
+    let h5 = 0.6 * hand_ohms(&r5) * 1e3;
+    println!("ESTIMATE +5V {l5}: {} mV (hand {h5:.3})", drop(&p5, &l5));
+    assert!(within(drop(&p5, &l5), h5), "{p5}");
+    // The hottest: a track of the first +3V3 route (it carries 0.5 A); IPC-2221 by hand.
+    let hot = &p3["hottest"];
+    assert!(r1.iter().any(|t| t.0 == hot["id"].as_str().unwrap()), "{p3}");
+    let area_mil2 = (w / 0.0254) * (0.035 / 0.0254);
+    let rise = (0.5 / (0.048 * area_mil2.powf(0.725))).powf(1.0 / 0.44);
+    assert!(within(hot["rise_c"].as_f64().unwrap(), rise), "{hot} vs {rise}");
+    assert_eq!(est["result"]["findings"], json!([]), "{est}");
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    println!("ESTIMATE review {}", review["result"]["estimates"]);
+    assert_eq!(
+        review["result"]["estimates"]["rails"].as_array().unwrap().len(),
+        2,
+        "{review}"
+    );
+
+    // Narrow the first +3V3 route to the board's narrowest (0.2 mm) and draw 1.5 A: too hot,
+    // and the drop over a limit the 0.3 mm route met.
+    let before = mcp
+        .call(
+            "pcb_estimate",
+            json!({ "session_id": id, "rails": [{ "net": "+3V3", "amps": 1.5 }] }),
+        )
+        .await;
+    let limit = rail_drop(&before, "+3V3") * 1.25;
+    let narrow = mcp
+        .call(
+            "pcb_track_edit_plan",
+            json!({ "session_id": id, "select": { "ids": r1.iter().map(|t| t.0.clone()).collect::<Vec<_>>() }, "action": "set_width", "width_mm": 0.2 }),
+        )
+        .await;
+    assert_eq!(narrow["ok"], true, "{narrow}");
+    let applied = apply_board(&mut mcp, &id, &narrow, &key("narrow")).await;
+    println!("ESTIMATE narrow applied {}", applied["result"]);
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let est = mcp
+        .call(
+            "pcb_estimate",
+            json!({ "session_id": id, "rails": [{ "net": "+3V3", "amps": 1.5, "max_drop_mv": limit }] }),
+        )
+        .await;
+    assert!(rail_drop(&est, "+3V3") > limit, "{est}");
+    println!("ESTIMATE narrowed {}", est["result"]["findings"]);
+    let codes = est["result"]["findings"].to_string();
+    assert!(codes.contains("TRACK_HOT") && codes.contains("DROP_TOO_HIGH"), "{est}");
+    // pcb_review's estimate (the intent's 0.5 A) sees the narrower track run warmer.
+    let rise_was = review["result"]["estimates"]["rails"][0]["hottest_rise_c"]
+        .as_f64()
+        .unwrap();
+    let review = mcp.call("pcb_review", json!({ "session_id": id })).await;
+    let rails = review["result"]["estimates"]["rails"].as_array().unwrap();
+    let p3 = rails.iter().find(|r| r["net"] == "+3V3").unwrap();
+    assert!(
+        p3["hottest_rise_c"].as_f64().unwrap() > rise_was * 1.5,
+        "{p3} vs {rise_was}"
+    );
+
+    // A 50 ohm net routed at 0.5 mm, then its longest track necked to 0.25 mm: its impedance per
+    // width (both far from 50 ohm on this 1.6 mm board), and the step between them.
+    let net = "Net-(D2-A)";
+    let nets = mcp.call("pcb_list_nets", json!({ "session_id": id })).await;
+    let ends: Vec<String> = nets["result"]["nets"][net]["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_owned())
+        .collect();
+    let refs: Vec<&str> = ends.iter().map(String::as_str).collect();
+    let (_, rz) = route_one(&mut mcp, &id, net, refs[0], &refs[1..], 0.5, &key("z"))
+        .await
+        .expect("a simple route for the 50 ohm net");
+    println!("ESTIMATE the 50 ohm route has {} track(s)", rz.len());
+    // Made two tracks through its midpoint, so one can be necked.
+    let listed = mcp
+        .call("pcb_list_tracks", json!({ "session_id": id, "net": net }))
+        .await;
+    let t = &listed["result"]["tracks"][0];
+    let mid = |k: &str| (t["from"][k].as_f64().unwrap() + t["to"][k].as_f64().unwrap()) / 2.0;
+    let (mx, my) = (mid("x"), mid("y"));
+    let rip = mcp
+        .call(
+            "pcb_track_edit_plan",
+            json!({ "session_id": id, "select": { "nets": [net] }, "action": "delete" }),
+        )
+        .await;
+    assert_eq!(apply_board(&mut mcp, &id, &rip, &key("rip")).await["ok"], true);
+    let two = mcp
+        .call(
+            "pcb_route_plan",
+            json!({ "session_id": id, "routes": [{ "net": net, "width_mm": 0.5, "points": [
+                { "pad": refs[0], "layer": "F.Cu" }, { "x_mm": mx, "y_mm": my, "layer": "F.Cu" }, { "pad": refs[1] } ] }] }),
+        )
+        .await;
+    assert_eq!(two["ok"], true, "{two}");
+    assert_eq!(apply_board(&mut mcp, &id, &two, &key("two")).await["ok"], true);
+    let rz = net_tracks(&mut mcp, &id, net).await;
+    assert_eq!(rz.len(), 2, "{rz:?}");
+    let longest = rz[0].0.clone();
+    let neck = mcp
+        .call(
+            "pcb_track_edit_plan",
+            json!({ "session_id": id, "select": { "ids": [longest] }, "action": "set_width", "width_mm": 0.25 }),
+        )
+        .await;
+    assert_eq!(apply_board(&mut mcp, &id, &neck, &key("zn")).await["ok"], true);
+    let plan = mcp
+        .call(
+            "pcb_intent_plan",
+            json!({ "session_id": id, "classes": [{ "class": "RF", "kind": "impedance", "nets": [net], "z0_ohm": 50 }] }),
+        )
+        .await;
+    assert_eq!(
+        apply_board(&mut mcp, &id, &plan, &key("rf")).await["result"]["verified"],
+        true
+    );
+    let est = mcp
+        .call("pcb_estimate", json!({ "session_id": id, "nets": [net] }))
+        .await;
+    println!("ESTIMATE impedance {}", est["result"]["impedance"]);
+    let z = &est["result"]["impedance"][0];
+    assert_eq!(z["net"], net, "{est}");
+    assert!(!z["runs"].as_array().unwrap().is_empty(), "{est}");
+    assert_eq!(z["runs"].as_array().unwrap().len(), 2, "{est}");
+    let step = &z["steps"][0];
+    assert_eq!(step["kind"], "width", "{est}");
+    assert!((step["x_mm"].as_f64().unwrap() - mx).abs() < 0.01, "{step}");
+    assert!(
+        est["result"]["findings"].to_string().contains("IMPEDANCE_STEP"),
+        "{est}"
     );
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;

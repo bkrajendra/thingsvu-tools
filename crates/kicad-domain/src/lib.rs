@@ -17,6 +17,7 @@ pub mod connectivity;
 pub mod declutter;
 pub mod diff_pairs;
 pub mod edits;
+pub mod estimates;
 pub mod fab;
 pub mod footprint;
 pub mod footprint_edit;

@@ -86,10 +86,10 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Checks by intent (`pcb_review`) | ipc board model | ipc | project_file |
 | Parts from a vendor zip (`lib_import_plan` `zip_path`) | project_file | project_file | project_file |
 
-## Planned capabilities (Phase 21)
-
-Not built yet; see [design-depth-plan.md](design-depth-plan.md). Each is probed before it is reported, as now.
+## Estimates (Phase 21)
 
 | Capability | Headless | GUI | File |
 |---|---|---|---|
-| `pcb.estimate` (21.5) | ipc board model | ipc | project_file |
+| Estimates (`pcb_estimate`, the `estimates` block of `pcb_review`) | ipc board model + stackup | ipc | project_file (board file and its stackup) |
+
+Read only. Pours are not modelled in any session (21b).

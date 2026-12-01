@@ -13,7 +13,7 @@
   <img alt="KiCad 10" src="https://img.shields.io/badge/KiCad-10%20(fallback)-6b7bc4">
   <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-b7410e">
   <img alt="MCP" src="https://img.shields.io/badge/protocol-MCP-6e40c9">
-  <a href="https://github.com/sponsors/bkrajendra"><img alt="Sponsor" src="https://img.shields.io/badge/sponsor-%E2%9D%A4-ea4aaa"></a>
+  <a href="https://buymeacoffee.com/aszy3yb"><img alt="Buy Me a Coffee" src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buymeacoffee&logoColor=black"></a>
 </p>
 
 ---
@@ -195,6 +195,24 @@ With Freerouting set up ([one step](#optional-the-autorouter)), the whole board 
 
 The plan runs Freerouting on a snapshot of the board and shows its result (unrouted connections, tracks per net, the unlocked tracks it would replace) before anything changes; applying imports it into KiCad and checks that no part moved and DRC is no worse. Lock the tracks you want to keep.
 
+Long work can run in the background: ask for the autoroute (or DRC, an export, a render) "in the background", and the assistant follows its progress with `job_status` and `job_wait`, or stops it with `job_cancel`.
+
+For boards that need more than default widths, set the stackup and say what each group of nets needs, and let the rules follow:
+
+> Make the board four layers. +5V carries 2 A from U1 pin 3 to C1 and C2, keep the drop under 50 mV; the RF line is 50 Ω; USB D+/D- is a 90 Ω pair with at most 0.15 mm skew. Route the pair first, then the rest by intent.
+
+`pcb_stackup_plan` sets the layers, `pcb_intent_plan` derives the widths per layer and the DRC rules (each with its formula), the pair is routed and locked with `pcb_diff_pair_plan`, and `pcb_autoroute_plan` with `by_intent` routes the rest. Then check it:
+
+> Estimate the drop on +5V and the hottest track, and the impedance of the RF line as routed.
+
+`pcb_estimate` solves each rail's tracks and vias for the drop to each load, the current and temperature rise of each track (IPC-2221), and each controlled net's impedance with any step, every figure labelled with its method; `pcb_review` reports the same as findings.
+
+Hierarchical designs and real parts work the same way:
+
+> Put the power supply on its own sub-sheet, use it twice for two channels, and annotate so each channel has its own references.
+>
+> Import the part from `C:\Downloads\LIB_LM1117.zip` into the project library and use it for U1.
+
 When the board is done, the assistant makes the files to order it:
 
 > Check the board and make a JLCPCB package.
@@ -293,6 +311,7 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `pcb_track_edit_plan` | Edit copper already on the board: delete (rip up) tracks and vias by net, layer, area, or id, give tracks a new width, lock and unlock, and clean up dangling vias, zero-length and duplicate tracks. Locked items are skipped unless named; the plan lists every item and a count per net; applied with `pcb_apply_plan` (one change, read back, DRC before and after) |
 | `pcb_zone_plan` | Copper pours (ground first) over the board or an area, with clearance, minimum width, and thermal reliefs; refilled after applying, DRC before and after. Islands removed, kept, or removed below an area; each refill reports every pour's pieces and islands per layer; per-pad connection overrides (`pad_connections`) |
 | `pcb_intent_plan` / `pcb_intent` | Say what each net class needs (power: amps; impedance: Z0; differential pair: Zdiff, skew, uncoupled length; length; plane) and get the rules that follow on every layer, each with its formula: class widths, pair width and gap, and `thingsvu:` custom rules that KiCad's DRC checks; applied like a rules plan and kept in `.thingsvu/intent.json`; `pcb_intent` says what went stale after a stackup change. Then route each pair with `pcb_diff_pair_plan` (locked), autoroute with `by_intent`, and `pcb_review` checks the routing against the intent |
+| `pcb_estimate` | Estimates from the routed board and its stackup: each power rail's DC drop from its source pad to each load (a nodal solve of its tracks and vias, meshes included), the current, I²R, and IPC-2221 temperature rise of every track and via, the hottest, and the worst path; each controlled net's impedance for each width it is routed in, and where it steps. Sources, loads, and currents come from the intent or the call. Each figure says its method and assumptions; pours are not modelled yet. `pcb_review` reports `DROP_TOO_HIGH`, `TRACK_HOT`, and `IMPEDANCE_STEP` from the same estimates |
 | `pcb_stackup_plan` | Set the layer count and the stackup: a preset (two, four, or six layers, 1.6 mm), copper weights, each dielectric's thickness, εr, and loss tangent, the finish, and a target thickness; shows the 50 Ω widths before and after; applied after a checkpoint, written into the board file and read back (a headless or file session; the editor's board is refused) |
 | `job_status` / `job_wait` / `job_cancel` | Follow long work started with `background: true` (`pcb_autoroute_plan`, `pcb_run_drc`, `pcb_export`, `pcb_fab_package`, `pcb_render`): its progress, its result when done (`job_wait` blocks up to 50 s a call), or stop it (the router and every process it started end) |
 | `pcb_autoroute_plan` | Route the board with Freerouting (optional, when configured), all nets or only some (`nets`, `exclude_nets`), keeping what is drawn (`keep_existing`, default) or ripping up the unlocked tracks of the nets it routes (`keep_existing: false`); net classes give nets their widths; the time limit ends the router and everything it started: the router's result first (wires narrower than the board's minimum are widened), then KiCad's import, dangling vias removed, checked with DRC before and after |
@@ -380,7 +399,8 @@ How releases are made: [releasing](docs/releasing.md).
 - **Now (also):** real parts in the project: a part found through the pcbparts MCP brought into the project's own library as a checked symbol, footprint, and 3D model, ready for circuit plans
 - **Now (also):** board setup and long work: the stackup and layer count, custom DRC rules, severities, and predefined sizes written from plans; autorouting, DRC, and exports run in the background with progress, waited on in steps, and cancelled
 - **Now (also):** routing driven by what each net class needs: a current, an impedance, a differential pair, a length, or a plane turned into widths per layer and DRC rules, routing that keeps pairs and puts power and impedance classes where their widths hold, and review findings against the intent; parts brought in from the zip a vendor site gives
-- **Planned (Phase 21, [plan](docs/design-depth-plan.md)):** estimates of voltage drop, track heating, and routed impedance
+- **Now (also):** estimates from the routed board: each power rail's DC drop to its loads, the current, heat, and temperature rise of its tracks and vias, and each controlled net's impedance as routed, with review findings when they go over the intent
+- **Planned (21b, [plan](docs/design-depth-plan.md)):** fuller estimates: pours as resistor grids, part heat, via arrays, crosstalk, and a hand-off to SPICE or a field solver
 - **Later:** 3D enclosure design driven from your PCB, so the whole embedded product comes together in one workflow
 
 ## Project status
@@ -393,12 +413,12 @@ AI-generated designs do not replace qualified engineering review. Always review 
 
 | KiCad | Support |
 |---|---|
-| 11 (currently nightly 10.99) | First-class: full schematic editing, live and headless |
-| 10.0.x | Fallback through the schematic file: inspection, ERC, netlist, and editing of schematics no editor has open (each change is checked with `kicad-cli` before it replaces the file) |
+| 11 (currently nightly 10.99) | First-class: full schematic and board editing, live and headless (placement, routing, pours, rules, stackup, intent, estimates, exports) |
+| 10.0.x | Fallback through the files: schematic inspection, ERC, netlist, and editing of schematics no editor has open (each change is checked with `kicad-cli` before it replaces the file); boards read, checked (DRC, review, estimates), rendered, and exported |
 
-## Sponsor
+## Support
 
-If thingsvu-tools is useful to you, please consider [sponsoring its development](https://github.com/sponsors/bkrajendra). Sponsorship helps keep the project independent and moving forward.
+If thingsvu-tools is useful to you, you can support its development by [buying me a coffee](https://buymeacoffee.com/aszy3yb). It helps keep the project independent and moving forward.
 
 ## License
 

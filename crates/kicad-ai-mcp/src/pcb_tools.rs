@@ -25,6 +25,9 @@ use super::{envelope, provider_name, round2, KicadAiServer, ProviderArg};
 #[path = "intent_tools.rs"]
 mod intent_tools;
 
+#[path = "estimate_tools.rs"]
+mod estimate_tools;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbOpenArgs {
@@ -1984,12 +1987,20 @@ impl KicadAiServer {
                 l["intent_checked"] = intent_checked.into();
                 l
             };
+            // Estimates for the nets with intent (Phase 21.5).
+            let estimates = match self.review_estimates(&board, &data).await? {
+                Some((summary, found)) => {
+                    issues.extend(found);
+                    summary
+                }
+                None => serde_json::json!({ "ran": false, "note": "no intent: pcb_estimate takes rails in the call" }),
+            };
             let drc = self.run_drc(&cid, &board, false, true).await.ok();
-            Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p), layout))
+            Ok::<_, ToolError>((data, issues, drc, schematic.map(|(p, _)| p), layout, estimates))
         }
         .await;
         match result {
-            Ok((data, issues, drc, schematic, layout)) => envelope::ok(
+            Ok((data, issues, drc, schematic, layout, estimates)) => envelope::ok(
                 &cid,
                 serde_json::json!({
                     "footprints": data.footprints.len(),
@@ -1999,6 +2010,7 @@ impl KicadAiServer {
                     "drc": drc.as_ref().map(|d| self.hinted(drc_json(d))),
                     "drc_note": if drc.is_none() { Some("DRC could not be run on this board") } else { None },
                     "layout_checks": layout,
+                    "estimates": estimates,
                 }),
                 board_provenance(&board),
                 vec![],

@@ -214,7 +214,7 @@ fn class_intent(a: &ClassIntentArg) -> Result<ClassIntent, ToolError> {
 }
 
 /// The board's limits from its rules.
-fn limits(state: &rules::RulesState) -> Limits {
+pub(crate) fn limits(state: &rules::RulesState) -> Limits {
     let min = |f: MinField, d: f64| state.minimums.get(&f).map(|v| v.to_mm()).unwrap_or(d);
     let default = state.class(rules::DEFAULT_CLASS);
     let class = |f: ClassField, d: f64| default.and_then(|c| c.values.get(&f)).map(|v| v.to_mm()).unwrap_or(d);
