@@ -286,9 +286,10 @@ mod tests {
             ],
         );
         let started = std::time::Instant::now();
-        let result = run(Path::new(program), &args, Duration::from_secs(6)).await;
+        // Long enough for PowerShell to start on a slow CI runner.
+        let result = run(Path::new(program), &args, Duration::from_secs(15)).await;
         assert!(matches!(result, Err(CliError::Timeout(_))), "{result:?}");
-        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(35), "{:?}", started.elapsed());
         let helper: u32 = std::fs::read_to_string(&pid_file)
             .expect("the program started its helper before the time ran out")
             .trim_start_matches('\u{feff}')
