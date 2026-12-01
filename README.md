@@ -400,6 +400,7 @@ How releases are made: [releasing](docs/releasing.md).
 - **Now (also):** board setup and long work: the stackup and layer count, custom DRC rules, severities, and predefined sizes written from plans; autorouting, DRC, and exports run in the background with progress, waited on in steps, and cancelled
 - **Now (also):** routing driven by what each net class needs: a current, an impedance, a differential pair, a length, or a plane turned into widths per layer and DRC rules, routing that keeps pairs and puts power and impedance classes where their widths hold, and review findings against the intent; parts brought in from the zip a vendor site gives
 - **Now (also):** estimates from the routed board: each power rail's DC drop to its loads, the current, heat, and temperature rise of its tracks and vias, and each controlled net's impedance as routed, with review findings when they go over the intent
+- **Planned (Phase 22, [plan](docs/readiness-plan.md)):** a readiness verdict for the schematic, the board, and the whole design (ready, candidate, blocked, or needs your input), a journal in the project of every change and its checks, safety limits for mains and high-voltage nets, repair plans built from review findings, and each part's source, checks, and ratings
 - **Planned (21b, [plan](docs/design-depth-plan.md)):** fuller estimates: pours as resistor grids, part heat, via arrays, crosstalk, and a hand-off to SPICE or a field solver
 - **Later:** 3D enclosure design driven from your PCB, so the whole embedded product comes together in one workflow
 

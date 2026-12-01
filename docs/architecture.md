@@ -484,6 +484,18 @@ flowchart LR
     F --> OUT["pcb_estimate /<br/>pcb_review estimates"]
 ```
 
+## Planned: Phase 22
+
+Not built yet. The plan, its decisions (Y1 to Y6), and its risks are in [readiness-plan.md](readiness-plan.md); this is where each piece goes.
+
+| Piece | Crate and module | Fits in as |
+|---|---|---|
+| Finding registry and verdict (22.1) | `kicad-domain::findings` | A `readiness` block in the reviews and `pcb_fab_package`; `design_readiness` (read only) |
+| Journal (22.2) | `kicad-session::journal` (writing), `kicad-ai-mcp` (every apply) | `.thingsvu/journal.jsonl`; `journal_list` |
+| Safety limits (22.3) | `kicad-domain::intent` (new kinds), `kicad-domain::hazards` | Intent rules as now; `HAZARD_UNDECLARED` in the reviews |
+| Repair plans (22.4) | `kicad-ai-mcp` (repair_tools.rs), plans from the existing tools | `sch_repair_plan`, `pcb_repair_plan`, applied as any plan |
+| Part identity and ratings (22.5) | `kicad-domain::bom`, `kicad-domain::ratings` | Fields written by `lib_apply_plan` and `sch_set_fields_plan`; findings in `bom_review` |
+
 ## How Phases 17 to 21 fit together
 
 All built; the plan, its decisions (X1 to X10), and its risks are in [design-depth-plan.md](design-depth-plan.md). The full estimates (21b: pours as resistor grids, part heat, via arrays, crosstalk, a SPICE or field-solver hand-off) are for later, planned on their own.

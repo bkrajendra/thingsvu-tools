@@ -704,3 +704,19 @@ Exit criteria: for the regulator board, each power rail's drop to each load and 
 - [x] **21.6 Tests, docs, release** — hand-worked unit tests; v0.16.0.
   - **Review:** (1) Ten unit tests worked by hand: a 10 mm × 0.25 mm 1 oz track is 20.09 mΩ at 25 °C; a via barrel; the rise inverts the width rule; a tee, a branch ending on a track's side, a mesh, a path through a via, unreached loads and wrong pads, a narrowed track (`DROP_TOO_HIGH`, `TRACK_HOT`), and an impedance step. (2) The exit criteria by `live_estimates` on the regulator board: +3V3 routed from U1.2 to C3.1 and on to C4.1, +5V from D1.1 to U1.3, with intent (0.5 A, 0.6 A): the drops 3.516 and 5.467 mV against 3.512 and 5.462 mV by hand, and 3.677 mV against 3.677 mV (within 0.2%; the hand figures use lengths rounded to 0.01 mm); the hottest track and its IPC-2221 rise as by hand; the first route narrowed to 0.2 mm at 1.5 A is reported `TRACK_HOT` and `DROP_TOO_HIGH`; a net with a 50 Ω intent routed at 0.5 mm and necked to 0.25 mm lists 106.3 Ω and 128.8 Ω and the step at the neck (`IMPEDANCE_STEP`). (3) The whole suite with `KICAD_LIVE=1`, one thread: 474 tests, no failures. (4) Docs: README tool row and roadmap, an architecture section, the capability matrix, the plan's status. Install steps unchanged. (5) Version 0.16.0.
 - [~] **21b Full estimates** (later, planned on its own) — pours as resistor grids, part heat from power and θJA, via arrays, crosstalk, a SPICE or field-solver hand-off.
+
+### Phase 22 — Readiness, evidence, safety limits, repair plans, part identity (planned, v0.17.0)
+
+The plan, its reasoning, and decisions Y1 to Y6 (for the project owner's review before the phase starts) are in [readiness-plan.md](readiness-plan.md).
+
+Exit criteria: on the regulator board, the verdict is `blocked` while unrouted (stage, codes, fix tools); a repair plan fixes silkscreen on pads and stale intent, confirmed by a re-check; routed and DRC-clean it is `candidate` with its warnings, `ready` once they are fixed or accepted; the journal holds every apply with its checks, assumptions, and DRC before and after; a net named `AC_L` gives `needs_input` until a `high_voltage` intent sets a clearance DRC enforces; a 6.3 V capacitor on a 5 V rail is `RATING_LOW`; an imported part shows its source, and editing its footprint makes it `PART_CHANGED`.
+
+- [ ] **22.0 Probe** — creepage in custom rules on the pinned build; hidden fields over the API and in the file; journal line size on a large apply.
+- [ ] **22.1 Readiness verdict** (G1) — the finding registry (stage, weight, fix tool, retry) with a test over every emitted code; `ready` / `candidate` / `blocked` / `needs_input` in `sch_review`, `pcb_review`, `bom_review`, `pcb_fab_package`; `design_readiness`; accepted warnings in `.thingsvu/accepted.json`.
+- [ ] **22.2 Project journal** (G2) — `assumed` and `skipped` in plans; `.thingsvu/journal.jsonl` written by every apply; `record: true` for reviews and estimates; `journal_list`.
+- [ ] **22.3 Safety limits** (G3) — `high_voltage` intent (IPC-2221 Table 6-1 clearances, creepage where KiCad checks it) and `battery` intent; hazard detection; `HAZARD_UNDECLARED`; `low_voltage` declarations.
+- [ ] **22.4 Repair plans** (G4) — `sch_repair_plan`, `pcb_repair_plan` from determined fixes only; never locked items; re-check with `fixed` / `remaining` / `new`; `rounds` up to 3.
+- [ ] **22.5 Part identity and ratings** (G5) — `thingsvu_source` and `thingsvu_check` fields; `PART_UNVERIFIED`, `PART_CHANGED`; ratings from fields and values; `RATING_LOW`, `RATING_UNKNOWN`.
+- [ ] **22.6 Tool guidance** — server instructions lead with `design_readiness` and repair plans.
+- [ ] **22.7 Tests, docs, release** — v0.17.0.
+- [~] **23 Tested circuit blocks** (later, planned on its own) — reusable blocks (LDO stage, USB-C sink, I²C pull-ups, decoupling sets) with live-tested fixtures.
