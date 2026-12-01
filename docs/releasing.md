@@ -8,7 +8,7 @@ The release workflow ([.github/workflows/release.yml](../.github/workflows/relea
 
 - **The tag already exists:** nothing happens. Ordinary pushes do not release.
 - **The tag is new:** the workflow runs the tests, builds the Windows and Linux binaries, builds the packages, smoke-tests the installer in a sandbox, then creates the tag and the GitHub release with all files attached and a `SHA256SUMS.txt`.
-- A version below 1.0, or with a suffix (`0.2.0-rc.1`), is published as a **pre-release**.
+- Only a version with a suffix (`0.2.0-rc.1`) is published as a **pre-release**; every other version, 0.x included, is a full release and shows as the latest.
 
 The tag is created by the release itself, on the commit that was pushed. There is no separate step to tag by hand, and a tag that exists is never moved or recreated.
 

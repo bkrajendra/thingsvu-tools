@@ -37,8 +37,8 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
-          # Anything before 1.0, or with a suffix such as -rc.1, is a pre-release.
-          if [[ "$version" == 0.* || "$version" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+          # Only a version with a suffix such as -rc.1 is a pre-release; 0.x versions are full releases.
+          if [[ "$version" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
