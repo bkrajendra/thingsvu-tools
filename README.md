@@ -5,6 +5,10 @@
 </p>
 
 <p align="center">
+  <a href="https://bkrajendra.github.io/thingsvu-tools/"><b>Website</b></a> · <a href="https://github.com/bkrajendra/thingsvu-tools/releases/latest">Download</a> · <a href="docs/">Docs</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/bkrajendra/thingsvu-tools/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/bkrajendra/thingsvu-tools?include_prereleases&label=release"></a>
   <a href="https://github.com/bkrajendra/thingsvu-tools/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bkrajendra/thingsvu-tools/actions/workflows/ci.yml/badge.svg"></a>
   <a href="#project-status"><img alt="Status: pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-orange"></a>
