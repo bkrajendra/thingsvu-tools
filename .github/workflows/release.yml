@@ -79,37 +79,73 @@ jobs:
             dist/install.ps1
           if-no-files-found: error
 
-  linux:
-    name: Linux package
+  unix:
+    name: ${{ matrix.platform }} package
     needs: version
     if: needs.version.outputs.release == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          # One archive for Apple silicon and Intel Macs: both builds joined with lipo.
+          - platform: macos-universal
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p kicad-ai-mcp
-      - name: Package
+        with:
+          key: ${{ matrix.platform }}
+      # Never release a commit whose tests fail.
+      - run: cargo test --workspace --locked
+      - name: Build
         run: |
-          name="thingsvu-tools-v${{ needs.version.outputs.version }}-linux-x64"
-          mkdir -p "dist/$name/bin"
-          cp target/release/kicad-ai-mcp "dist/$name/bin/"
-          cp README.md LICENSE "dist/$name/"
-          echo "${{ needs.version.outputs.version }}" > "dist/$name/VERSION.txt"
-          tar -czf "dist/$name.tar.gz" -C dist "$name"
-          rm -rf "dist/$name"
+          mkdir -p target/package-bin
+          if [ "${{ matrix.platform }}" = macos-universal ]; then
+            for t in aarch64-apple-darwin x86_64-apple-darwin; do
+              cargo build --release --locked -p kicad-ai-mcp -p kicad-ai-plugin --target "$t"
+            done
+            for b in kicad-ai-mcp kicad-ai-plugin; do
+              lipo -create -output "target/package-bin/$b" \
+                "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+              # The linker signs each build ad hoc; the joined file needs it again, or Apple
+              # silicon refuses to run it.
+              codesign --force --sign - "target/package-bin/$b"
+              lipo -info "target/package-bin/$b"
+            done
+          else
+            cargo build --release --locked -p kicad-ai-mcp -p kicad-ai-plugin
+            cp target/release/kicad-ai-mcp target/release/kicad-ai-plugin target/package-bin/
+          fi
+      - name: Package
+        run: ./scripts/package.sh --platform ${{ matrix.platform }} --bin-dir target/package-bin --out-dir dist
+      - name: Smoke-test the installer
+        run: ./scripts/test-installer.sh dist
+      # install.sh is the same file from every job; publish it once.
+      - name: Keep one copy of install.sh
+        if: matrix.platform != 'linux-x64'
+        run: rm dist/install.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: linux
-          path: dist/*.tar.gz
+          name: ${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/install.sh
           if-no-files-found: error
 
   publish:
     name: Tag and publish
-    needs: [version, windows, linux]
+    needs: [version, windows, unix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -133,16 +169,29 @@ jobs:
 
           Or in one step, in PowerShell: `irm https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.version.outputs.tag }}/scripts/install.ps1 | iex`
 
+          ## Install (macOS and Linux)
+
+          In a terminal:
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.version.outputs.tag }}/scripts/install.sh | bash
+          ```
+
+          Or download the archive for your system below, extract it (`tar -xzf <file>`), and run `./install.sh` inside it. Then restart your AI assistant, and in KiCad 11 press **KiCad AI: connect** in the Schematic Editor.
+
           Verify downloads with `SHA256SUMS.txt`. The full guide is in the [README](https://github.com/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/README.md).
 
           ## Files
 
           | File | What it is |
           |---|---|
-          | `thingsvu-tools-v${{ needs.version.outputs.version }}-windows-x64.zip` | The MCP server, the KiCad plugin, and the installer |
-          | `install.ps1` | The same installer on its own; it downloads and verifies the zip |
-          | `thingsvu-kicad-ai-pcm-v${{ needs.version.outputs.version }}.zip` | The KiCad plugin for the Plugin and Content Manager (Install from File); experimental |
-          | `thingsvu-tools-v${{ needs.version.outputs.version }}-linux-x64.tar.gz` | The MCP server for Linux (file provider and headless; no KiCad plugin) |
+          | `thingsvu-tools-v${{ needs.version.outputs.version }}-windows-x64.zip` | Windows: the MCP server, the KiCad plugin, and the installer |
+          | `install.ps1` | The Windows installer on its own; it downloads and verifies the zip |
+          | `thingsvu-tools-v${{ needs.version.outputs.version }}-macos-universal.tar.gz` | macOS (Apple silicon and Intel): the MCP server, the KiCad plugin, and the installer |
+          | `thingsvu-tools-v${{ needs.version.outputs.version }}-linux-x64.tar.gz` | Linux x64: the MCP server, the KiCad plugin, and the installer |
+          | `thingsvu-tools-v${{ needs.version.outputs.version }}-linux-arm64.tar.gz` | Linux arm64: the MCP server, the KiCad plugin, and the installer |
+          | `install.sh` | The macOS / Linux installer on its own; it downloads and verifies the archive for your system |
+          | `thingsvu-kicad-ai-pcm-v${{ needs.version.outputs.version }}.zip` | The KiCad plugin for the Plugin and Content Manager (Install from File), Windows; experimental |
           | `SHA256SUMS.txt` | Checksums of everything above |
 
           ---

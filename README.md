@@ -42,11 +42,13 @@ It connects to any assistant that speaks the [Model Context Protocol](https://mo
 - **Local and private.** Everything runs on your machine. No cloud service, no open network ports, and your design files stay where they are.
 - **Fast and dependable.** Written in Rust as a small set of native binaries — no Python runtime to manage.
 
-## Quick start (Windows)
+## Quick start
 
-You need **KiCad 11** (or the 10.99 nightly) for live editing, or **KiCad 10** for the file mode, and an AI assistant that supports MCP. No administrator rights are needed: everything is installed under your user profile.
+Windows, macOS (Apple silicon and Intel), and Linux (x64 and arm64). You need **KiCad 11** (or the 10.99 nightly) for live editing, or **KiCad 10** for the file mode, and an AI assistant that supports MCP. No administrator rights or `sudo` are needed: everything is installed under your user profile.
 
 ### 1. Install
+
+#### Windows
 
 **Option A — download.** Get `thingsvu-tools-v<version>-windows-x64.zip` from the [latest release](https://github.com/bkrajendra/thingsvu-tools/releases/latest), extract it, and run `install.ps1` (right-click → **Run with PowerShell**).
 
@@ -56,17 +58,33 @@ You need **KiCad 11** (or the 10.99 nightly) for live editing, or **KiCad 10** f
 irm https://raw.githubusercontent.com/bkrajendra/thingsvu-tools/main/scripts/install.ps1 | iex
 ```
 
-This downloads the newest release, checks it against its published checksum, and installs it. Read the [script](scripts/install.ps1) first if you like; it is short.
+#### macOS and Linux
+
+**Option A — one line.** In a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bkrajendra/thingsvu-tools/main/scripts/install.sh | bash
+```
+
+**Option B — download.** Get the archive for your system from the [latest release](https://github.com/bkrajendra/thingsvu-tools/releases/latest) (`…-macos-universal.tar.gz`, `…-linux-x64.tar.gz`, or `…-linux-arm64.tar.gz`), then:
+
+```sh
+tar -xzf thingsvu-tools-v<version>-<platform>.tar.gz
+cd thingsvu-tools-v<version>-<platform>
+./install.sh
+```
+
+The one-line installers download the newest release, check it against its published checksum, and install it. Read the scripts first if you like ([install.ps1](scripts/install.ps1), [install.sh](scripts/install.sh)).
 
 The installer:
 
-1. puts `kicad-ai-mcp.exe` in `%LOCALAPPDATA%\thingsvu\kicad-ai\bin`;
-2. installs the **KiCad AI** plugin into your KiCad 11 plugin folder (`Documents\KiCad\<version>\plugins`) — KiCad 10 cannot run schematic plugins, so it is skipped there;
+1. puts the MCP server in `%LOCALAPPDATA%\thingsvu\kicad-ai\bin\kicad-ai-mcp.exe` (Windows) or `~/.local/state/thingsvu/kicad-ai/bin/kicad-ai-mcp` (macOS and Linux);
+2. installs the **KiCad AI** plugin into your KiCad 11 plugin folder — `Documents\KiCad\<version>\plugins` on Windows, `~/Documents/KiCad/<version>/plugins` on macOS, `~/.local/share/kicad/<version>/plugins` on Linux (and the Flatpak's folder if you use it). KiCad 10 cannot run schematic plugins, so it is skipped there;
 3. offers to add the server to **Claude Code** and **Claude Desktop** (it keeps a backup of any settings file it changes);
 4. offers to add the **pcbparts MCP** (`https://pcbparts.dev/mcp`), the parts-lookup service the assistant uses to fill in part numbers. It is a separate free service; the part values and packages your assistant searches for are sent to it. Claude Code gets it added with `claude mcp add --transport http pcbparts https://pcbparts.dev/mcp`; for Claude Desktop add the same address under Settings → Connectors → Add custom connector;
 5. tells you what to do next.
 
-Useful options: `-Yes` (answer yes to everything), `-NoPlugin`, `-SkipClients`, `-NoPartsLookup` (do not offer the pcbparts MCP), `-KicadVersion 11.0`, `-Version 0.1.0`.
+Useful options: `-Yes` (answer yes to everything), `-NoPlugin`, `-SkipClients`, `-NoPartsLookup` (do not offer the pcbparts MCP), `-KicadVersion 11.0`, `-Version 0.1.0`. The shell installer takes the same options spelled `--yes`, `--no-plugin`, `--skip-clients`, `--no-parts-lookup`, `--kicad-version 11.0`, `--version 0.1.0` (see `./install.sh --help`); with the one-line form, pass them after `bash -s --`, for example `curl -fsSL … | bash -s -- --yes`.
 
 ### 2. Turn on KiCad's API (KiCad 11, live editing)
 
@@ -80,14 +98,20 @@ The installer does this for Claude Code and Claude Desktop. For anything else, t
 <summary><b>Claude Code</b></summary>
 
 ```powershell
+# Windows
 claude mcp add --scope user kicad-ai -- "$env:LOCALAPPDATA\thingsvu\kicad-ai\bin\kicad-ai-mcp.exe"
+```
+
+```sh
+# macOS and Linux
+claude mcp add --scope user kicad-ai -- ~/.local/state/thingsvu/kicad-ai/bin/kicad-ai-mcp
 ```
 </details>
 
 <details>
 <summary><b>Claude Desktop</b></summary>
 
-Add to `%APPDATA%\Claude\claude_desktop_config.json`, then restart Claude Desktop:
+Add to `claude_desktop_config.json` — `%APPDATA%\Claude\` on Windows, `~/Library/Application Support/Claude/` on macOS — then restart Claude Desktop. On macOS and Linux the command is `/Users/<you>/.local/state/thingsvu/kicad-ai/bin/kicad-ai-mcp` (Linux: `/home/<you>/…`):
 
 ```json
 {
@@ -104,7 +128,7 @@ Add to `%APPDATA%\Claude\claude_desktop_config.json`, then restart Claude Deskto
 <details>
 <summary><b>VS Code</b></summary>
 
-Add to `.vscode/mcp.json` in your workspace:
+Add to `.vscode/mcp.json` in your workspace (on macOS and Linux, use the path above):
 
 ```json
 {
@@ -124,16 +148,22 @@ Add `"--read-only"` to the arguments to let the assistant look but never change 
 
 To let the assistant route a whole board at once, set up [Freerouting](https://github.com/freerouting/freerouting) (a separate open-source program; see the note at the top). One step:
 
-- **Installing now:** answer **y** when the installer asks *"Also set up whole-board autorouting?"*, or run it with `-WithFreerouting`.
-- **Already installed:** run this one line in PowerShell:
+- **Installing now:** answer **y** when the installer asks *"Also set up whole-board autorouting?"*, or run it with `-WithFreerouting` (`--with-freerouting` on macOS and Linux).
+- **Already installed:** run this one line, in PowerShell on Windows:
 
   ```powershell
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/bkrajendra/thingsvu-tools/main/scripts/install.ps1))) -FreeroutingOnly
   ```
 
-It uses a Freerouting already on your machine if it finds one that works (a running one, or Freerouting's own Windows install). Otherwise it downloads Freerouting from its official GitHub release: its native command-line build if that works, else its Java build together with a Java 25 runtime (Eclipse Temurin, from Adoptium) when you have none. Every download is checked against its published checksum, and whatever it settles on must route a small test board first. (Freerouting 2.5.0's native Windows build hangs on KiCad boards, so today it ends up with the Java build: about 120 MB with the runtime, a few minutes.) Everything goes under `%LOCALAPPDATA%\thingsvu\kicad-ai`, with a `config.json` there so the server finds it. Restart your assistant afterwards. The uninstaller removes it with everything else.
+  or in a terminal on macOS and Linux:
 
-**Already have Freerouting?** Add `-FreeroutingPath <path to its .exe or .jar>` (and `-JavaPath <java.exe>` for a jar) to the line above; nothing is downloaded. You can also start the server with `--freerouting <path>` (and `--java <path>`), or set `THINGSVU_FREEROUTING`.
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/bkrajendra/thingsvu-tools/main/scripts/install.sh | bash -s -- --freerouting-only
+  ```
+
+It uses a Freerouting already on your machine if it finds one that works (a running one, or Freerouting's own install). Otherwise it downloads Freerouting from its official GitHub release: its native command-line build if that works, else its Java build together with a Java 25 runtime (Eclipse Temurin, from Adoptium) when you have none. Every download is checked against its published checksum, and whatever it settles on must route a small test board first. (Freerouting 2.5.0's native Windows build hangs on KiCad boards, so on Windows it ends up with the Java build: about 120 MB with the runtime, a few minutes. On macOS and Linux the native build is used: about 55 MB, no Java.) Everything goes under `%LOCALAPPDATA%\thingsvu\kicad-ai` (macOS and Linux: `~/.local/state/thingsvu/kicad-ai`), with a `config.json` there so the server finds it. Restart your assistant afterwards. The uninstaller removes it with everything else.
+
+**Already have Freerouting?** Add `-FreeroutingPath <path to its .exe or .jar>` (and `-JavaPath <java.exe>` for a jar) to the line above (`--freerouting-path` and `--java-path` with `install.sh`); nothing is downloaded. You can also start the server with `--freerouting <path>` (and `--java <path>`), or set `THINGSVU_FREEROUTING`.
 
 Without it, autorouting is simply unavailable and everything else works.
 
@@ -348,7 +378,7 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 
 | Problem | What to do |
 |---|---|
-| No **KiCad AI: connect** button | Restart KiCad after installing. The plugin must be in `Documents\KiCad\<version>\plugins\com.thingsvu.kicad-ai` (your Documents folder may be redirected, e.g. to OneDrive; the installer handles that). It needs KiCad 11 or the 10.99 nightly, and the button appears in the Schematic Editor |
+| No **KiCad AI: connect** button | Restart KiCad after installing. The plugin must be in `<KiCad user folder>/<version>/plugins/com.thingsvu.kicad-ai`: `Documents\KiCad` on Windows (your Documents folder may be redirected, e.g. to OneDrive; the installer handles that), `~/Documents/KiCad` on macOS, `~/.local/share/kicad` on Linux. It needs KiCad 11 or the 10.99 nightly, and the button appears in the Schematic Editor. If KiCad has not run yet, start it once and run the installer again |
 | `session_status` shows no editors | Enable the KiCad API in Preferences → Plugins, restart KiCad, then press the button again |
 | `DOCUMENT_OPEN_ELSEWHERE` | The file is open in a KiCad editor. Use the `gui` provider for that editor, or close it before using `file` or `headless` |
 | `STALE_PLAN` | The schematic changed after the plan was made. Ask for a new plan |
@@ -360,12 +390,13 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `KICAD_BUSY` | KiCad did not answer in time (the first netlist import or a big refill can be slow). Ask again; nothing was changed (`mutation_state` says so) |
 | Autorouting does not finish | The time limit ends the router and everything it started and says so; give a longer `time_limit_s` or fewer `passes`, or route only some nets (`nets`) |
 | Windows SmartScreen warning | The binaries are not code-signed yet. Compare the file's SHA-256 with `SHA256SUMS.txt` on the release page |
-| Something else | Logs are in `%LOCALAPPDATA%\thingsvu\kicad-ai\logs` (the last 7 days). Run `kicad-ai-mcp --help` for options |
+| macOS says the program "cannot be opened" | The binaries are not notarized yet. The installer clears the download quarantine for the files it installs; if you copied them yourself, run `xattr -dr com.apple.quarantine <folder>` |
+| Something else | Logs are in `%LOCALAPPDATA%\thingsvu\kicad-ai\logs` (macOS and Linux: `~/.local/state/thingsvu/kicad-ai/logs`), the last 7 days. Run `kicad-ai-mcp --help` for options |
 
 ## Updating and removing
 
 - **Update:** run the installer again (a newer release replaces the old files). Close your assistant first if it holds the server open.
-- **Remove:** run `%LOCALAPPDATA%\thingsvu\kicad-ai\uninstall.ps1`. It removes the server, the plugin, registrations, logs, and the assistant entries the installer added, and nothing else. Your schematics and KiCad's own settings are never touched.
+- **Remove:** run `%LOCALAPPDATA%\thingsvu\kicad-ai\uninstall.ps1` on Windows, or `~/.local/state/thingsvu/kicad-ai/uninstall.sh` on macOS and Linux. It removes the server, the plugin, registrations, logs, and the assistant entries the installer added, and nothing else. Your schematics and KiCad's own settings are never touched.
 
 ## What's included
 
@@ -399,6 +430,16 @@ cargo test --workspace                         # no KiCad needed
 $env:KICAD_LIVE = '1'; cargo test --workspace -- --test-threads=1   # against your KiCad installs
 .\scripts\package.ps1                           # release zip, PCM zip, checksums in .\dist
 .\scripts\install-plugin.ps1                    # developers: just the plugin, from your build
+```
+
+On macOS and Linux (`brew install protobuf` or `apt install protobuf-compiler` gives you `protoc`):
+
+```sh
+cargo build --release -p kicad-ai-mcp -p kicad-ai-plugin
+cargo test --workspace
+./scripts/package.sh                            # release archive and checksums in ./dist
+./scripts/test-installer.sh dist                # installs into a sandbox and removes it again
+tar -xzf dist/*.tar.gz -C dist && ./dist/thingsvu-tools-v*/install.sh   # install your own build
 ```
 
 How releases are made: [releasing](docs/releasing.md).

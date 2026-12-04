@@ -17,13 +17,14 @@ are kept); set RUST_LOG to change the level.
   --kicad-cli <path>   kicad-cli to prefer over automatic discovery (repeatable)
   --read-only          refuse every tool that changes a schematic or writes into a project
   --freerouting <path> Freerouting for pcb_autoroute_plan: its native executable, or its jar
-                       (or $THINGSVU_FREEROUTING, or freerouting in config.json, which
-                       install.ps1 -WithFreerouting writes); autorouting is off without it
+                       (or $THINGSVU_FREEROUTING, or freerouting in config.json, which the
+                       installer writes with -WithFreerouting or --with-freerouting);
+                       autorouting is off without it
   --java <path>        Java for a Freerouting jar (or $THINGSVU_JAVA, $JAVA_HOME, the PATH)
   --no-journal         do not keep each project's journal of applied plans (.thingsvu/journal.jsonl;
                        or THINGSVU_JOURNAL=off, or journal: false in config.json)
-  --log-dir <path>     folder for log files (default: %LOCALAPPDATA%\thingsvu\kicad-ai\logs,
-                       or $THINGSVU_LOG_DIR)
+  --log-dir <path>     folder for log files (default: %LOCALAPPDATA%\thingsvu\kicad-ai\logs on
+                       Windows, ~/.local/state/thingsvu/kicad-ai/logs elsewhere, or $THINGSVU_LOG_DIR)
   --no-log-file        log to stderr only
   --help               show this help
   --version            show the version";

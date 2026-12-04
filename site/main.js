@@ -5,7 +5,7 @@
 
   var REPO = "bkrajendra/thingsvu-tools";
   var RELEASES = "https://github.com/" + REPO + "/releases/latest";
-  var version = "0.17.0";
+  var version = "0.18.0";
 
   // ---------------------------------------------------------------- platform
 
@@ -19,14 +19,27 @@
     return "windows";
   }
 
+  var ASSETS = {
+    windows: { suffix: "windows-x64.zip", name: "Windows" },
+    mac: { suffix: "macos-universal.tar.gz", name: "macOS" },
+    linux: { suffix: "linux-x64.tar.gz", name: "Linux" },
+    "linux-arm64": { suffix: "linux-arm64.tar.gz", name: "Linux arm64" }
+  };
+
+  // The file names in the latest release, once the page has read them.
+  var published = null;
+
   function asset(os) {
-    if (os === "linux") return "thingsvu-tools-v" + version + "-linux-x64.tar.gz";
-    return "thingsvu-tools-v" + version + "-windows-x64.zip";
+    return "thingsvu-tools-v" + version + "-" + ASSETS[os].suffix;
   }
 
+  // A direct link to the file, or the release page when the latest release does not have it.
   function assetUrl(os) {
+    if (published && published.indexOf(asset(os)) === -1) return RELEASES;
     return "https://github.com/" + REPO + "/releases/download/v" + version + "/" + asset(os);
   }
+
+  var UNIX_CMD = "curl -fsSL https://raw.githubusercontent.com/" + REPO + "/main/scripts/install.sh | bash";
 
   var INSTALL = {
     windows: {
@@ -37,18 +50,14 @@
       note: "Checks the download against its published checksum, installs the server and the KiCad plugin, and offers to connect Claude Code and Claude Desktop."
     },
     linux: {
-      what: "Install · shell",
-      cmd: function () {
-        return "curl -L " + assetUrl("linux") + " | tar xz";
-      },
-      note: "The MCP server for Linux: the file and headless providers, no KiCad plugin. Add it to your assistant's MCP settings; the README shows how."
+      what: "Install in one line · Terminal",
+      cmd: function () { return UNIX_CMD; },
+      note: "x64 and arm64. Checks the download against its published checksum, installs the server and the KiCad plugin under your home folder (no sudo), and offers to connect Claude Code and Claude Desktop."
     },
     mac: {
-      what: "Build from source · macOS",
-      cmd: function () {
-        return "git clone https://github.com/" + REPO + " && cd thingsvu-tools && cargo build --release -p kicad-ai-mcp";
-      },
-      note: "There is no macOS build yet. You need Rust (stable) and protoc on your PATH; the server lands in target/release."
+      what: "Install in one line · Terminal",
+      cmd: function () { return UNIX_CMD; },
+      note: "Apple silicon and Intel. Checks the download against its published checksum, installs the server and the KiCad plugin under your home folder (no sudo), and offers to connect Claude Code and Claude Desktop."
     }
   };
 
@@ -60,25 +69,17 @@
     var btn = document.getElementById("download");
     var btn2 = document.getElementById("download-2");
     var label2 = document.getElementById("download-label-2");
-    if (os === "mac") {
-      label.textContent = "Build for macOS";
-      file.textContent = "from source, with cargo";
-      btn.href = "#install";
-      btn2.href = "#install";
-      label2.textContent = "Build for macOS";
-    } else {
-      var name = os === "linux" ? "Linux" : "Windows";
-      label.textContent = "Download for " + name;
-      file.textContent = asset(os);
-      btn.href = assetUrl(os);
-      btn2.href = assetUrl(os);
-      label2.textContent = "Download for " + name;
-    }
+    var name = ASSETS[os].name;
+    label.textContent = "Download for " + name;
+    file.textContent = asset(os);
+    btn.href = assetUrl(os);
+    btn2.href = assetUrl(os);
+    label2.textContent = "Download for " + name;
     var links = document.querySelectorAll("#platforms a");
     for (var i = 0; i < links.length; i++) {
       var o = links[i].getAttribute("data-os");
       links[i].setAttribute("aria-current", o === os ? "true" : "false");
-      if (o !== "mac") links[i].href = assetUrl(o);
+      links[i].href = assetUrl(o);
     }
   }
 
@@ -104,14 +105,15 @@
     setInstall(document.querySelector('[data-tab][aria-selected="true"]').getAttribute("data-tab"));
   }
 
+  function showOwnPlatform() {
+    setInstall(current);
+  }
+
   document.addEventListener("click", function (e) {
     var tab = e.target.closest("[data-tab]");
     if (tab) {
       setInstall(tab.getAttribute("data-tab"));
-      return;
     }
-    var mac = e.target.closest('#platforms a[data-os="mac"]');
-    if (mac) setInstall("mac");
   });
 
   // Arrow keys move between the platform tabs.
@@ -192,12 +194,16 @@
   // ---------------------------------------------------------------- latest release
 
   applyVersion();
+  showOwnPlatform();
   if (window.fetch) {
     fetch("https://api.github.com/repos/" + REPO + "/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (data) {
         if (data && typeof data.tag_name === "string" && /^v\d+\.\d+\.\d+/.test(data.tag_name)) {
           version = data.tag_name.slice(1);
+          if (Array.isArray(data.assets)) {
+            published = data.assets.map(function (a) { return a.name; });
+          }
           applyVersion();
         }
       })

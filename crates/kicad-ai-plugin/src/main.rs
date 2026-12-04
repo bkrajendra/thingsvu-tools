@@ -8,7 +8,7 @@
 //!
 //! KiCad reports an action only when it fails (non-zero exit, with stderr as detail), and shows
 //! stderr after a success as an error. So failures go to stderr with exit code 1, and success is
-//! confirmed with a small message box (see `notify`) plus a line on stdout.
+//! confirmed with a small message box or desktop notification (see `notify`) plus a line on stdout.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -145,10 +145,40 @@ fn list() {
 }
 
 /// Tells the user an action succeeded. KiCad shows nothing for a successful plugin action, so on
-/// Windows a small message box confirms it (it blocks only this process, not KiCad). Set
-/// `THINGSVU_NO_DIALOG` to skip the box, e.g. in tests. The text always goes to stdout too.
+/// Windows a small message box confirms it (it blocks only this process, not KiCad), and on macOS
+/// and Linux a desktop notification does (`osascript`, or `notify-send` where it is installed).
+/// Set `THINGSVU_NO_DIALOG` to skip it, e.g. in tests. The text always goes to stdout too.
 fn notify(message: &str) {
     println!("KiCad AI: {message}");
+    #[cfg(unix)]
+    if std::env::var_os("THINGSVU_NO_DIALOG").is_none() {
+        use std::process::{Command, Stdio};
+        let mut command = if cfg!(target_os = "macos") {
+            // The message is an argument, never part of the script.
+            let mut c = Command::new("osascript");
+            c.args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title \"KiCad AI\"",
+                "-e",
+                "end run",
+                message,
+            ]);
+            c
+        } else {
+            let mut c = Command::new("notify-send");
+            c.args(["--app-name=KiCad AI", "KiCad AI", message]);
+            c
+        };
+        // KiCad treats anything on stderr after a success as an error, so the helper's output is
+        // dropped, and a missing helper is not an error.
+        let _ = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     #[cfg(windows)]
     if std::env::var_os("THINGSVU_NO_DIALOG").is_none() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{

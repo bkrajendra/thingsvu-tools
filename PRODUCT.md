@@ -34,7 +34,7 @@ The user runs KiCad 11 (nightly 10.99) or 10.0 on Windows or Linux and an AI ass
 
 - Release downloads: Windows x64 zip (with installer and KiCad plugin) and Linux x64 tarball on GitHub Releases. No macOS build; macOS visitors build from source (cargo).
 - Install on Windows in one PowerShell line: `irm https://raw.githubusercontent.com/bkrajendra/thingsvu-tools/main/scripts/install.ps1 | iex`.
-- Version at the time of writing: 0.17.0. Early development, not ready for production designs; AI-generated designs do not replace qualified engineering review.
+- Version at the time of writing: 0.18.0. Early development, not ready for production designs; AI-generated designs do not replace qualified engineering review.
 - License GPL-3.0-or-later. Repository: https://github.com/bkrajendra/thingsvu-tools. Support: https://buymeacoffee.com/aszy3yb.
 
 ## Brand Commitments
