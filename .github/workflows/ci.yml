@@ -53,6 +53,13 @@ jobs:
       - run: cargo test --workspace
       - run: shellcheck -S warning scripts/*.sh
         if: runner.os == 'Linux'
+      - name: The Claude Code plugin has the release version
+        if: runner.os == 'Linux'
+        run: |
+          cargo_version=$(awk '/^\[workspace\.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/,""); sub(/version=/,""); print; exit}' Cargo.toml)
+          plugin_version=$(python3 -c 'import json; print(json.load(open("plugins/thingsvu-tools/.claude-plugin/plugin.json"))["version"])')
+          echo "Cargo.toml: $cargo_version, plugin.json: $plugin_version"
+          test "$cargo_version" = "$plugin_version"
       # The release package and its installer, built from the debug binaries the tests just made.
       - name: Package and smoke-test the installer
         run: |

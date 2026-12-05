@@ -144,6 +144,15 @@ Add to `.vscode/mcp.json` in your workspace (on macOS and Linux, use the path ab
 
 Add `"--read-only"` to the arguments to let the assistant look but never change anything.
 
+**Claude Code plugin (optional).** The repository is also a Claude Code plugin marketplace. The plugin adds the `kicad-design` skill (how Claude should use these tools: plans first, your OK before anything changes, checks after) and starts the server the installer put on your machine. Install thingsvu-tools first, then in Claude Code:
+
+```
+/plugin marketplace add bkrajendra/thingsvu-tools
+/plugin install thingsvu-tools@thingsvu
+```
+
+When asked, give the path of `kicad-ai-mcp` (the installer prints it). If the installer already added `kicad-ai` to Claude Code, keep it: Claude Code starts the server once either way. Details: [plugin README](plugins/thingsvu-tools/README.md).
+
 ### Optional: the autorouter
 
 To let the assistant route a whole board at once, set up [Freerouting](https://github.com/freerouting/freerouting) (a separate open-source program; see the note at the top). One step:

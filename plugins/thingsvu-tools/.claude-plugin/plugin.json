@@ -1,0 +1,28 @@
+{
+  "name": "thingsvu-tools",
+  "displayName": "thingsvu-tools for KiCad",
+  "version": "0.18.0",
+  "description": "Lets Claude design, review, route, and prepare KiCad schematics and boards for manufacturing. Every change is a plan you confirm; KiCad checks every result.",
+  "author": {
+    "name": "Rajendra Khope",
+    "url": "https://github.com/bkrajendra"
+  },
+  "homepage": "https://github.com/bkrajendra/thingsvu-tools",
+  "repository": "https://github.com/bkrajendra/thingsvu-tools",
+  "license": "GPL-3.0-or-later",
+  "keywords": ["kicad", "pcb", "schematic", "electronics", "eda", "mcp"],
+  "userConfig": {
+    "kicad_ai_mcp": {
+      "type": "file",
+      "title": "kicad-ai-mcp program",
+      "description": "Full path to kicad-ai-mcp, which the thingsvu-tools installer puts on your machine. macOS and Linux: /Users/<you>/.local/state/thingsvu/kicad-ai/bin/kicad-ai-mcp (Linux: /home/<you>/...). Windows: C:/Users/<you>/AppData/Local/thingsvu/kicad-ai/bin/kicad-ai-mcp.exe. The installer prints it at the end.",
+      "required": true
+    }
+  },
+  "mcpServers": {
+    "kicad-ai": {
+      "command": "${user_config.kicad_ai_mcp}",
+      "args": []
+    }
+  }
+}

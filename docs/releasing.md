@@ -16,6 +16,7 @@ The tag is created by the release itself, on the commit that was pushed. There i
 
 1. Pick the next version (semantic versioning; the project is `0.x` until it is declared stable).
 2. Change `version` under `[workspace.package]` in `Cargo.toml`. All crates share it.
+   Change `version` in `plugins/thingsvu-tools/.claude-plugin/plugin.json` to the same value: Claude Code offers plugin users an update only when it changes, and CI fails when the two differ.
 3. Run `cargo build` so `Cargo.lock` follows, and commit both.
 4. Update the Phase notes in [tasks.md](tasks.md) if the release closes a phase.
 5. Push to `main`. Watch **Actions > Release**.

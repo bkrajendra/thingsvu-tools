@@ -1,0 +1,19 @@
+{
+  "name": "thingsvu",
+  "owner": {
+    "name": "Rajendra Khope",
+    "url": "https://github.com/bkrajendra"
+  },
+  "metadata": {
+    "description": "thingsvu-tools: KiCad schematic and PCB design tools for Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "thingsvu-tools",
+      "source": "./plugins/thingsvu-tools",
+      "description": "Design, review, route, and prepare KiCad schematics and boards for manufacturing, as plans you confirm and KiCad checks.",
+      "category": "development",
+      "tags": ["kicad", "pcb", "schematic", "electronics", "mcp"]
+    }
+  ]
+}
