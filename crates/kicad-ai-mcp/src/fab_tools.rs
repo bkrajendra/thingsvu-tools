@@ -57,6 +57,7 @@ pub enum ExportKind {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbExportArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
     /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
@@ -87,6 +88,7 @@ fn jlcpcb() -> BomPreset {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbFabPackageArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
     /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
@@ -111,6 +113,7 @@ pub struct PcbFabPackageArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbMechanicalArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
 }
 

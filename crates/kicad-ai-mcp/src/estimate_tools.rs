@@ -58,6 +58,7 @@ pub struct RailArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbEstimateArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Rails to estimate, or to estimate differently from the intent (a rail given here replaces
     /// the intent's for that net).

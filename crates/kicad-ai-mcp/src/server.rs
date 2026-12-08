@@ -144,6 +144,7 @@ pub struct KicadAiServer {
 pub struct StatusArgs {
     /// Report one session. Omit to list every session and the KiCad installs found.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
 }
 
@@ -183,6 +184,7 @@ pub struct OpenArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloseArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Close even if the document has unsaved changes (they are lost).
     #[serde(default)]
@@ -192,12 +194,14 @@ pub struct CloseArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnnotateArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// `sheet_x100` (default: the sheet's page number times 100, so page 3's parts are R301,
     /// C302, …) or `first_free` (the lowest number not in use).
@@ -329,6 +333,7 @@ pub struct SheetConnectArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SheetPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The parent sheet the sheet symbols are on (see sch_hierarchy); default the root.
     #[serde(default)]
@@ -354,6 +359,7 @@ pub struct SheetPlanArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchReviewArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The sheet instance to review (see sch_hierarchy); default the root.
     #[serde(default)]
@@ -366,6 +372,7 @@ pub struct SchReviewArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BomReviewArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Keep the review's verdict in the project's journal.
     #[serde(default)]
@@ -375,6 +382,7 @@ pub struct BomReviewArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SheetArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The sheet instance to read: a path by sheet names such as `/CH1/` (see sch_hierarchy), or a
     /// sheet name only one instance has. Default: the root sheet. In a sheet file used by several
@@ -386,6 +394,7 @@ pub struct SheetArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PagePlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// A standard size: A5, A4, A3, A2, A1, A0, A, B, C, D, E (ANSI), USLetter, USLegal, USLedger, GERBER.
     #[serde(default)]
@@ -414,6 +423,7 @@ pub struct PagePlanArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PartsLookupArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only the BOM lines that contain one of these references. Default: every line that lacks
     /// a part number or a supplier part number.
@@ -467,6 +477,7 @@ pub struct PartEditArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArrangeArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Parts to move, turn, or mirror.
     #[serde(default)]
@@ -513,6 +524,7 @@ pub struct NearHintArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TidyArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Parts that stay exactly where they are (e.g. the connector the user wants on the left).
     #[serde(default)]
@@ -633,6 +645,7 @@ pub struct LabelTurnArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LabelPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The sheet instance to label (see sch_hierarchy); default the root. In a sheet file used by
     /// several instances the labels go in the file, so every instance gets them.
@@ -719,6 +732,7 @@ pub enum DrawItemArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub items: Vec<DrawItemArgs>,
 }
@@ -735,6 +749,7 @@ pub struct ItemMoveArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditItemsArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Ids of wires, labels, junctions, notes, and drawings to delete.
     #[serde(default)]
@@ -747,6 +762,7 @@ pub struct EditItemsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BomGetArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Fields that must match for parts to share a line. Default: value, footprint, and every
     /// custom field (manufacturer, part numbers, ...).
@@ -773,6 +789,7 @@ pub enum BomPreset {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BomExportArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Absolute path of the .csv file to write, inside the schematic's folder.
     pub output_path: String,
@@ -794,6 +811,7 @@ pub struct FieldsEditArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetFieldsPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub edits: Vec<FieldsEditArgs>,
     /// The sheet instance the parts are on (see sch_hierarchy); default the root. In a sheet used
@@ -821,6 +839,7 @@ pub struct SymSearchArgs {
     pub limit: Option<usize>,
     /// A session, to include the project's own symbol libraries.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
 }
 
@@ -831,6 +850,7 @@ pub struct SymGetArgs {
     pub id: String,
     /// A session, to include the project's own symbol libraries.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
 }
 
@@ -846,6 +866,7 @@ pub struct MovePinArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PinNetArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Move one pin to another net: {"pin": "U1.3", "to_net": "GND"}. Give this or swap.
     #[serde(default, rename = "move")]
@@ -871,6 +892,7 @@ pub struct FpSearchArgs {
     pub limit: Option<usize>,
     /// A session, to include the project's own footprint libraries.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
 }
 
@@ -880,6 +902,7 @@ pub struct FpGetArgs {
     /// `Library:Name`, e.g. `Resistor_SMD:R_0603_1608Metric`.
     pub id: String,
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
 }
 
@@ -894,6 +917,7 @@ pub struct FootprintAssignArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FootprintPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Footprints to assign. Leave empty to only check the footprints parts already have.
     #[serde(default)]
@@ -903,6 +927,7 @@ pub struct FootprintPlanArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Wire what KiCad reads from the drawing now instead of the circuit as it was before the first
     /// move (use it if the circuit itself was edited in between).
@@ -913,6 +938,7 @@ pub struct ReconnectArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolPinsArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Symbol id (UUID from sch_list_symbols), or a reference such as R1 that matches exactly
     /// one symbol. Prefer the id: references can change when a schematic is re-annotated.
@@ -925,6 +951,7 @@ pub struct SymbolPinsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Electrical intent: {"schema_version": 1, "name": "...", "components": [{"id", "library_id"
     /// (e.g. "Device:R"), "value", optional "reference_preference", "footprint", "fields"}], "nets":
@@ -944,6 +971,7 @@ pub struct PlanArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub plan_id: String,
     /// Must be true: the user has reviewed the plan.
@@ -963,6 +991,7 @@ pub enum FieldArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetFieldArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Symbol id (UUID from sch_list_symbols), or a reference such as R1 that matches exactly one symbol.
     pub symbol: String,
@@ -976,6 +1005,7 @@ pub struct SetFieldArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Absolute path of the .net file to write, inside the schematic's folder.
     pub output_path: String,
@@ -984,6 +1014,7 @@ pub struct ExportArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Resolution, 72–600 (default 150). With width or zoom, the resolution is worked out.
     #[serde(default)]
@@ -1005,6 +1036,7 @@ pub struct RenderArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DemoArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Apply the plan as well. Without it, only the plan is returned.
     #[serde(default)]

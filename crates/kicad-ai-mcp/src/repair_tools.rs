@@ -28,6 +28,7 @@ fn bad(m: impl Into<String>) -> ToolError {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepairPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only the findings with these codes (default: every repairable finding of a fresh review).
     #[serde(default)]

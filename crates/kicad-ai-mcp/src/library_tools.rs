@@ -91,6 +91,7 @@ pub struct LibPartArgs {
 pub struct LibImportArgs {
     /// A schematic or board session of the project. Or give project_path.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
     /// The project's .kicad_pro, .kicad_sch, or .kicad_pcb (or its folder).
     #[serde(default)]
@@ -123,6 +124,7 @@ pub struct LibCheckArgs {
     pub footprint: Option<String>,
     /// A session, so the project's own libraries are searched too.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
 }
 

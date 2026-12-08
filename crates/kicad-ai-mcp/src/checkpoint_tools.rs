@@ -23,6 +23,7 @@ use super::{envelope, KicadAiServer};
 pub struct CheckpointTarget {
     /// A board or schematic session of the project. Or give project_path.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
     /// The absolute path of the project's .kicad_pcb, .kicad_sch, or .kicad_pro file (no session
     /// needed; the files on disk are used).

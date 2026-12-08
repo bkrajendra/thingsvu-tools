@@ -49,12 +49,14 @@ pub struct PcbOpenArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbSessionArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbCloseArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Close even if the board has unsaved changes (they are lost).
     #[serde(default)]
@@ -64,6 +66,7 @@ pub struct PcbCloseArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbFootprintsArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Include every pad (number, kind, place, net) of each footprint.
     #[serde(default)]
@@ -80,6 +83,7 @@ pub struct PcbFootprintsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbFootprintArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The footprint's reference, e.g. U1.
     pub reference: String,
@@ -91,6 +95,7 @@ pub struct PcbFootprintArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbDrawingsArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only these layers, e.g. Edge.Cuts or F.SilkS.
     #[serde(default)]
@@ -106,6 +111,7 @@ pub struct PcbDrawingsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbTracksArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only items on this net.
     #[serde(default)]
@@ -118,6 +124,7 @@ pub struct PcbTracksArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbDrcArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
     /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
@@ -147,6 +154,7 @@ pub struct PcbDrcArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbRenderArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Run in the background (Phase 19.10): returns a job at once; follow it with job_wait or
     /// job_status, stop it with job_cancel. For big boards and clients with short request timeouts.
@@ -177,6 +185,7 @@ pub struct PcbRenderArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbReviewArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The board's schematic, to compare the two. Defaults to the .kicad_sch with the board's name
     /// next to it.
@@ -209,6 +218,7 @@ pub struct CurrentArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbUpdateArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The schematic to update from. Defaults to the .kicad_sch with the board's name next to it.
     /// The file on disk is used, so save the schematic first.
@@ -219,6 +229,7 @@ pub struct PcbUpdateArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbApplyArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub plan_id: String,
     /// Must be true: the user has reviewed the plan.
@@ -276,6 +287,7 @@ pub struct SideArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbPlaceArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Footprints that stay where they are (locked footprints and mounting holes always do).
     #[serde(default)]
@@ -355,6 +367,7 @@ pub struct RouteArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbRouteArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub routes: Vec<RouteArg>,
 }
@@ -413,6 +426,7 @@ pub struct ZoneArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbZoneArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     #[serde(default)]
     pub zones: Vec<ZoneArg>,
@@ -434,6 +448,7 @@ pub struct PadConnectionArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbAutorouteArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Run in the background (Phase 19.8): returns a job at once, whose progress (the routing pass
     /// and connections left) job_status and job_wait show; job_wait returns the plan when it is
@@ -542,6 +557,7 @@ pub struct DielectricArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbStackupArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Start from a preset instead of the board's stackup.
     #[serde(default)]
@@ -573,6 +589,7 @@ pub struct XyMm {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbOutlineArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Board width and height in mm. Leave both out to fit the outline around the footprints.
     #[serde(default)]
@@ -663,6 +680,7 @@ pub struct AttributeArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbAttributesArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Footprints to change; an attribute left out stays as it is.
     #[serde(default)]
@@ -742,6 +760,7 @@ pub struct FootprintEditArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbFootprintEditArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub footprints: Vec<FootprintEditArg>,
 }
@@ -760,6 +779,7 @@ pub struct FootprintUpdateArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbFootprintUpdateArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     #[serde(default)]
     pub footprints: Vec<FootprintUpdateArg>,
@@ -803,6 +823,7 @@ pub struct SilkTextArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbSilkArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Text to add.
     #[serde(default)]
@@ -815,6 +836,7 @@ pub struct PcbSilkArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbSilkTidyArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only these footprints' text (default: every footprint).
     #[serde(default)]
@@ -836,6 +858,7 @@ pub struct PcbSilkTidyArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbStitchArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The net to stitch (default GND).
     #[serde(default)]
@@ -867,6 +890,7 @@ pub struct PcbStitchArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbConnectivityArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only these nets (default: every net with copper).
     #[serde(default)]
@@ -895,6 +919,7 @@ pub struct ClassTargetArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbImpedanceArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Copper layers to work on (default every copper layer).
     #[serde(default)]
@@ -921,6 +946,7 @@ pub struct PcbImpedanceArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbDiffPairsArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Only these pairs (a base name like /USB_D, or either net); default every pair.
     #[serde(default)]
@@ -933,6 +959,7 @@ pub struct PcbDiffPairsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbDiffPairPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The pair: a base name like /USB_D, or either net.
     pub pair: String,
@@ -959,6 +986,7 @@ pub struct PcbDiffPairPlanArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbLengthMatchArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// A pair to match its two sides (a base name or either net).
     #[serde(default)]
@@ -1006,6 +1034,7 @@ pub struct TrackSelectArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbTrackEditArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Which tracks and vias. Needed with an action.
     #[serde(default)]
@@ -1024,6 +1053,7 @@ pub struct PcbTrackEditArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbRulesArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
 }
 
@@ -1113,6 +1143,7 @@ pub struct MaskPasteArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbRulesPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Net classes to create or change (only the values given change).
     #[serde(default)]
@@ -1192,6 +1223,7 @@ pub struct ViaSizeArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbMoveArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub moves: Vec<MoveArg>,
     /// Grid absolute places snap to, in mm (default 0.5; 0 for none). Offsets are not snapped.

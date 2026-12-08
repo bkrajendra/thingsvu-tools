@@ -136,6 +136,7 @@ pub struct ClassIntentArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbIntentPlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// Intents to set; a class already in the intent is replaced. Give neither this nor
     /// remove_classes to derive the kept intent again (after a stackup change).
@@ -156,6 +157,7 @@ pub struct PcbIntentPlanArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PcbIntentArgs {
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
 }
 

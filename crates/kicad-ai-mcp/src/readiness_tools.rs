@@ -381,6 +381,7 @@ pub(super) fn add_fab_readiness(r: &mut CallToolResult, dir: &Path) {
 pub struct DesignReadinessArgs {
     /// The schematic's session (session_open). Its stages are not checked without it.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
     /// The board's session (pcb_open). Its stages are not checked without it.
     #[serde(default)]
@@ -394,6 +395,7 @@ pub struct DesignReadinessArgs {
 #[serde(deny_unknown_fields)]
 pub struct ReadinessAcceptArgs {
     /// A schematic or board session of the project.
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     /// The warning's code, as a readiness block lists it (e.g. DECOUPLING_FAR, drc:silk_overlap).
     pub code: String,
@@ -416,6 +418,7 @@ pub struct ReadinessAcceptArgs {
 pub struct JournalListArgs {
     /// A schematic or board session of the project; or give project_path.
     #[serde(default)]
+    #[serde(rename = "session", alias = "session_id")]
     pub session_id: Option<String>,
     /// The project's folder, or any of its .kicad_* files.
     #[serde(default)]
