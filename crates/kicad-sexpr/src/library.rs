@@ -165,6 +165,24 @@ fn indent(text: &str) -> String {
     text.trim().to_owned()
 }
 
+/// The footprint in a text that KiCad wrote for one footprint. KiCad 10.99 and later can write a
+/// `(kicad_footprint_lib … (footprint …))` wrapper where older versions wrote the bare
+/// `(footprint …)`; the first footprint inside the wrapper is returned. Any other text comes back
+/// unchanged.
+pub fn unwrap_footprint(text: &str) -> String {
+    let Ok(root) = parse(text) else {
+        return text.to_owned();
+    };
+    if root.head() != Some("kicad_footprint_lib") {
+        return text.to_owned();
+    }
+    let span = root.children("footprint").next().map(|fp| fp.span.clone());
+    match span {
+        Some(span) => text[span].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
 /// The library format version a library text carries.
 pub fn version_of(text: &str) -> Option<String> {
     parse(text).ok()?.child_text("version").map(str::to_owned)
@@ -308,6 +326,16 @@ pub fn table_uri(text: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_footprint_lib_wrapper_is_unwrapped() {
+        let wrapped = "(kicad_footprint_lib (version 20260101) (generator \"kicad-cli\")\n  (footprint \"X\" (layer \"F.Cu\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))\n)";
+        let fp = unwrap_footprint(wrapped);
+        assert!(fp.starts_with("(footprint \"X\""));
+        assert!(prepare_footprint(wrapped, "Y", None).is_err());
+        assert!(prepare_footprint(&fp, "Y", None).is_ok());
+        assert_eq!(unwrap_footprint("(footprint \"Z\")"), "(footprint \"Z\")");
+    }
 
     const SYM: &str = "(kicad_symbol_lib (version 20211014) (generator test)
   (symbol \"VENDOR-LDO\" (in_bom yes) (on_board yes)

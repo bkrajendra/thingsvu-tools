@@ -88,7 +88,9 @@ impl FootprintLibraries {
         if name.contains(['/', '\\']) || name.starts_with('.') {
             return None;
         }
-        std::fs::read_to_string(self.libraries.get(library)?.join(format!("{name}.kicad_mod"))).ok()
+        std::fs::read_to_string(self.libraries.get(library)?.join(format!("{name}.kicad_mod")))
+            .ok()
+            .map(|t| kicad_sexpr::library::unwrap_footprint(&t))
     }
 
     pub fn get(&self, id: &str) -> Option<FootprintInfo> {

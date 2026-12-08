@@ -211,6 +211,7 @@ pub async fn plan_import(
                     .map(|e| e.path())
                     .ok_or_else(|| err(format!("{mpn}: KiCad wrote no footprint")))?;
                 let text = std::fs::read_to_string(&upgraded).map_err(|e| kerr(e.to_string()))?;
+                let text = kicad_sexpr::library::unwrap_footprint(&text);
                 let own = kicad_sexpr::parse(&text)
                     .ok()
                     .and_then(|n| n.arg_text(0).map(str::to_owned))
