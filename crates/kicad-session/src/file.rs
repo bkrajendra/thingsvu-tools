@@ -253,13 +253,7 @@ impl FileSession {
             .cloned();
         let symbol_dir = std::env::var_os("KICAD_SYMBOL_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                cli.cli
-                    .parent()
-                    .and_then(Path::parent)
-                    .map(|root| root.join("share").join("kicad").join("symbols"))
-                    .unwrap_or_default()
-            });
+            .unwrap_or_else(|| cli.shared_dir("symbols").unwrap_or_default());
         let capabilities = file_capabilities(&cli, render_cli.as_ref());
         Ok(Self {
             id: new_session_id(),

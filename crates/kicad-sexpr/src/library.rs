@@ -179,7 +179,10 @@ pub fn prepare_footprint(
 ) -> Result<(String, FootprintFacts), LibError> {
     let root = parse(text).map_err(|e| bad(e.to_string()))?;
     if !matches!(root.head(), Some("footprint") | Some("module")) {
-        return Err(bad("not a footprint: expected (footprint …)"));
+        return Err(bad(format!(
+            "not a footprint: expected (footprint …), found ({} …)",
+            root.head().unwrap_or("?")
+        )));
     }
     let name_node = root.arg(0).ok_or_else(|| bad("a footprint without a name"))?;
     let mut edits: Vec<(std::ops::Range<usize>, String)> = vec![(name_node.span.clone(), quote(new_name))];

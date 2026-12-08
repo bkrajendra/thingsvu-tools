@@ -40,8 +40,8 @@ impl FootprintLibraries {
             .iter()
             .max_by_key(|i| (i.version.series(), i.version.minor, i.version.patch))
         {
-            if let Some(root) = install.cli.parent().and_then(Path::parent) {
-                roots.push(root.join("share").join("kicad").join("footprints"));
+            if let Some(dir) = install.shared_dir("footprints") {
+                roots.push(dir);
             }
         }
         let mut libraries = BTreeMap::new();

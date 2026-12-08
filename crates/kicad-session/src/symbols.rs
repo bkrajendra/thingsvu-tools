@@ -185,8 +185,7 @@ impl SymbolLibraries {
             installs
                 .iter()
                 .max_by_key(|i| (i.version.series(), i.version.minor, i.version.patch))
-                .and_then(|i| i.cli.parent().and_then(Path::parent).map(Path::to_path_buf))
-                .map(|r| r.join("share").join("kicad").join("symbols"))
+                .and_then(|i| i.shared_dir("symbols"))
         });
         let mut libraries = BTreeMap::new();
         if let Some(root) = root {

@@ -10,8 +10,8 @@ use crate::node::{parse, Node, ParseError};
 pub enum FootprintError {
     #[error(transparent)]
     Parse(#[from] ParseError),
-    #[error("not a footprint: expected (footprint …)")]
-    NotAFootprint,
+    #[error("not a footprint: expected (footprint …), found ({0} …)")]
+    NotAFootprint(String),
 }
 
 fn nm(v: f64) -> Nm {
@@ -26,7 +26,7 @@ fn point(n: &Node) -> Option<Point> {
 pub fn parse_footprint(id: &str, text: &str) -> Result<FootprintInfo, FootprintError> {
     let root = parse(text)?;
     if !matches!(root.head(), Some("footprint") | Some("module")) {
-        return Err(FootprintError::NotAFootprint);
+        return Err(FootprintError::NotAFootprint(root.head().unwrap_or("?").to_owned()));
     }
     let pads = root
         .children("pad")
@@ -122,7 +122,7 @@ mod tests {
     fn something_else_is_refused() {
         assert_eq!(
             parse_footprint("X:Y", "(kicad_sch)"),
-            Err(FootprintError::NotAFootprint)
+            Err(FootprintError::NotAFootprint("kicad_sch".into()))
         );
     }
 }

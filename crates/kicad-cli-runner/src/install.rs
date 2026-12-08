@@ -70,6 +70,25 @@ pub struct KicadInstall {
     pub source: InstallSource,
 }
 
+impl KicadInstall {
+    /// The install's shared data folder for `kind` (`symbols`, `footprints`, `3dmodels`, `demos`):
+    /// `<root>/share/kicad/<kind>` on Linux and Windows, `KiCad.app/Contents/SharedSupport/<kind>`
+    /// on macOS, where the CLI is `Contents/MacOS/kicad-cli`. The first that exists, else the
+    /// Linux/Windows path.
+    pub fn shared_dir(&self, kind: &str) -> Option<PathBuf> {
+        let root = self.cli.parent()?.parent()?;
+        let candidates = [
+            root.join("share").join("kicad").join(kind),
+            root.join("SharedSupport").join(kind),
+        ];
+        candidates
+            .iter()
+            .find(|c| c.is_dir())
+            .cloned()
+            .or_else(|| candidates.into_iter().next())
+    }
+}
+
 /// Inputs for candidate discovery, separated from the process environment for testing.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveryEnv {
