@@ -103,17 +103,20 @@ impl Freerouting {
         passes: u32,
         timeout: Duration,
     ) -> Result<RouterRun, RouterError> {
-        self.route_with(dsn, ses, passes, timeout, None).await
+        self.route_with(dsn, ses, passes, timeout, true, None).await
     }
 
     /// As [`Freerouting::route`], with progress and cancelling (Phase 19.8): each log line goes
-    /// to the control's `on_line`, and a cancel ends the router and its helpers.
+    /// to the control's `on_line`, and a cancel ends the router and its helpers. With `optimize`
+    /// false the optimizer stage after routing is turned off, so the session is written as soon as
+    /// the routing passes end (the optimizer can run past any time limit on dense boards).
     pub async fn route_with(
         &self,
         dsn: &Path,
         ses: &Path,
         passes: u32,
         timeout: Duration,
+        optimize: bool,
         control: Option<crate::run::RunControl>,
     ) -> Result<RouterRun, RouterError> {
         let mut args: Vec<OsString> = Vec::new();
@@ -134,6 +137,9 @@ impl Freerouting {
             "--mcp_server.enabled=false".into(),
             "--usage_and_diagnostic_data.disable_analytics=true".into(),
         ]);
+        if !optimize {
+            args.push("--router.optimizer.enabled=false".into());
+        }
         let launcher = self.java.clone().unwrap_or_else(|| self.program.clone());
         let started = Instant::now();
         let out = crate::run::run_controlled(&launcher, &args, timeout, control)

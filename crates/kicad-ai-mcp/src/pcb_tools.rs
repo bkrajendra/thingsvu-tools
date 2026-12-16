@@ -469,6 +469,11 @@ pub struct PcbAutorouteArgs {
     /// ended when the time is up.
     #[serde(default)]
     pub time_limit_s: Option<u64>,
+    /// Run Freerouting's optimizer after the routing passes (default false). It shortens and
+    /// straightens tracks but can run past the time limit on dense boards, and a run stopped by
+    /// the limit keeps nothing.
+    #[serde(default)]
+    pub optimize: Option<bool>,
     /// Route only these nets; every other net is left as it is (its tracks stay, its pads are
     /// obstacles). Default: every net.
     #[serde(default)]
@@ -3808,7 +3813,14 @@ layer count. The stackup is read back and compared."
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {e}", dsn.display())))?;
             let scope = (routed, left_alone, keep_existing, ripped);
             let run = router
-                .route_with(&dsn, &ses, passes, Duration::from_secs(limit), control)
+                .route_with(
+                    &dsn,
+                    &ses,
+                    passes,
+                    Duration::from_secs(limit),
+                    args.optimize.unwrap_or(false),
+                    control,
+                )
                 .await
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
             if cancelled.as_ref().is_some_and(|c| *c.borrow()) {
