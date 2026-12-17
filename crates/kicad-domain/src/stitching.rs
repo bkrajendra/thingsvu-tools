@@ -131,10 +131,13 @@ pub fn plan_stitching(
             min_pitch as f64 / 1e6
         )));
     }
-    let layers: Vec<&String> = board.copper_layers.iter().collect();
-    let (top, bottom) = match (layers.first(), layers.last()) {
-        (Some(t), Some(b)) if t != b => ((*t).clone(), (*b).clone()),
-        _ => return Err(bad("stitching needs a board with two or more copper layers")),
+    // KiCad lists copper layers by id (F.Cu, B.Cu, In1.Cu, ...), not in stack order, so the
+    // outer layers are named rather than taken from the ends of the list.
+    let has = |name: &str| board.copper_layers.iter().any(|l| l == name);
+    let (top, bottom) = if has("F.Cu") && has("B.Cu") {
+        ("F.Cu".to_owned(), "B.Cu".to_owned())
+    } else {
+        return Err(bad("stitching needs a board with F.Cu and B.Cu"));
     };
     let pours: Vec<&ZoneFill> = fills.iter().filter(|z| z.net == req.net).collect();
     let filled_on = |layer: &str, p: Point| pours.iter().filter(|z| z.layer == layer).any(|z| z.covers(p));
