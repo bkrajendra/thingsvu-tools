@@ -6278,15 +6278,54 @@ impl KicadAiServer {
                     )),
                 }
             }
-            let drc_after = self.run_drc(cid, board, false, true).await.ok();
-            Ok::<_, ToolError>((before, snapshot, imported, after, drc_before, drc_after, cleanup))
+            let mut drc_after = self.run_drc(cid, board, false, true).await.ok();
+            // A few of the router's tracks can break a rule (one stopped by its time limit has not
+            // finished repairing them): their runs are taken out rather than the whole session.
+            let mut taken_out: Vec<serde_json::Value> = Vec::new();
+            for _ in 0..REPAIR_ROUNDS {
+                let (Some(b), Some(a)) = (&drc_before, &drc_after) else {
+                    break;
+                };
+                let bad = runs_that_break_rules(&before, &after, b, a);
+                if bad.is_empty() || taken_out.len() + bad.len() > MAX_RUNS_TAKEN_OUT {
+                    break;
+                }
+                let select = track_edit::Selector {
+                    ids: bad.iter().flat_map(|r| r.ids.iter().cloned()).collect(),
+                    tracks: true,
+                    vias: true,
+                    ..Default::default()
+                };
+                let (removal, _) = track_edit::plan_track_edit(
+                    &after,
+                    &select,
+                    Some(track_edit::Action::Delete),
+                    track_edit::Cleanup::default(),
+                )?;
+                if let Err(e) = board.apply_edit(&removal).await {
+                    cleanup
+                        .1
+                        .push(format!("removing the tracks that break a rule failed: {}", e.message));
+                    break;
+                }
+                after = board.read().await?;
+                cleanup.1.extend(board_edit::verify_edit(&removal, &after));
+                taken_out.extend(
+                    bad.into_iter()
+                        .map(|r| serde_json::json!({ "net": r.net, "items": r.ids.len(), "because": r.because })),
+                );
+                drc_after = self.run_drc(cid, board, false, true).await.ok();
+            }
+            Ok::<_, ToolError>((
+                before, snapshot, imported, after, drc_before, drc_after, cleanup, taken_out,
+            ))
         }
         .await;
-        let (before, snapshot, imported, after, drc_before, drc_after, (vias_removed, cleanup_problems)) = match result
-        {
-            Ok(r) => r,
-            Err(e) => return envelope::error(cid, &e),
-        };
+        let (before, snapshot, imported, after, drc_before, drc_after, (vias_removed, cleanup_problems), taken_out) =
+            match result {
+                Ok(r) => r,
+                Err(e) => return envelope::error(cid, &e),
+            };
         if let Some(p) = self.state.pending_updates.lock().await.get_mut(&args.plan_id) {
             p.applied_with = Some(args.idempotency_key.clone());
         }
@@ -6304,7 +6343,8 @@ impl KicadAiServer {
             }
         }
         for net in &nets {
-            if !after.tracks.iter().any(|t| &t.net == net) {
+            let emptied = taken_out.iter().any(|t| t["net"] == net.as_str());
+            if !emptied && !after.tracks.iter().any(|t| &t.net == net) {
                 problems.push(format!("net {net} has no track after the import"));
             }
         }
@@ -6334,6 +6374,7 @@ impl KicadAiServer {
             "tracks": after.tracks.len(),
             "vias": after.vias.len(),
             "dangling_vias_removed": vias_removed,
+            "runs_taken_out": taken_out,
             "skipped": imported.skipped,
             "report": imported.report,
             "drc": drc,
@@ -6345,11 +6386,82 @@ impl KicadAiServer {
             "next": "Check with pcb_review or pcb_render, then save with pcb_save.",
         });
         if verified {
-            return envelope::ok(cid, body, board_provenance(board), vec![]);
+            let mut warnings = Vec::new();
+            if !taken_out.is_empty() {
+                warnings.push(format!(
+                    "{} run(s) of the router broke a design rule and were taken out again (runs_taken_out); \
+                     their connections are open: route them with another pcb_autoroute_plan or pcb_route_plan",
+                    taken_out.len()
+                ));
+            }
+            return envelope::ok(cid, body, board_provenance(board), warnings);
         }
         self.finish_unverified(cid, board, args, &snapshot, &before, &mut body)
             .await
     }
+}
+
+/// How often the router's rule-breaking runs are looked for and taken out after an import, and how
+/// many may go: with more than this the session is not worth keeping and is rolled back.
+const REPAIR_ROUNDS: usize = 3;
+const MAX_RUNS_TAKEN_OUT: usize = 30;
+
+/// A run of tracks and vias that breaks a design rule.
+struct BadRun {
+    net: String,
+    ids: Vec<String>,
+    because: String,
+}
+
+/// The runs an import added that DRC has errors about, for the kinds of error it has more of than
+/// before. Of the tracks and vias an error names, the last that was not there before goes; an error
+/// that names none is left for the caller to judge.
+fn runs_that_break_rules(
+    before: &Board,
+    after: &Board,
+    drc_before: &kicad_cli_runner::pcb::DrcReport,
+    drc_after: &kicad_cli_runner::pcb::DrcReport,
+) -> Vec<BadRun> {
+    let errors = |r: &kicad_cli_runner::pcb::DrcReport, kind: &str| {
+        r.violations
+            .iter()
+            .filter(|v| v.severity == "error" && v.kind == kind)
+            .count()
+    };
+    let same = |a: Point, b: Point| (a.x.0 - b.x.0).abs() <= 1_000 && (a.y.0 - b.y.0).abs() <= 1_000;
+    // The net of an unlocked track or via that the import added.
+    let added = |id: &str| -> Option<String> {
+        if let Some(t) = after.tracks.iter().find(|t| t.id == id && !t.locked) {
+            let old = before.tracks.iter().any(|o| {
+                o.net == t.net
+                    && o.layer == t.layer
+                    && ((same(o.start, t.start) && same(o.end, t.end))
+                        || (same(o.start, t.end) && same(o.end, t.start)))
+            });
+            return (!old).then(|| t.net.clone());
+        }
+        let v = after.vias.iter().find(|v| v.id == id && !v.locked)?;
+        let old = before.vias.iter().any(|o| o.net == v.net && same(o.at, v.at));
+        (!old).then(|| v.net.clone())
+    };
+    let mut out: Vec<BadRun> = Vec::new();
+    for v in drc_after.violations.iter().filter(|v| v.severity == "error") {
+        if errors(drc_after, &v.kind) <= errors(drc_before, &v.kind)
+            || v.items.iter().any(|i| out.iter().any(|r| r.ids.contains(&i.uuid)))
+        {
+            continue;
+        }
+        if let Some((id, net)) = v.items.iter().rev().find_map(|i| Some((&i.uuid, added(&i.uuid)?))) {
+            let mut ids = kicad_domain::net_tracks::run_of(after, id);
+            ids.retain(|id| added(id).is_some());
+            out.push(BadRun {
+                net,
+                ids,
+                because: v.description.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// The same board by content: every footprint's place, turn, side, lock, and pads, and the
@@ -6527,6 +6639,49 @@ mod tests {
             courtyard: None,
             courtyard_local: None,
         }
+    }
+
+    #[test]
+    fn only_the_new_run_that_breaks_a_rule_is_taken_out() {
+        use kicad_cli_runner::pcb::DrcReport;
+        let track = |id: &str, net: &str, y: f64| kicad_domain::board::BoardTrack {
+            id: id.into(),
+            start: Point::from_mm(0.0, y).unwrap(),
+            end: Point::from_mm(5.0, y).unwrap(),
+            width: kicad_domain::Nm(200_000),
+            layer: "F.Cu".into(),
+            net: net.into(),
+            locked: false,
+        };
+        let board = |tracks| Board {
+            tracks,
+            ..Default::default()
+        };
+        let before = board(vec![track("old", "A", 1.0)]);
+        // The import writes the old track again under a new id, and adds two.
+        let after = board(vec![track("a", "A", 1.0), track("b", "B", 1.2), track("c", "C", 9.0)]);
+        let report = |violations: serde_json::Value| {
+            DrcReport::parse(&serde_json::json!({ "kicad_version": "11", "violations": violations }).to_string())
+                .unwrap()
+        };
+        let error = |kind: &str, ids: &[&str]| {
+            serde_json::json!({ "type": kind, "severity": "error", "description": "too close",
+                "items": ids.iter().map(|i| serde_json::json!({ "description": "", "uuid": i })).collect::<Vec<_>>() })
+        };
+        let clean = report(serde_json::json!([]));
+        let now = report(serde_json::json!([
+            error("clearance", &["b", "a"]),
+            error("clearance", &["pad", "b"]),
+            error("copper_edge_clearance", &["pad"]),
+        ]));
+        let bad = runs_that_break_rules(&before, &after, &clean, &now);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(
+            (bad[0].net.as_str(), bad[0].ids.as_slice()),
+            ("B", ["b".to_owned()].as_slice())
+        );
+        // Nothing is touched for errors that were there before.
+        assert!(runs_that_break_rules(&before, &after, &now, &now).is_empty());
     }
 
     #[test]

@@ -9801,10 +9801,7 @@ async fn live_dense_board_routing() {
     // R4: an SMD pad of GND tied to its plane, at the first place beside it that is clear.
     let nets = mcp.call("pcb_list_nets", json!({ "session_id": id })).await;
     let list = mcp
-        .call(
-            "pcb_list_footprints",
-            json!({ "session_id": id, "detail": "full" }),
-        )
+        .call("pcb_list_footprints", json!({ "session_id": id, "detail": "full" }))
         .await;
     let mut tie = None;
     let mut tried = 0;
@@ -9931,6 +9928,7 @@ async fn live_dense_board_routing() {
         applied["result"]["verified"], applied["result"]["problems"], applied["result"]["drc"]
     );
     assert_eq!(applied["result"]["verified"], true, "{applied}");
+    println!("DENSE taken out {}", applied["result"]["runs_taken_out"]);
     println!(
         "DENSE listed {listed}, KiCad's own unrouted count {}",
         applied["result"]["drc"]["unrouted_after"]

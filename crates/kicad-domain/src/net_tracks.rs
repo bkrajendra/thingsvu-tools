@@ -168,6 +168,68 @@ pub fn summarize(board: &Board, fills: &[ZoneFill], nets: &[String]) -> Vec<NetT
         .collect()
 }
 
+/// Two ends this close are at the same place (a session is in tenths of a micrometre).
+const SAME_PLACE_NM: f64 = 1_000.0;
+
+/// The run a track or via belongs to: the unlocked tracks and vias that follow each other from pad
+/// to pad, or to the point where the net branches. Removing one takes no other connection apart
+/// than the one it makes. Ids of tracks and vias; empty for an id that is not on the board.
+pub fn run_of(board: &Board, id: &str) -> Vec<String> {
+    let near = |p: Point, q: Point| distance(p, q) <= SAME_PLACE_NM;
+    let mut run: Vec<String> = Vec::new();
+    // Places still to walk on from, with the net and the layer arrived on (none from a via).
+    let mut ends: Vec<(Point, &str, Option<&str>)> = Vec::new();
+    if let Some(t) = board.tracks.iter().find(|t| t.id == id && !t.locked) {
+        run.push(t.id.clone());
+        ends.push((t.start, &t.net, Some(&t.layer)));
+        ends.push((t.end, &t.net, Some(&t.layer)));
+    } else if let Some(v) = board.vias.iter().find(|v| v.id == id && !v.locked) {
+        // Without its via, every track that ends on it leads nowhere.
+        run.push(v.id.clone());
+        for t in board.tracks.iter().filter(|t| t.net == v.net && !t.locked) {
+            for (here, there) in [(t.start, t.end), (t.end, t.start)] {
+                if near(here, v.at) {
+                    run.push(t.id.clone());
+                    ends.push((there, &t.net, Some(&t.layer)));
+                }
+            }
+        }
+    }
+    while let Some((p, net, layer)) = ends.pop() {
+        let on_pad = board.footprints.iter().flat_map(|f| &f.pads).any(|pad| {
+            pad.net == net
+                && (pad.kind == "thru_hole" || layer.is_none_or(|l| pad.on_layer(l)))
+                && pad.copper().map_or_else(|| near(pad.at, p), |c| c.contains(p))
+        });
+        if on_pad {
+            continue;
+        }
+        let via = board.vias.iter().find(|v| v.net == net && near(v.at, p));
+        let next: Vec<&BoardTrack> = board
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.net == net
+                    && (near(t.start, p) || near(t.end, p))
+                    && (via.is_some() || layer.is_none_or(|l| l == t.layer))
+                    && !run.contains(&t.id)
+            })
+            .collect();
+        // More than one way on is a branch: what is beyond it stays, and so does its via.
+        if next.len() > 1 {
+            continue;
+        }
+        if let Some(v) = via.filter(|v| !v.locked && !run.contains(&v.id)) {
+            run.push(v.id.clone());
+        }
+        if let Some(t) = next.first().filter(|t| !t.locked) {
+            run.push(t.id.clone());
+            ends.push((if near(t.start, p) { t.end } else { t.start }, net, Some(&t.layer)));
+        }
+    }
+    run
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +291,23 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn a_run_goes_through_vias_and_stops_at_a_branch() {
+        let mut b = board();
+        assert_eq!(run_of(&b, "t1"), ["t1", "v", "t2"]);
+        assert_eq!(run_of(&b, "t2").len(), 3);
+        assert_eq!(run_of(&b, "v").len(), 3);
+        assert_eq!(run_of(&b, "t3"), ["t3"]);
+        assert!(run_of(&b, "nope").is_empty());
+        // A second track from the via: the net branches there, and the via serves the others.
+        b.tracks.push(track("t4", "A", "F.Cu", p(13.0, 14.0), p(13.0, 20.0)));
+        assert_eq!(run_of(&b, "t1"), ["t1"]);
+        // A locked track is never part of a run.
+        b.tracks.pop();
+        b.tracks[1].locked = true;
+        assert_eq!(run_of(&b, "t1"), ["t1", "v"]);
     }
 
     #[test]
