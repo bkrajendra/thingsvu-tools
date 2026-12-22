@@ -728,3 +728,19 @@ Exit criteria: on the regulator board, the verdict is `blocked` while unrouted (
 - [x] **22.7 Tests, docs, release** — v0.17.0.
   - **Review:** (1) Unit tests: the registry over every crate's source, the verdict and acceptances, hazards, ratings and their parsing, identity, repairs and their comparison, IPC-2221 and the declarations, the journal. (2) Exit criteria by `live_readiness_repair_and_journal` (blocked while unrouted, at the routing stage with `pcb_autoroute_plan`; a repair fixing silkscreen and stale intent, marked fixed by the review after; routed with no blocker; a declared unprotected battery a candidate, ready once accepted; RATING_LOW; the schematic repair; three reviews merged; the journal with every apply, DRC before and after, assumptions, acceptances, and a recorded verdict), `live_mains_net_needs_input_until_declared`, and the identity checks in `live_parts_imported_into_the_project_library`. (3) The whole suite with `KICAD_LIVE=1`, one thread: 491 tests, no failures. (4) Docs: README (tools, a "Try it" example, settings, roadmap), the plan's decisions, architecture (section and diagram), capability matrix, kicad-api-compatibility. Install steps unchanged. (5) Version 0.17.0.
 - [~] **23 Tested circuit blocks** (later, planned on its own) — reusable blocks (LDO stage, USB-C sink, I²C pull-ups, decoupling sets) with live-tested fixtures.
+
+## Phases 24 to 28: Gaps found on the ThingsVU Node board
+
+Found while drawing, routing, and preparing a seven-sheet board. Phase 24 comes first because its faults can give a wrong board without a sign.
+
+### Phase 24: Build correctness (v0.19.0)
+
+Exit criteria: on a copy of the multi-sheet board, the fab package finds every sheet's parts; an update from a schematic that changed footprints lists them and swaps them when asked; no board change alters a do-not-populate flag unasked.
+
+- [x] **24.1 Every sheet is read** (B1, B4, B5): the fab checks and BOM, placement blocks, the DRC parity copy, and the read-back of schematic edits.
+  - **Review:** `ProjectSheets::project_design` joins the parts of every sheet instance; `copy_to` copies every sheet file at its relative path and refuses one outside the project folder. `apply_plan` reads back the sheet the plan edits, not the root.
+- [x] **24.2 Footprint swaps on an update** (B2): `footprints_differ` in the plan and the result; `swap_footprints` (default false) replaces them after the import through the same path as `pcb_footprint_update_plan`. Locked ones stay and are named.
+- [x] **24.3 Flag guard** (B3): every board edit, autoroute import, and schematic update compares do-not-populate, BOM, position-file, and not-in-schematic flags before and after. An update may only take what the schematic's own files say. An unplanned change is rolled back; the plan lists `flag_changes`.
+- [x] **24.4 Session status and 3D models** (B6, B7): `session_status` takes board ids; `${KIPRJMOD}` model paths resolve in renders and STEP (not in the DRC copy, which compares footprints with their library).
+- [x] **24.5 JLCPCB placement** (P5): `kicad_domain::jlc`, with the rotation table of JLCKicadTools (GPL-3.0-or-later) as prefixes, a `JLC Rotation` field that wins over it, and centres from the soldered pads. `-cpl-kicad.csv` keeps KiCad's numbers and stays out of the zip.
+- [x] **24.6 Net classes that last** (P9): `pcb_rules_plan` assigns a net as a pattern of its exact name, because KiCad's schematic editor drops direct assignments when it saves. `.thingsvu/net-classes.json` records them; `NETCLASS_ASSIGNMENT_LOST` and `NETCLASS_DIRECT` in `pcb_review`.
