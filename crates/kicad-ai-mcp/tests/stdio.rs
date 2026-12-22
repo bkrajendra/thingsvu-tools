@@ -9803,7 +9803,7 @@ async fn live_dense_board_routing() {
     let list = mcp
         .call(
             "pcb_list_footprints",
-            json!({ "session_id": id, "detail": "full", "limit": 1000 }),
+            json!({ "session_id": id, "detail": "full" }),
         )
         .await;
     let mut tie = None;
