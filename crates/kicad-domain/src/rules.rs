@@ -308,6 +308,39 @@ fn bad(message: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::InvalidArgument, message)
 }
 
+/// The class a net resolves to: its direct assignment, then the pattern that is its exact name, then
+/// the first pattern that matches, else none (the Default class).
+pub fn class_of(state: &RulesState, net: &str) -> Option<String> {
+    let pattern = |hit: &dyn Fn(&str) -> bool| state.patterns.iter().find(|(p, _)| hit(p)).map(|(_, k)| k.clone());
+    state
+        .assignments
+        .get(net)
+        .and_then(|v| v.first().cloned())
+        .or_else(|| pattern(&|p| p == net))
+        .or_else(|| pattern(&|p| glob_matches(p, net)))
+}
+
+/// Every assignment as net or pattern to class, to compare with later ([`lost_assignments`]).
+pub fn assignment_record(state: &RulesState) -> BTreeMap<String, String> {
+    let mut all: BTreeMap<String, String> = state.patterns.iter().cloned().collect();
+    for (net, classes) in &state.assignments {
+        if let Some(c) = classes.first() {
+            all.insert(net.clone(), c.clone());
+        }
+    }
+    all
+}
+
+/// The recorded assignments that are no longer there (or point at another class).
+pub fn lost_assignments(record: &BTreeMap<String, String>, now: &RulesState) -> Vec<(String, String)> {
+    let now = assignment_record(now);
+    record
+        .iter()
+        .filter(|(name, class)| now.get(*name) != Some(class))
+        .map(|(n, c)| (n.clone(), c.clone()))
+        .collect()
+}
+
 /// Does `pattern` (with `*` for any run and `?` for one character) match all of `text`?
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
@@ -592,18 +625,42 @@ pub fn plan_rules(current: &RulesState, nets: &[String], request: &RulesRequest)
                         "net '{net}' is not on the board (use pcb_list_nets), or give a pattern"
                     )));
                 }
-                let was = state.assignments.get(net).map(|v| v.join(", "));
-                if was.as_deref() == Some(a.class.as_str()) {
+                let direct = state.assignments.get(net).map(|v| v.join(", "));
+                // KiCad's schematic editor drops direct assignments when it saves the project, and
+                // keeps patterns (seen on a real board), so a net is assigned by a pattern that is
+                // its exact name. A name holding a wildcard character would match other nets too.
+                if net.contains(['*', '?']) {
+                    if direct.as_deref() == Some(a.class.as_str()) {
+                        continue;
+                    }
+                    warnings.push(format!(
+                        "net {net} has a wildcard character in its name, so it is assigned directly; saving in KiCad's \
+                         schematic editor may drop that"
+                    ));
+                    push(
+                        &mut state,
+                        RuleOp::Assign {
+                            net: net.clone(),
+                            class: a.class.clone(),
+                        },
+                        direct,
+                    );
                     continue;
                 }
-                push(
-                    &mut state,
-                    RuleOp::Assign {
-                        net: net.clone(),
-                        class: a.class.clone(),
-                    },
-                    was,
-                );
+                let exact = state.patterns.iter().find(|(p, _)| p == net).map(|(_, k)| k.clone());
+                if direct.is_some() {
+                    push(&mut state, RuleOp::Unassign { net: net.clone() }, direct.clone());
+                }
+                if exact.as_deref() != Some(a.class.as_str()) {
+                    push(
+                        &mut state,
+                        RuleOp::PatternSet {
+                            pattern: net.clone(),
+                            class: a.class.clone(),
+                        },
+                        exact.or(direct),
+                    );
+                }
             }
             (None, Some(pattern)) => {
                 if pattern.is_empty() {
@@ -1079,8 +1136,56 @@ mod tests {
         }
         assert!(verify_rules(&plan, &after).is_empty());
         assert!(!verify_rules(&plan, &state()).is_empty());
-        assert_eq!(after.assignments["GND"], ["Power"]);
-        assert_eq!(after.patterns, [("/VBUS*".to_owned(), "Power".to_owned())]);
+        assert!(
+            after.assignments.is_empty(),
+            "a net is assigned by its exact name as a pattern"
+        );
+        assert_eq!(
+            after.patterns,
+            [
+                ("GND".to_owned(), "Power".to_owned()),
+                ("/VBUS*".to_owned(), "Power".to_owned())
+            ]
+        );
+        assert_eq!(class_of(&after, "GND").as_deref(), Some("Power"));
+        assert_eq!(class_of(&after, "D+"), None);
+    }
+
+    #[test]
+    fn a_direct_assignment_becomes_an_exact_pattern_and_a_lost_one_is_found() {
+        let mut s = state();
+        s.classes.push(ClassState {
+            name: "Power".into(),
+            priority: Some(0),
+            values: BTreeMap::new(),
+        });
+        s.assignments.insert("GND".into(), vec!["Power".into()]);
+        let req = RulesRequest {
+            assign: vec![AssignRequest {
+                net: Some("GND".into()),
+                pattern: None,
+                class: "Power".into(),
+            }],
+            ..Default::default()
+        };
+        let plan = plan_rules(&s, &nets(), &req).unwrap();
+        let mut after = s.clone();
+        for c in &plan.changes {
+            apply_op(&mut after, &c.op);
+        }
+        assert!(after.assignments.is_empty());
+        assert_eq!(after.patterns, [("GND".to_owned(), "Power".to_owned())]);
+        assert!(verify_rules(&plan, &after).is_empty());
+        assert!(plan_rules(&after, &nets(), &req).is_err(), "already so");
+        let record = assignment_record(&after);
+        assert!(lost_assignments(&record, &after).is_empty());
+        assert_eq!(
+            lost_assignments(&record, &state()),
+            [("GND".to_owned(), "Power".to_owned())]
+        );
+        // An exact name comes before a wider pattern listed first.
+        after.patterns.insert(0, ("G*".into(), "Default".into()));
+        assert_eq!(class_of(&after, "GND").as_deref(), Some("Power"));
     }
 
     #[test]

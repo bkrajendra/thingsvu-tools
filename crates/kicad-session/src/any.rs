@@ -238,7 +238,8 @@ impl AnySession {
                 )
             })
         {
-            match self.design().await {
+            // From the sheet the plan changed, not the root.
+            match self.design_on(plan.target_sheet.as_ref()).await {
                 Ok(design) => {
                     let problems = placement_problems(plan, &design);
                     report.placements_checked = plan.moves.len()

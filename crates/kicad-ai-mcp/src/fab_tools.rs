@@ -139,6 +139,8 @@ impl Verified {
 struct Snapshot {
     scratch: PathBuf,
     copy: PathBuf,
+    /// The board's own file, whose folder is the project's.
+    document: PathBuf,
     stem: String,
     board: Board,
     facts: FabFacts,
@@ -269,25 +271,6 @@ fn zip_names(zip_path: &Path) -> Result<Vec<String>, ToolError> {
     (0..archive.len())
         .map(|i| archive.by_index(i).map(|f| f.name().to_owned()).map_err(kicad_err))
         .collect()
-}
-
-/// JLCPCB's placement (CPL) columns from KiCad's position file.
-fn jlcpcb_cpl(kicad_csv: &str) -> String {
-    let mut out = String::new();
-    for (i, line) in kicad_csv.lines().enumerate() {
-        if i == 0 {
-            out.push_str("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer\n");
-            continue;
-        }
-        let line = line
-            .strip_suffix(",top")
-            .map(|l| format!("{l},Top"))
-            .or_else(|| line.strip_suffix(",bottom").map(|l| format!("{l},Bottom")))
-            .unwrap_or_else(|| line.to_owned());
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
 }
 
 /// PCBWay's centroid columns (Designator, Mid X, Mid Y, Layer, Rotation) from KiCad's position
@@ -430,12 +413,12 @@ impl KicadAiServer {
             Err(_) => None,
         };
         let design = match &schematic {
-            Some(p) => {
-                let text = std::fs::read_to_string(p).map_err(|e| io_err(p, e))?;
-                let doc = kicad_sexpr::Document::parse(text)
-                    .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("{}: {e}", p.display())))?;
-                Some(doc.design())
-            }
+            // Every sheet's parts: the board has them all, whichever sheet they are drawn on.
+            Some(p) => Some(
+                kicad_sexpr::hierarchy::load(p)
+                    .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?
+                    .project_design(),
+            ),
             None => None,
         };
         let scratch = self.scratch_dir(board.id(), "fab", cid)?;
@@ -460,6 +443,7 @@ impl KicadAiServer {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "board".into()),
+            document: board.document_path().to_path_buf(),
             reader: board.render_cli().cloned(),
             scratch,
             copy,
@@ -569,7 +553,8 @@ impl KicadAiServer {
         let mut step_path = step_in_project;
         if has(ExportKind::Step) {
             let step = sub("3d")?.join(format!("{}.step", snap.stem));
-            let warnings = fab::export_step(&snap.cli, &snap.copy, &step, EXPORT_TIMEOUT)
+            let source = super::pcb_tools::with_project_models(&snap.copy, &snap.document)?;
+            let warnings = fab::export_step(&snap.cli, &source, &step, EXPORT_TIMEOUT)
                 .await
                 .map_err(kicad_err)?;
             let bytes = std::fs::metadata(&step).map(|m| m.len()).unwrap_or(0);
@@ -766,7 +751,9 @@ Nothing is uploaded."
         description = "Make the files a board house needs, from the board and its schematic, into the fab folder \
 next to the board (or output_dir): <board>-gerbers.zip (Gerbers and drill, the file to upload for the bare \
 board), <board>-bom.csv and <board>-cpl.csv (for assembly; preset jlcpcb uses JLCPCB's columns, generic \
-KiCad's), and <board>-fab.zip holding all of them with the checks report. The same checks as pcb_export come \
+KiCad's; for jlcpcb each part is turned as JLCPCB expects, by its 'JLC Rotation' field or a table by package, \
+and measured from the middle of its pads: every change is listed in placement, check it in JLCPCB's preview, \
+<board>-cpl-kicad.csv has KiCad's own numbers), and <board>-fab.zip holding all of them with the checks report. The same checks as pcb_export come \
 first, with the same accept_problems rule. The schematic file on disk is used for the BOM (save it first). \
 Every file is read back before it is copied into the project. Nothing is uploaded. Run bom_review first to find parts with no footprint or part number; use pcb_export when only one kind of file is wanted."
     )]
@@ -860,12 +847,40 @@ Every file is read back before it is copied into the project. Nothing is uploade
             let pos = stage.join("assembly").join(format!("{stem}-pos.csv"));
             let cpl = stage.join(format!("{stem}-cpl.csv"));
             let text = std::fs::read_to_string(&pos).map_err(|e| io_err(&pos, e))?;
+            let mut placement = None;
             let text = match args.preset {
-                BomPreset::Jlcpcb => jlcpcb_cpl(&text),
+                BomPreset::Jlcpcb => {
+                    let fields = design
+                        .symbols
+                        .iter()
+                        .map(|s| (s.reference.clone(), s.properties.clone()))
+                        .collect();
+                    let p = kicad_domain::jlc::placement(&text, &snap.board, &fields);
+                    let csv = p.csv.clone();
+                    placement = Some(p);
+                    csv
+                }
                 BomPreset::Pcbway => pcbway_cpl(&text),
                 BomPreset::Generic => text,
             };
             std::fs::write(&cpl, text).map_err(|e| io_err(&cpl, e))?;
+            if let Some(p) = &placement {
+                let (rows, want) = (
+                    p.csv.lines().count(),
+                    std::fs::read_to_string(&pos)
+                        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+                        .unwrap_or(0),
+                );
+                verified.push(Verified::new(
+                    "placement file",
+                    rows == want,
+                    format!(
+                        "{} parts, {} in KiCad's",
+                        rows.saturating_sub(1),
+                        want.saturating_sub(1)
+                    ),
+                ));
+            }
             // The Gerber zip, read back.
             let gerbers: Vec<PathBuf> = {
                 let mut g: Vec<PathBuf> = std::fs::read_dir(stage.join("gerbers"))
@@ -888,7 +903,7 @@ Every file is read back before it is copied into the project. Nothing is uploade
                 format!("{} files in {}", names.len(), file_name(&gerber_zip)),
             ));
             if verified.iter().any(|v| !v.ok) {
-                return Ok(Some((Vec::new(), verified, notes, None)));
+                return Ok(Some((Vec::new(), verified, notes, None, placement)));
             }
             std::fs::create_dir_all(&out).map_err(|e| io_err(&out, e))?;
             let mut files = Vec::new();
@@ -918,13 +933,37 @@ Every file is read back before it is copied into the project. Nothing is uploade
             }
             files.push(report.clone());
             files.push(package.clone());
-            Ok::<_, ToolError>(Some((files, verified, notes, Some(package))))
+            // To compare with; not in the zip, so that only the corrected one can be uploaded.
+            if let Some(p) = &placement {
+                let raw = out.join(format!("{stem}-cpl-kicad.csv"));
+                std::fs::write(&raw, &p.kicad_csv).map_err(|e| io_err(&raw, e))?;
+                files.push(raw);
+            }
+            Ok::<_, ToolError>(Some((files, verified, notes, Some(package), placement)))
         }
         .await;
         let _ = std::fs::remove_dir_all(&snap.scratch);
         match result {
             Ok(None) => Self::checks_refused(&cid, &board, &snap.checks),
-            Ok(Some((files, verified, notes, package))) => {
+            Ok(Some((files, verified, mut notes, package, placement))) => {
+                if let Some(p) = &placement {
+                    notes.extend(p.warnings.iter().cloned());
+                    if !p.corrections.is_empty() || !p.check_in_preview.is_empty() {
+                        notes.push(format!(
+                            "{} part(s) are turned or moved in the JLCPCB placement file (placement.corrections). The turns \
+                             come from a table by package name and can be wrong for a given LCSC part: before ordering, \
+                             check {} in JLCPCB's placement preview, and record a wrong one in the part's '{}' field \
+                             (degrees added to KiCad's rotation, 0 for none)",
+                            p.corrections.len(),
+                            if p.check_in_preview.is_empty() {
+                                "them".to_owned()
+                            } else {
+                                p.check_in_preview.join(", ")
+                            },
+                            kicad_domain::jlc::ROTATION_FIELD
+                        ));
+                    }
+                }
                 let state = if package.is_some() {
                     ResultState::Done
                 } else {
@@ -937,6 +976,7 @@ Every file is read back before it is copied into the project. Nothing is uploade
                         "exported": package.is_some(),
                         "package": package.map(|p| p.display().to_string()),
                         "files": files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
+                        "placement": placement,
                         "preset": match args.preset { BomPreset::Jlcpcb => "jlcpcb", BomPreset::Pcbway => "pcbway", BomPreset::Generic => "generic" },
                         "checks": snap.checks,
                         "accepted_problems": args.accept_problems && !blocking(&snap.checks).is_empty(),
@@ -1006,17 +1046,6 @@ Millimetres, y down as in the PCB editor. Read-only; pcb_export with outputs [me
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn kicad_positions_become_jlcpcb_columns() {
-        let kicad = "Ref,Val,Package,PosX,PosY,Rot,Side\n\"C1\",\"10uF\",\"C_0805\",1.725000,-9.325000,0.000000,top\n\
-                     \"U1\",\"X\",\"SOT\",2.0,-3.0,90.0,bottom\n";
-        let cpl = jlcpcb_cpl(kicad);
-        let lines: Vec<&str> = cpl.lines().collect();
-        assert_eq!(lines[0], "Designator,Val,Package,Mid X,Mid Y,Rotation,Layer");
-        assert!(lines[1].ends_with(",Top"));
-        assert!(lines[2].ends_with(",Bottom"));
-    }
 
     #[test]
     fn kicad_positions_become_pcbway_columns() {

@@ -167,6 +167,8 @@ pub static REGISTRY: &[Entry] = &[
     r("INTENT_UNCOUPLED", ROUTE, WARN, "pcb_diff_pair_plan", C),
     r("INTENT_LENGTH", ROUTE, WARN, "pcb_length_match_plan", C),
     r("INTENT_VIAS", ROUTE, WARN, "pcb_route_plan", C),
+    r("NETCLASS_ASSIGNMENT_LOST", RULES, WARN, "pcb_rules_plan", F),
+    r("NETCLASS_DIRECT", RULES, INFO, "pcb_rules_plan", F),
     r("INTENT_STALE", RULES, WARN, "pcb_repair_plan or pcb_intent_plan", F),
     // The BOM review (bom_review).
     r(
@@ -913,6 +915,9 @@ mod tests {
         "LED_PWR",
         "LDO_SOT",
         "JST_PH",
+        "JST_PH_S",
+        "JST_GH_SM",
+        "SW_SPST_B3",
         "JST_SH",
         "JST_XH",
         "SW_SPST",

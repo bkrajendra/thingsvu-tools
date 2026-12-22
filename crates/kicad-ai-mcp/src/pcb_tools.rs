@@ -224,6 +224,11 @@ pub struct PcbUpdateArgs {
     /// The file on disk is used, so save the schematic first.
     #[serde(default)]
     pub schematic_path: Option<String>,
+    /// Also replace placed footprints whose schematic part names another footprint (default false:
+    /// they are only listed in footprints_differ). Place, turn, side, lock, fields, and flags stay;
+    /// tracks are not moved, so routing to a part with other pads may need redoing.
+    #[serde(default)]
+    pub swap_footprints: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -499,7 +504,12 @@ pub struct PendingSession {
 /// What a pending board plan does.
 pub enum PendingWork {
     /// An update of the board from the schematic.
-    Update { netlist: PathBuf, schematic: PathBuf },
+    Update {
+        netlist: PathBuf,
+        schematic: PathBuf,
+        /// Replace placed footprints the schematic names differently.
+        swap: bool,
+    },
     /// An outline or moves (Phase 12).
     Edit(Box<BoardEditPlan>),
     /// A routed Specctra session (12.7).
@@ -1296,6 +1306,50 @@ fn fingerprint(board: &Board) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// A copy of a snapshot whose 3D models are found: `${KIPRJMOD}` in a model's path means the folder
+/// of the project, and a snapshot lies elsewhere, so the real folder is written in. In a folder of
+/// its own beside `copy`, with the project file; not for DRC, which compares footprints with their
+/// library.
+pub(super) fn with_project_models(copy: &Path, document: &Path) -> Result<PathBuf, ToolError> {
+    let failed = |e: std::io::Error| ToolError::new(ErrorCode::KicadError, format!("cannot copy the board: {e}"));
+    let text = std::fs::read_to_string(copy).map_err(failed)?;
+    let (Some(project), Some(dir), Some(name)) = (document.parent(), copy.parent(), copy.file_name()) else {
+        return Ok(copy.to_path_buf());
+    };
+    let Some(text) = project_models_in(&text, project) else {
+        return Ok(copy.to_path_buf());
+    };
+    let dir = dir.join("with-models");
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    let target = dir.join(name);
+    std::fs::write(&target, text).map_err(failed)?;
+    let settings = copy.with_extension("kicad_pro");
+    if settings.is_file() {
+        std::fs::copy(&settings, target.with_extension("kicad_pro")).map_err(failed)?;
+    }
+    Ok(target)
+}
+
+/// `text` with the project folder in place of `${KIPRJMOD}` in every `(model "...")`; none when no
+/// model has it.
+fn project_models_in(text: &str, project: &Path) -> Option<String> {
+    let folder = project.display().to_string().replace('\\', "/").replace('"', "\\\"");
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut rest = text;
+    while let Some(i) = rest.find("(model \"") {
+        let start = i + "(model \"".len();
+        let end = start + rest[start..].find('"')?;
+        let path = &rest[start..end];
+        out.push_str(&rest[..start]);
+        changed |= path.contains("${KIPRJMOD}");
+        out.push_str(&path.replace("${KIPRJMOD}", &folder));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
 /// The schematic next to a board (same name), or the one given.
 pub(super) fn schematic_for(board: &BoardSession, given: Option<&str>) -> Result<PathBuf, ToolError> {
     if let Some(p) = given {
@@ -1317,6 +1371,127 @@ pub(super) fn schematic_for(board: &BoardSession, given: Option<&str>) -> Result
             format!("no schematic found at {}; pass schematic_path", sibling.display()),
         ))
     }
+}
+
+/// A placed footprint that is not the one its schematic part names.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct FootprintDiffers {
+    reference: String,
+    board: String,
+    schematic: String,
+    locked: bool,
+}
+
+/// Placed footprints whose schematic part names another footprint now. KiCad's netlist import leaves
+/// them without a word when it is not told to replace footprints.
+fn footprints_that_differ(board: &Board, netlist: &kicad_cli_runner::netlist::Netlist) -> Vec<FootprintDiffers> {
+    netlist
+        .components
+        .iter()
+        .filter(|c| !c.footprint.is_empty())
+        .flat_map(|c| {
+            board
+                .footprints
+                .iter()
+                .filter(move |f| f.reference == c.reference && f.lib_id != c.footprint)
+                .map(move |f| FootprintDiffers {
+                    reference: c.reference.clone(),
+                    board: f.lib_id.clone(),
+                    schematic: c.footprint.clone(),
+                    locked: f.locked,
+                })
+        })
+        .collect()
+}
+
+/// The plan that replaces them (locked ones stay).
+fn plan_swap(
+    board: &Board,
+    differ: &[FootprintDiffers],
+    libs: &kicad_session::footprints::FootprintLibraries,
+) -> Result<BoardEditPlan, ToolError> {
+    let requests: Vec<_> = differ
+        .iter()
+        .filter(|d| !d.locked)
+        .map(|d| footprint_update::UpdateRequest {
+            reference: d.reference.clone(),
+            footprint: Some(d.schematic.clone()),
+        })
+        .collect();
+    let find = |id: &str| libs.get(id);
+    footprint_update::plan_footprint_updates(
+        board,
+        &requests,
+        false,
+        &footprint_update::LibraryCheck::NotRun,
+        &find,
+        &footprint_update::UpdateOptions::default(),
+    )
+    .map_err(|e| {
+        ToolError::new(
+            e.code,
+            format!(
+                "swapping the footprints: {} (pcb_footprint_update_plan swaps chosen footprints, with options)",
+                e.message
+            ),
+        )
+    })
+}
+
+/// The flags an import would change on placed footprints, in words.
+fn flag_changes_by_import(board: &Board, netlist: &kicad_cli_runner::netlist::Netlist) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in &netlist.components {
+        for f in board.footprints.iter().filter(|f| f.reference == c.reference) {
+            for (name, was, now) in [
+                ("do not populate", f.dnp, c.dnp),
+                ("exclude from BOM", f.exclude_from_bom, c.exclude_from_bom),
+                ("exclude from position files", f.exclude_from_pos, c.exclude_from_pos),
+            ] {
+                if was != now {
+                    out.push(format!(
+                        "{}: '{name}' {}",
+                        c.reference,
+                        if now { "set" } else { "cleared" }
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Flags an import changed to something the schematic does not say. A flag may stay as it was or
+/// become the schematic's; `design` is the schematic as its files have it (none: the netlist's word
+/// is taken).
+fn unexpected_import_flags(
+    before: &Board,
+    after: &Board,
+    netlist: &kicad_cli_runner::netlist::Netlist,
+    design: Option<&kicad_domain::SchematicDesign>,
+) -> Vec<String> {
+    board_edit::unplanned_flag_changes(before, after, &|now, was| {
+        let Some(c) = netlist.components.iter().find(|c| c.reference == now.reference) else {
+            return was;
+        };
+        let units: Vec<_> = design
+            .into_iter()
+            .flat_map(|d| d.symbols.iter().filter(|s| s.reference == now.reference))
+            .collect();
+        let (dnp, bom) = if units.is_empty() {
+            (c.dnp, c.exclude_from_bom)
+        } else {
+            (units.iter().any(|s| s.dnp), units.iter().any(|s| s.exclude_from_bom))
+        };
+        let either = |is: bool, was: bool, says: bool| if is == says { says } else { was };
+        board_edit::FootprintFlags {
+            dnp: either(now.dnp, was.dnp, dnp),
+            exclude_from_bom: either(now.exclude_from_bom, was.exclude_from_bom, bom),
+            exclude_from_pos: either(now.exclude_from_pos, was.exclude_from_pos, c.exclude_from_pos),
+            // A part of the schematic is no longer 'not in schematic'.
+            board_only: was.board_only && now.board_only,
+        }
+    })
 }
 
 /// Courtyards from the footprint libraries for footprints whose own shapes are not known.
@@ -1465,12 +1640,22 @@ impl KicadAiServer {
             Err(e) => return envelope::error(&cid, &e),
         };
         match board.save().await {
-            Ok(()) => envelope::ok(
-                &cid,
-                serde_json::json!({ "saved": board.document_path().display().to_string() }),
-                board_provenance(&board),
-                vec![],
-            ),
+            Ok(()) => {
+                let mut warnings = Vec::new();
+                if self.state.rules_unsaved.lock().await.remove(board.id()) {
+                    let recorded = match board.read_rules().await {
+                        Ok(rules) => record_net_classes(&board, &rules),
+                        Err(e) => Err(e),
+                    };
+                    warnings.extend(recorded.err().map(|e| not_recorded(&e)));
+                }
+                envelope::ok(
+                    &cid,
+                    serde_json::json!({ "saved": board.document_path().display().to_string() }),
+                    board_provenance(&board),
+                    warnings,
+                )
+            }
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -1879,6 +2064,7 @@ impl KicadAiServer {
         };
         let result = async {
             let copy = board.save_copy(&dir).await?;
+            let copy = with_project_models(&copy, board.document_path())?;
             let png = dir.join("board.png");
             kicad_cli_runner::pcb::render_png(&cli, &copy, &png, &view, width, height, Duration::from_secs(180))
                 .await
@@ -1931,16 +2117,7 @@ impl KicadAiServer {
                         ToolError::new(ErrorCode::KicadError, format!("cannot read {}: {e}", path.display()))
                     })?;
                     // Every sheet's parts, each instance with its references (Phase 17).
-                    let whole = kicad_sexpr::hierarchy::load(&path).ok().map(|sheets| {
-                        let designs = sheets.designs();
-                        let mut all = designs.get("/").cloned().unwrap_or_default();
-                        for (p, d) in designs {
-                            if p != "/" {
-                                all.symbols.extend(d.symbols);
-                            }
-                        }
-                        all
-                    });
+                    let whole = kicad_sexpr::hierarchy::load(&path).ok().map(|s| s.project_design());
                     whole
                         .or_else(|| kicad_sexpr::Document::parse(text).ok().map(|d| d.design()))
                         .map(|d| (path, d))
@@ -2035,6 +2212,10 @@ impl KicadAiServer {
                 }
                 None => serde_json::json!({ "ran": false, "note": "no intent: pcb_estimate takes rails in the call" }),
             };
+            // Net-class assignments KiCad dropped, or would (Phase 24).
+            if let Ok(now) = board.read_rules().await {
+                issues.extend(net_class_issues(&lost_net_classes(&board, &now), &now));
+            }
             // Mains, high voltage, and batteries (Phase 22.3).
             let dir = super::readiness_tools::project_dir(board.document_path());
             let (found, hazards) = super::readiness_tools::board_hazards(&dir, &data);
@@ -2069,7 +2250,7 @@ impl KicadAiServer {
 
     #[tool(
         name = "pcb_update_from_schematic_plan",
-        description = "Plan updating the board from its schematic: KiCad's own netlist import is run as a \\ndry run, so nothing changes, and its report says which footprints would be added, which fields and nets \\nwould change. New footprints arrive stacked near the origin, as in KiCad; placing them is a later step. \\nThe schematic file on disk is used (save it first). Needs a live KiCad 11 session (headless or gui). \\nReturns a plan_id for pcb_apply_plan."
+        description = "Plan updating the board from its schematic: KiCad's own netlist import is run as a \\ndry run, so nothing changes, and its report says which footprints would be added, which fields and nets \\nwould change. New footprints arrive stacked near the origin, as in KiCad; placing them is a later step. \\nThe schematic file on disk is used (save it first). A placed footprint stays even when the schematic names \nanother one now (0603 to 0805): footprints_differ lists those, and swap_footprints: true replaces them in \nplace after the import, as pcb_footprint_update_plan does. Needs a live KiCad 11 session (headless or gui). \nReturns a plan_id for pcb_apply_plan."
     )]
     pub async fn pcb_update_from_schematic_plan(&self, Parameters(args): Parameters<PcbUpdateArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -2095,16 +2276,51 @@ impl KicadAiServer {
                 .ok_or_else(|| ToolError::new(ErrorCode::KicadNotFound, "no KiCad 11 kicad-cli was found"))?;
             let dir = self.scratch_dir(board.id(), "pcb-update", &cid)?;
             let netlist = dir.join("update.net");
-            kicad_cli_runner::netlist::export_netlist(&cli, &schematic, &netlist, Duration::from_secs(180))
+            let wanted = kicad_cli_runner::netlist::export_netlist(&cli, &schematic, &netlist, Duration::from_secs(180))
                 .await
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot export the netlist: {e}")))?;
             let dry = board.import_netlist(&netlist, true).await?;
-            let fp = fingerprint(&board.read().await?);
-            Ok((schematic, netlist, dry, fp))
+            let mut data = board.read().await?;
+            let fp = fingerprint(&data);
+            // KiCad's import leaves a placed footprint as it is, whatever the schematic names now.
+            let differ = footprints_that_differ(&data, &wanted);
+            let mut swap_warnings = Vec::new();
+            if args.swap_footprints && differ.iter().any(|d| !d.locked) {
+                // Planned now so that what would be refused is known before anything changes.
+                let libs = self.footprint_libraries_in(board.document_path().parent()).await;
+                fill_courtyards(&mut data, &libs);
+                swap_warnings = plan_swap(&data, &differ, &libs)?.warnings;
+            }
+            let flags = flag_changes_by_import(&data, &wanted);
+            Ok((schematic, netlist, dry, fp, differ, swap_warnings, flags))
         }
         .await;
         match result {
-            Ok((schematic, netlist, dry, fp)) => {
+            Ok((schematic, netlist, dry, fp, differ, mut warnings, flags)) => {
+                if !flags.is_empty() {
+                    warnings.push(
+                        "the import changes flags such as 'do not populate' (flag_changes): show them to the user before applying"
+                            .to_owned(),
+                    );
+                }
+                let locked: Vec<&str> = differ
+                    .iter()
+                    .filter(|d| d.locked)
+                    .map(|d| d.reference.as_str())
+                    .collect();
+                if args.swap_footprints && !locked.is_empty() {
+                    warnings.push(format!(
+                        "locked, so not swapped: {}; use pcb_footprint_update_plan with allow_locked: true",
+                        locked.join(", ")
+                    ));
+                }
+                if !differ.is_empty() && !args.swap_footprints {
+                    warnings.push(format!(
+                        "{} placed footprint(s) are not the one the schematic names (footprints_differ), and this update leaves them: \
+                         plan again with swap_footprints: true, or replace them with pcb_footprint_update_plan",
+                        differ.len()
+                    ));
+                }
                 let plan_id = self.next_pcb_plan_id();
                 self.state.pending_updates.lock().await.insert(
                     plan_id.clone(),
@@ -2115,6 +2331,7 @@ impl KicadAiServer {
                         work: PendingWork::Update {
                             netlist,
                             schematic: schematic.clone(),
+                            swap: args.swap_footprints,
                         },
                     },
                 );
@@ -2130,6 +2347,9 @@ impl KicadAiServer {
                         "errors": dry.errors,
                         "warnings": dry.warnings,
                         "report": dry.report,
+                        "footprints_differ": differ,
+                        "swap_footprints": args.swap_footprints,
+                        "flag_changes": flags,
                         "note": "Nothing has changed. Apply with pcb_apply_plan after the user confirms, then pcb_save.",
                     }),
                     board_provenance(&board),
@@ -2773,10 +2993,11 @@ layer count. The stackup is read back and compared."
                     Err(_) => None,
                 };
                 if let Some(path) = schematic {
-                    if let Ok(Ok(doc)) = std::fs::read_to_string(&path).map(kicad_sexpr::Document::parse) {
+                    if let Ok(sheets) = kicad_sexpr::hierarchy::load(&path) {
                         let on_board: std::collections::BTreeSet<&str> =
                             data.footprints.iter().map(|f| f.reference.as_str()).collect();
-                        for block in placement::schematic_blocks(&doc.design()) {
+                        // Sheet by sheet: the drawings of different sheets overlap.
+                        for block in sheets.designs().values().flat_map(placement::schematic_blocks) {
                             let block: Vec<String> =
                                 block.into_iter().filter(|r| on_board.contains(r.as_str())).collect();
                             if block.len() >= 2 && !groups.contains(&block) {
@@ -4077,13 +4298,17 @@ layer count. The stackup is read back and compared."
                 PendingWork::Rules(_) | PendingWork::Stackup(_) | PendingWork::Intent(_) => {
                     unreachable!("handled above")
                 }
-                PendingWork::Update { netlist, schematic } => Err((netlist.clone(), schematic.clone())),
+                PendingWork::Update {
+                    netlist,
+                    schematic,
+                    swap,
+                } => Err((netlist.clone(), schematic.clone(), *swap)),
                 PendingWork::Edit(edit) => Ok(Ok(edit.clone())),
                 PendingWork::Autoroute(s) => Ok(Err((s.ses.clone(), s.dir.clone(), s.nets.clone()))),
             };
             (plan.fingerprint.clone(), work)
         };
-        let (netlist, schematic) = match work {
+        let (netlist, schematic, swap) = match work {
             Ok(Ok(edit)) => return self.apply_board_edit(&cid, &board, &args, &fp, &edit).await,
             Ok(Err(session)) => return self.apply_autoroute(&cid, &board, &args, &fp, session).await,
             Err(update) => update,
@@ -4096,6 +4321,7 @@ layer count. The stackup is read back and compared."
                     "the board changed since the plan was made; make a new plan",
                 ));
             }
+            let snapshot = board.snapshot().await?;
             let report = board.import_netlist(&netlist, false).await?;
             let after = board.read().await?;
             // The netlist the import used, to check the board against.
@@ -4103,12 +4329,18 @@ layer count. The stackup is read back and compared."
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot read the netlist: {e}")))?;
             let expected = kicad_cli_runner::netlist::Netlist::parse(&text)
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot read the netlist: {e}")))?;
-            Ok::<_, ToolError>((report, after, expected))
+            Ok::<_, ToolError>((before, snapshot, report, after, expected))
         }
         .await;
         match result {
-            Ok((report, after, expected)) => {
+            Ok((before, snapshot, report, after, expected)) => {
                 let mut problems: Vec<String> = Vec::new();
+                // The flags may only become what the schematic itself says, read from its files and
+                // not from the netlist: a part wrongly left off the assembly shows no other sign.
+                let design = kicad_sexpr::hierarchy::load(&schematic)
+                    .ok()
+                    .map(|s| s.project_design());
+                let wrong_flags = unexpected_import_flags(&before, &after, &expected, design.as_ref());
                 for c in &expected.components {
                     if !after.footprints.iter().any(|f| f.reference == c.reference) {
                         problems.push(format!("{} has no footprint on the board", c.reference));
@@ -4134,7 +4366,59 @@ layer count. The stackup is read back and compared."
                 if let Some(p) = self.state.pending_updates.lock().await.get_mut(&args.plan_id) {
                     p.applied_with = Some(args.idempotency_key.clone());
                 }
+                if !wrong_flags.is_empty() {
+                    problems.extend(wrong_flags);
+                    let mut body = serde_json::json!({
+                        "applied": true,
+                        "verified": false,
+                        "schematic": schematic.display().to_string(),
+                        "problems": problems,
+                        "report": report.report,
+                    });
+                    return self
+                        .finish_unverified(&cid, &board, &args, &snapshot, &before, &mut body)
+                        .await;
+                }
+                let differ = footprints_that_differ(&after, &expected);
+                let swapped = if swap && differ.iter().any(|d| !d.locked) {
+                    let libs = self.footprint_libraries_in(board.document_path().parent()).await;
+                    let mut data = after.clone();
+                    fill_courtyards(&mut data, &libs);
+                    let outcome = match plan_swap(&data, &differ, &libs) {
+                        Ok(plan) => {
+                            self.apply_board_edit(&cid, &board, &args, &fingerprint(&after), &plan)
+                                .await
+                        }
+                        Err(e) => envelope::error(&cid, &e),
+                    };
+                    envelope::structured(&outcome).cloned()
+                } else {
+                    None
+                };
+                let after = match &swapped {
+                    Some(_) => match board.read().await {
+                        Ok(b) => b,
+                        Err(e) => return envelope::error(&cid, &e),
+                    },
+                    None => after,
+                };
+                let differ = footprints_that_differ(&after, &expected);
+                if swapped.as_ref().is_some_and(|s| s["result"]["verified"] != true) {
+                    problems.push(
+                        "the schematic's update is on the board, but swapping the footprints failed; see swap"
+                            .to_owned(),
+                    );
+                }
                 let verified = problems.is_empty() && report.errors == 0;
+                let left = (!differ.is_empty()).then(|| {
+                    format!(
+                        "{} footprint(s) are still not the one the schematic names; see footprints_differ",
+                        differ.len()
+                    )
+                });
+                let swap_report = swapped
+                    .as_ref()
+                    .map(|s| s.get("result").or(s.get("error")).cloned().unwrap_or_default());
                 let mut r = envelope::ok(
                     &cid,
                     serde_json::json!({
@@ -4146,23 +4430,24 @@ layer count. The stackup is read back and compared."
                         "warnings": report.warnings,
                         "report": report.report,
                         "footprints_on_board": after.footprints.len(),
+                        "footprints_differ": differ,
+                        "swap": swap_report,
                         "problems": problems,
                         "next": "Place the footprints, then save with pcb_save.",
                     }),
                     board_provenance(&board),
-                    if verified {
-                        vec![]
-                    } else {
-                        vec!["applied, but the board differs from the netlist; see problems".to_owned()]
-                    },
+                    left.clone().into_iter().collect(),
                 );
                 if !verified {
                     r = envelope::ok_with_state(
                         &cid,
                         kicad_domain::ResultState::Partial,
-                        serde_json::json!({ "applied": true, "verified": false, "problems": problems, "report": report.report }),
+                        serde_json::json!({ "applied": true, "verified": false, "problems": problems, "report": report.report,
+                            "footprints_differ": differ, "swap": swap_report }),
                         board_provenance(&board),
-                        vec!["applied, but the board differs from the netlist; see problems".to_owned()],
+                        std::iter::once("applied, but the board differs from the netlist; see problems".to_owned())
+                            .chain(left)
+                            .collect(),
                     );
                 }
                 r
@@ -4251,9 +4536,10 @@ impl KicadAiServer {
             // The schematic next to the board lets parity checks compare the two.
             if parity {
                 if let Ok(s) = schematic_for(board, None) {
-                    if let Some(name) = s.file_name() {
-                        let _ = std::fs::copy(&s, dir.join(name));
-                    }
+                    kicad_sexpr::hierarchy::load(&s)
+                        .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?
+                        .copy_to(&dir)
+                        .map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
                 }
             }
             kicad_cli_runner::pcb::run_drc(
@@ -4350,6 +4636,7 @@ impl KicadAiServer {
                     "the rules changed since the plan was made; make a new plan",
                 ));
             }
+            let lost = lost_net_classes(board, &before);
             let drc_before = self.run_drc(cid, board, false, true).await.ok();
             if !plan.changes.is_empty() {
                 board.apply_rules(plan).await?;
@@ -4361,10 +4648,10 @@ impl KicadAiServer {
             }
             let after = board.read_rules().await?;
             let drc_after = self.run_drc(cid, board, false, true).await.ok();
-            Ok::<_, ToolError>((after, drc_before, drc_after))
+            Ok::<_, ToolError>((after, lost, drc_before, drc_after))
         }
         .await;
-        let (after, drc_before, drc_after) = match result {
+        let (after, lost, drc_before, drc_after) = match result {
             Ok(r) => r,
             Err(e) => return envelope::error(cid, &e),
         };
@@ -4405,7 +4692,21 @@ impl KicadAiServer {
             "next": "Check with pcb_rules, then pcb_save.",
         });
         if verified {
-            envelope::ok(cid, body, board_provenance(board), vec![])
+            let mut warnings = Vec::new();
+            // Told now: recording the new state forgets them.
+            if !lost.is_empty() {
+                warnings.push(format!(
+                    "before this change the project had already lost these net-class assignments: {}",
+                    assignments_text(&lost)
+                ));
+            }
+            if board.is_live() {
+                // Recorded with pcb_save, which writes the rules to the project.
+                self.state.rules_unsaved.lock().await.insert(board.id().to_owned());
+            } else if let Err(e) = record_net_classes(board, &after) {
+                warnings.push(not_recorded(&e));
+            }
+            envelope::ok(cid, body, board_provenance(board), warnings)
         } else {
             envelope::ok_with_state(
                 cid,
@@ -4416,6 +4717,80 @@ impl KicadAiServer {
             )
         }
     }
+}
+
+fn not_recorded(e: &ToolError) -> String {
+    format!(
+        "the net-class assignments were not recorded, so a later review cannot tell when one is lost: {}",
+        e.message
+    )
+}
+
+/// Where the net-class assignments a rules apply made are kept, to notice when KiCad drops one.
+fn net_class_record_path(board: &BoardSession) -> PathBuf {
+    super::readiness_tools::project_dir(board.document_path())
+        .join(".thingsvu")
+        .join("net-classes.json")
+}
+
+fn record_net_classes(board: &BoardSession, state: &rules::RulesState) -> Result<(), ToolError> {
+    let path = net_class_record_path(board);
+    let failed =
+        |e: std::io::Error| ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {e}", path.display()));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(failed)?;
+    }
+    let text = serde_json::to_string_pretty(&rules::assignment_record(state)).unwrap_or_default();
+    let tmp = path.with_extension("json.new");
+    std::fs::write(&tmp, text).map_err(failed)?;
+    std::fs::rename(&tmp, &path).map_err(failed)
+}
+
+/// The recorded assignments the project no longer has.
+fn lost_net_classes(board: &BoardSession, now: &rules::RulesState) -> Vec<(String, String)> {
+    std::fs::read_to_string(net_class_record_path(board))
+        .ok()
+        .and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(&t).ok())
+        .map(|record| rules::lost_assignments(&record, now))
+        .unwrap_or_default()
+}
+
+fn assignments_text(list: &[(String, String)]) -> String {
+    list.iter()
+        .map(|(n, c)| format!("{n} ({c})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Net-class assignments that were lost, and those a save in KiCad's schematic editor would lose.
+fn net_class_issues(lost: &[(String, String)], now: &rules::RulesState) -> Vec<kicad_domain::board::BoardIssue> {
+    let mut issues = Vec::new();
+    if !lost.is_empty() {
+        issues.push(kicad_domain::board::BoardIssue {
+            code: "NETCLASS_ASSIGNMENT_LOST",
+            severity: kicad_domain::Severity::Warning,
+            message: format!(
+                "net-class assignments made earlier are gone from the project (net or pattern, and its class): {}; \
+                 KiCad's schematic editor drops direct ones when it saves. Those nets now follow other rules",
+                assignments_text(lost)
+            ),
+            references: vec![],
+        });
+    }
+    if !now.assignments.is_empty() {
+        let direct: Vec<(String, String)> = now.assignments.iter().map(|(n, c)| (n.clone(), c.join(", "))).collect();
+        issues.push(kicad_domain::board::BoardIssue {
+            code: "NETCLASS_DIRECT",
+            severity: kicad_domain::Severity::Warning,
+            message: format!(
+                "nets assigned to a class directly: {}; a save in KiCad's schematic editor may drop these. Assign \
+                 them again with pcb_rules_plan to keep them as patterns",
+                assignments_text(&direct)
+            ),
+            references: vec![],
+        });
+    }
+    issues
 }
 
 fn stackup_fingerprint(s: &kicad_domain::impedance::Stackup) -> String {
@@ -4432,25 +4807,11 @@ fn rules_fingerprint(state: &rules::RulesState) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// The nets in a class, as KiCad resolves them: a direct assignment, then the first pattern that
-/// matches, else the Default class.
+/// The nets in a class: a direct assignment, then a pattern that is the net's name, then the first
+/// pattern that matches, else the Default class.
 fn nets_in_class(state: &rules::RulesState, nets: &[String], class: &str) -> Vec<String> {
     nets.iter()
-        .filter(|n| {
-            let resolved = state
-                .assignments
-                .get(*n)
-                .and_then(|v| v.first().cloned())
-                .or_else(|| {
-                    state
-                        .patterns
-                        .iter()
-                        .find(|(p, _)| rules::glob_matches(p, n))
-                        .map(|(_, k)| k.clone())
-                })
-                .unwrap_or_else(|| rules::DEFAULT_CLASS.to_owned());
-            resolved == class
-        })
+        .filter(|n| rules::class_of(state, n).as_deref().unwrap_or(rules::DEFAULT_CLASS) == class)
         .cloned()
         .collect()
 }
@@ -5456,6 +5817,9 @@ impl KicadAiServer {
             p.applied_with = Some(args.idempotency_key.clone());
         }
         let mut problems = board_edit::verify_edit(plan, &after);
+        problems.extend(board_edit::unplanned_flag_changes(&before, &after, &|f, was| {
+            board_edit::planned_flags(&plan.operations, f, was)
+        }));
         if plan.kind == "footprint_update" {
             problems.extend(footprint_update::verify(&plan.operations, &before, &after));
         }
@@ -5604,18 +5968,7 @@ impl KicadAiServer {
         let defaults = kicad_domain::routing::NetRules::default();
         Ok(Box::new(move |net: &str| {
             use kicad_domain::rules::ClassField;
-            let class = state
-                .assignments
-                .get(net)
-                .and_then(|c| c.first().cloned())
-                .or_else(|| {
-                    state
-                        .patterns
-                        .iter()
-                        .find(|(p, _)| kicad_domain::rules::glob_matches(p, net))
-                        .map(|(_, c)| c.clone())
-                })
-                .unwrap_or_else(|| "Default".to_owned());
+            let class = kicad_domain::rules::class_of(&state, net).unwrap_or_else(|| "Default".to_owned());
             let value = |f: ClassField, d: kicad_domain::Nm| {
                 state
                     .class(&class)
@@ -5706,6 +6059,7 @@ impl KicadAiServer {
         }
         let _ = std::fs::remove_dir_all(&dir);
         let mut problems = cleanup_problems;
+        problems.extend(board_edit::unplanned_flag_changes(&before, &after, &|_, was| was));
         if imported.skipped > 0 {
             problems.push(format!("KiCad skipped {} item(s) of the session", imported.skipped));
         }
@@ -5914,5 +6268,112 @@ mod drc_tests {
         assert_eq!(cmp["errors_before"], 2);
         assert_eq!(cmp["errors_after"], 3);
         assert_eq!(cmp["by_type_after"]["shorting_items"], 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kicad_cli_runner::netlist::Netlist;
+
+    fn footprint(reference: &str, lib_id: &str) -> kicad_domain::board::BoardFootprint {
+        kicad_domain::board::BoardFootprint {
+            id: reference.into(),
+            reference: reference.into(),
+            value: "10k".into(),
+            lib_id: lib_id.into(),
+            layer: "F.Cu".into(),
+            position: Point::from_mm(0.0, 0.0).unwrap(),
+            rotation_deg: 0.0,
+            locked: false,
+            dnp: false,
+            exclude_from_bom: false,
+            exclude_from_pos: false,
+            board_only: false,
+            pads: vec![],
+            courtyard: None,
+            courtyard_local: None,
+        }
+    }
+
+    fn netlist() -> Netlist {
+        Netlist::parse(
+            r#"(export (version "E") (components
+              (comp (ref "R1") (value "10k") (footprint "R:R_0805"))
+              (comp (ref "R2") (value "10k") (footprint "R:R_0805") (property (name "dnp")))
+              (comp (ref "R3") (value "10k"))) (nets))"#,
+        )
+        .unwrap()
+    }
+
+    fn board() -> Board {
+        Board {
+            footprints: vec![
+                footprint("R1", "R:R_0603"),
+                footprint("R2", "R:R_0805"),
+                footprint("R3", "R:R_0603"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_placed_footprint_the_schematic_names_differently_is_listed() {
+        let differ = footprints_that_differ(&board(), &netlist());
+        assert_eq!(differ.len(), 1, "R3 has no footprint in the schematic: {differ:?}");
+        assert_eq!(
+            (
+                differ[0].reference.as_str(),
+                differ[0].board.as_str(),
+                differ[0].schematic.as_str()
+            ),
+            ("R1", "R:R_0603", "R:R_0805")
+        );
+    }
+
+    #[test]
+    fn an_import_may_only_take_the_schematics_flags() {
+        let (before, n) = (board(), netlist());
+        assert_eq!(flag_changes_by_import(&before, &n), ["R2: 'do not populate' set"]);
+        // The import sets R2, as the netlist says, and R1, which nothing says.
+        let mut after = before.clone();
+        after.footprints[0].dnp = true;
+        after.footprints[1].dnp = true;
+        let found = unexpected_import_flags(&before, &after, &n, None);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("1 footprint(s): R1"), "{found:?}");
+        // The schematic's own files outrank the netlist: there R2 is populated.
+        let design = kicad_sexpr::Document::parse(
+            r#"(kicad_sch (version 20261015) (generator "eeschema") (uuid "r") (paper "A4") (lib_symbols)
+              (symbol (lib_id "Device:R") (at 30 30 0) (unit 1) (dnp no) (uuid "s")
+                (property "Reference" "R2" (at 30 28 0)) (property "Value" "10k" (at 30 32 0))))"#
+                .to_owned(),
+        )
+        .unwrap()
+        .design();
+        let found = unexpected_import_flags(&before, &after, &n, Some(&design));
+        assert!(found[0].ends_with("2 footprint(s): R1, R2"), "{found:?}");
+    }
+
+    #[test]
+    fn project_models_get_the_project_folder() {
+        let text = r#"(model "${KIPRJMOD}/3d/x.step" (offset)) (property "Note" "${KIPRJMOD}")
+          (model "${KICAD10_3DMODEL_DIR}/r.step")"#;
+        let out = project_models_in(text, Path::new(r"D:\projects\node")).unwrap();
+        assert!(out.contains(r#"(model "D:/projects/node/3d/x.step""#), "{out}");
+        assert!(out.contains(r#""Note" "${KIPRJMOD}""#), "only models: {out}");
+        assert!(out.contains(r#"(model "${KICAD10_3DMODEL_DIR}/r.step")"#));
+        assert!(project_models_in(r#"(model "/a/b.step")"#, Path::new("/p")).is_none());
+    }
+
+    #[test]
+    fn lost_and_direct_net_classes_are_reported() {
+        let mut now = rules::RulesState::default();
+        assert!(net_class_issues(&[], &now).is_empty());
+        now.assignments.insert("GND".into(), vec!["Power".into()]);
+        let issues = net_class_issues(&[("VBUS".into(), "Power".into())], &now);
+        let codes: Vec<_> = issues.iter().map(|i| i.code).collect();
+        assert_eq!(codes, ["NETCLASS_ASSIGNMENT_LOST", "NETCLASS_DIRECT"]);
+        assert!(issues[0].message.contains("VBUS (Power)"));
     }
 }

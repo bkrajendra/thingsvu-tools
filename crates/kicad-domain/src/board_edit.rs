@@ -67,6 +67,65 @@ impl FootprintFlags {
     }
 }
 
+/// Footprints whose flags changed although nothing asked for it, in words. `expected` gives the flags
+/// a footprint may take (by reference; none: they stay). A part wrongly marked do-not-populate is
+/// left off the assembly without any other sign, so every change to the board is checked for it.
+pub fn unplanned_flag_changes(
+    before: &Board,
+    after: &Board,
+    expected: &dyn Fn(&BoardFootprint, FootprintFlags) -> FootprintFlags,
+) -> Vec<String> {
+    let was: BTreeMap<&str, &BoardFootprint> = before.footprints.iter().map(|f| (f.id.as_str(), f)).collect();
+    let mut by_change: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for now in &after.footprints {
+        // A footprint replaced from the library may have a new id.
+        let old = was.get(now.id.as_str()).copied().or_else(|| {
+            before
+                .footprints
+                .iter()
+                .find(|f| !f.reference.is_empty() && f.reference == now.reference)
+        });
+        let Some(old) = old else {
+            continue;
+        };
+        let (want, is) = (expected(now, FootprintFlags::of(old)), FootprintFlags::of(now));
+        for (name, want, is) in [
+            ("do not populate", want.dnp, is.dnp),
+            ("exclude from BOM", want.exclude_from_bom, is.exclude_from_bom),
+            (
+                "exclude from position files",
+                want.exclude_from_pos,
+                is.exclude_from_pos,
+            ),
+            ("not in schematic", want.board_only, is.board_only),
+        ] {
+            if want != is {
+                let on = if is { "set" } else { "cleared" };
+                by_change
+                    .entry(format!("'{name}' was {on} without being asked for on"))
+                    .or_default()
+                    .push(now.reference.clone());
+            }
+        }
+    }
+    by_change
+        .into_iter()
+        .map(|(what, refs)| format!("{what} {} footprint(s): {}", refs.len(), refs.join(", ")))
+        .collect()
+}
+
+/// The flags `operations` give a footprint; those of any other stay.
+pub fn planned_flags(operations: &[BoardOp], f: &BoardFootprint, was: FootprintFlags) -> FootprintFlags {
+    operations
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            BoardOp::SetAttributes { reference, to, .. } if *reference == f.reference => Some(*to),
+            _ => None,
+        })
+        .unwrap_or(was)
+}
+
 /// One change to the board, in the order it is applied.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -1550,5 +1609,35 @@ mod tests {
             plan_attributes(&b, &[req("R1", Some(false))], false).is_err(),
             "already so"
         );
+    }
+
+    #[test]
+    fn a_flag_nobody_asked_for_is_found() {
+        let before = Board {
+            footprints: vec![
+                part("R1", p(0.0, 0.0)),
+                part("R2", p(10.0, 0.0)),
+                part("R3", p(20.0, 0.0)),
+            ],
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        after.footprints[0].dnp = true;
+        // Replaced from the library: a new id, the same reference.
+        after.footprints[1].id = "new".into();
+        after.footprints[1].dnp = true;
+        after.footprints[2].exclude_from_bom = true;
+        let ops = [BoardOp::SetAttributes {
+            reference: "R3".into(),
+            id: "id-R3".into(),
+            from: FootprintFlags::of(&before.footprints[2]),
+            to: FootprintFlags::of(&after.footprints[2]),
+        }];
+        let found = unplanned_flag_changes(&before, &after, &|f, was| planned_flags(&ops, f, was));
+        assert_eq!(
+            found,
+            ["'do not populate' was set without being asked for on 2 footprint(s): R1, R2"]
+        );
+        assert!(unplanned_flag_changes(&before, &before, &|_, was| was).is_empty());
     }
 }

@@ -123,6 +123,8 @@ struct State {
     boards: Mutex<BTreeMap<String, Arc<kicad_session::BoardSession>>>,
     /// Updates of a board from its schematic that were planned and wait to be applied.
     pending_updates: Mutex<BTreeMap<String, pcb_tools::PendingUpdate>>,
+    /// Live board sessions whose net-class changes are not saved to the project yet.
+    rules_unsaved: Mutex<std::collections::BTreeSet<String>>,
     /// Library imports planned and applied (Phase 18).
     lib_plans: Mutex<library_tools::LibPlans>,
     /// Background jobs (Phase 19.6).
@@ -1117,6 +1119,7 @@ impl KicadAiServer {
                 intended: Mutex::new(BTreeMap::new()),
                 boards: Mutex::new(BTreeMap::new()),
                 pending_updates: Mutex::new(BTreeMap::new()),
+                rules_unsaved: Mutex::default(),
                 lib_plans: Mutex::new(Default::default()),
                 jobs: jobs::Jobs::default(),
                 plan_notes: Mutex::new(BTreeMap::new()),
@@ -1734,12 +1737,16 @@ impl KicadAiServer {
 impl KicadAiServer {
     #[tool(
         name = "session_status",
-        description = "List KiCad installs and open sessions, or report one session: KiCad version, document, \
+        description = "List KiCad installs and open sessions, or report one session (schematic or board): KiCad version, document, \
 liveness, unsaved changes, whether the file on disk changed since the session read it (file_changed_on_disk, with a note on what to do), and the capability matrix (which features are available and through which backend)."
     )]
     pub async fn session_status(&self, Parameters(args): Parameters<StatusArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         if let Some(id) = args.session_id {
+            let board = self.state.boards.lock().await.get(&id).cloned();
+            if let Some(board) = board {
+                return envelope::ok(&cid, board.status().await, pcb_tools::board_provenance(&board), vec![]);
+            }
             return match self.session(&id).await {
                 Ok(session) => {
                     let status = session.status().await;

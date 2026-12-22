@@ -25,6 +25,14 @@ pub enum LoadError {
     Loop { sheet: String, file: String },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    #[error("the sheet file {path} is outside the project's folder, so the schematic cannot be copied whole")]
+    Outside { path: PathBuf },
+    #[error("cannot write {path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+}
+
 /// Every sheet file of a project, parsed once each, and the tree of instances over them.
 pub struct ProjectSheets {
     pub tree: SheetTree,
@@ -51,6 +59,60 @@ impl ProjectSheets {
             .filter_map(|i| Some((i.path.clone(), self.design(i)?)))
             .collect()
     }
+
+    /// The whole project as one design: the root's, with the parts of every sheet instance below it
+    /// added, each with that instance's references. For what counts or compares parts (BOM, checks
+    /// against the board); positions and wires of different sheets overlap, so not for geometry.
+    pub fn project_design(&self) -> SchematicDesign {
+        let mut designs = self.designs();
+        let mut all = designs.remove("/").unwrap_or_default();
+        for d in designs.into_values() {
+            all.symbols.extend(d.symbols);
+        }
+        all
+    }
+
+    /// Copies every sheet file into `dir`, each at its place relative to the root's folder, so that
+    /// a tool working on a copy finds the whole schematic.
+    pub fn copy_to(&self, dir: &Path) -> Result<(), CopyError> {
+        let root = self
+            .files
+            .get(&self.tree.root.file)
+            .and_then(|(p, _)| p.parent())
+            .map(normalized)
+            .unwrap_or_default();
+        for (path, _) in self.files.values() {
+            let full = normalized(path);
+            let relative = full
+                .strip_prefix(&root)
+                .map_err(|_| CopyError::Outside { path: path.clone() })?;
+            let target = dir.join(relative);
+            let io = |source| CopyError::Io {
+                path: target.clone(),
+                source,
+            };
+            if let Some(folder) = target.parent() {
+                std::fs::create_dir_all(folder).map_err(io)?;
+            }
+            std::fs::copy(path, &target).map_err(io)?;
+        }
+        Ok(())
+    }
+}
+
+/// `path` with `.` and `..` resolved by name (sheet files may be named `../shared/x.kicad_sch`).
+fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            p => out.push(p),
+        }
+    }
+    out
 }
 
 /// Reads `root` and every sheet below it.
@@ -262,5 +324,52 @@ mod tests {
         );
         let root = project(&[("mixer.kicad_sch", ROOT), ("channel.kicad_sch", &looping)]);
         assert!(matches!(load(&root), Err(LoadError::Loop { .. })));
+    }
+
+    #[test]
+    fn every_sheets_parts_are_in_the_project_design_and_every_file_is_copied() {
+        let root = project(&[
+            (
+                "all.kicad_sch",
+                &ROOT.replacen("channel.kicad_sch", "sheets/channel.kicad_sch", 1),
+            ),
+            ("channel.kicad_sch", CHANNEL),
+        ]);
+        let dir = root.parent().unwrap();
+        std::fs::create_dir_all(dir.join("sheets")).unwrap();
+        std::fs::write(dir.join("sheets/channel.kicad_sch"), CHANNEL).unwrap();
+        let sheets = load(&root).unwrap();
+        let mut refs: Vec<String> = sheets
+            .project_design()
+            .symbols
+            .into_iter()
+            .map(|s| s.reference)
+            .collect();
+        refs.sort();
+        assert_eq!(refs, ["R11", "R21"], "the root sheet has no part of its own");
+
+        let copy = dir.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        sheets.copy_to(&copy).unwrap();
+        for f in ["all.kicad_sch", "channel.kicad_sch", "sheets/channel.kicad_sch"] {
+            assert!(copy.join(f).is_file(), "{f}");
+        }
+        assert_eq!(load(&copy.join("all.kicad_sch")).unwrap().files.len(), 3);
+    }
+
+    #[test]
+    fn a_sheet_outside_the_project_is_not_copied_elsewhere() {
+        let root = project(&[(
+            "out.kicad_sch",
+            &ROOT.replace("channel.kicad_sch", "../thingsvu-outside-sheet.kicad_sch"),
+        )]);
+        let dir = root.parent().unwrap();
+        std::fs::write(dir.join("../thingsvu-outside-sheet.kicad_sch"), CHANNEL).unwrap();
+        let copy = dir.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        assert!(matches!(
+            load(&root).unwrap().copy_to(&copy),
+            Err(CopyError::Outside { .. })
+        ));
     }
 }
