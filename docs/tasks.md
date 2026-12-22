@@ -747,3 +747,15 @@ Exit criteria: on a copy of the multi-sheet board, the fab package finds every s
 - [x] **24.6 Net classes that last** (P9): `pcb_rules_plan` assigns a net as a pattern of its exact name, because KiCad's schematic editor drops direct assignments when it saves. `.thingsvu/net-classes.json` records them; `NETCLASS_ASSIGNMENT_LOST` and `NETCLASS_DIRECT` in `pcb_review`.
 - [x] **24.7 KiCad 11.0**: schematics in format 20261130 (11.0.0-rc1) are read and edited; new files are written in 20261015, which the 10.99 nightlies open too.
 - [~] **24.8 Two live tests fail on 11.0.0-rc1**, on v0.18.5 as well: `live_repeated_sheet_annotated` (a second instance of a sheet lists no references in a headless session) and `live_hierarchical_design_from_plans` (joining two named nets through a sheet pin is connected in KiCad, but the plan expects the net without the other sheet's pins, so the apply says `partial`). Not fixed in this phase.
+
+### Phase 25: Routing (v0.20.0)
+
+Exit criteria: on a copy of the multi-sheet board, an autoroute cut short by its time limit gives a plan that can be applied; one call ties a pad to an inner plane with DRC clean; a batch with one blocked route plans the rest.
+
+- [x] **25.1 A stopped autoroute keeps its work** (R1): Freerouting gets the time limit as `--router.job_timeout`, writes its session, and exits; it is killed only 45 s later. The plan says `partial` and lists `unrouted_connections`.
+  - **Review:** Freerouting 2.5.0 on a 552-pad test board with a 25 s limit: exit 0 after 33 s, `TIMED_OUT`, session written with 2875 wires.
+- [x] **25.2 Skip what is blocked** (R2): `on_conflict: skip` on `pcb_route_plan`; `refused` gives the route, the reason, and the item in the way. The default still refuses the whole batch, and a request that makes no sense is refused either way.
+- [x] **25.3 Vias to a plane** (R4): `to_plane` on a point, checked against the filled copper; `via_diameter_mm` and `via_drill_mm` per route; a layer on the last point that differs ends the route with a via. A via in an SMD pad is a warning.
+  - **Review:** On boards with more than two copper layers a route with free choice of layer could take the last inner layer, since KiCad lists `F.Cu`, `B.Cu`, then the inner ones. The outer layers are taken by name now.
+- [x] **25.4 Exact pad outlines** (R5): `BoardSession::read_pad_outlines` (`GetPadShapeAsPolygon`, one request per copper layer) for route, stitch, pair, and length plans. When KiCad gives none the boxes are used and the plan says so (`pad_shapes`).
+- [x] **25.5 Every net in one call** (R7): `pcb_list_tracks` with `nets` or `summary_only`: length, vias, layers, and loose ends per net (`kicad_domain::net_tracks`).

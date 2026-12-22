@@ -776,6 +776,7 @@ mod tests {
             size: Some((n(0.8), n(0.95))),
             angle_deg: 0.0,
             layers: vec!["F.Cu".into()],
+            ..Default::default()
         };
         BoardFootprint {
             id: format!("id-{reference}"),

@@ -4,7 +4,7 @@
 //!
 //! A route is a net and a list of points (pads such as `U1.2`, or places). Each point may name the
 //! layer of the segment that leaves it; where the layer changes a via is placed (a through-hole pad
-//! needs none). A route of two points without a path is given one: straight if it is clear, else a
+//! needs none). A point may also ask for a via to the net's pour on another layer. A route of two points without a path is given one: straight if it is clear, else a
 //! 45° dogleg or an L, on the asked layer and then on the other outer layer, the shortest that keeps
 //! the clearance. Widths, clearances, and vias come from the net classes; nothing is invented.
 //! Copper of other nets (pads, tracks, vias, holes) and the board edge are checked; zones are not,
@@ -18,6 +18,7 @@ use crate::board::{Board, BoardTrack, BoardVia};
 use crate::board_edit::{measure, BoardEditPlan, BoardOp};
 use crate::geometry::{Nm, Point, Rect};
 use crate::result::{ErrorCode, ToolError};
+use crate::zones::ZoneFill;
 
 /// The sizes one net is routed with.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -71,8 +72,10 @@ pub enum RouteEnd {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePoint {
     pub at: RouteEnd,
-    /// The layer of the segment that leaves this point.
+    /// The layer of the segment that leaves this point; on the last point, the layer to end on.
     pub layer: Option<String>,
+    /// Tie this point to the net's pour on another layer with a via; the name of the pour's net.
+    pub plane: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -86,6 +89,39 @@ pub struct RouteRequest {
     pub width: Option<Nm>,
     /// Lock the tracks and vias this route makes, so a later rip-up or autoroute keeps them.
     pub locked: bool,
+    /// Via diameter and drill; the net class's for each one not given.
+    pub via_diameter: Option<Nm>,
+    pub via_drill: Option<Nm>,
+}
+
+/// A via that ties a route to a pour, and the layers whose pour it meets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlaneTie {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub layers: Vec<String>,
+}
+
+/// A route that was left out of the plan, and what is in its way.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RefusedRoute {
+    /// Its place in the request, from 1.
+    pub route: usize,
+    pub net: String,
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    /// The pad, track, or via in the way, when that is the reason.
+    pub blocked_by: Option<String>,
+    pub blocked_by_net: Option<String>,
+}
+
+/// The routes planned, and those left out.
+#[derive(Debug, Clone)]
+pub struct RoutePlan {
+    pub plan: BoardEditPlan,
+    pub routes: Vec<RouteSummary>,
+    pub refused: Vec<RefusedRoute>,
 }
 
 /// What one route became.
@@ -101,6 +137,9 @@ pub struct RouteSummary {
     pub width_mm: f64,
     /// The pads it touches, `REF.PAD`.
     pub pads: Vec<String>,
+    /// Its vias to a pour.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<PlaneTie>,
 }
 
 fn bad(message: impl Into<String>) -> ToolError {
@@ -179,8 +218,36 @@ fn point_rect(p: Point, r: Rect) -> f64 {
 
 // ---------------------------------------------------------------- obstacles
 
+/// Farther than this from a pad outline's box, the box's distance is exact enough.
+const NEAR_NM: f64 = 5_000_000.0;
+
+fn in_polygon(p: Point, poly: &[Point]) -> bool {
+    let (px, py) = (p.x.0 as f64, p.y.0 as f64);
+    let mut inside = false;
+    for (i, a) in poly.iter().enumerate() {
+        let b = poly[(i + 1) % poly.len()];
+        let (ax, ay, bx, by) = (a.x.0 as f64, a.y.0 as f64, b.x.0 as f64, b.y.0 as f64);
+        if (ay > py) != (by > py) && px < (bx - ax) * (py - ay) / (by - ay) + ax {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Distance from a segment to a filled polygon; zero when they meet.
+fn seg_polygon(a: Point, b: Point, poly: &[Point]) -> f64 {
+    if in_polygon(a, poly) || in_polygon(b, poly) {
+        return 0.0;
+    }
+    (0..poly.len())
+        .map(|i| seg_seg(a, b, poly[i], poly[(i + 1) % poly.len()]))
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Copper that a new track or via must keep clear of.
 enum Shape {
+    /// A pad's exact outline and the box around it.
+    Polygon(Vec<Point>, Rect),
     /// A pad's copper box (or a point with a radius when its size is unknown).
     Box(Rect),
     Disc(Point, f64),
@@ -203,21 +270,30 @@ impl Obstacle {
 
     /// Distance from the copper's edge to the segment's centre line (nm).
     fn to_segment(&self, a: Point, b: Point) -> f64 {
-        match self.shape {
-            Shape::Box(r) => seg_rect(a, b, r),
-            Shape::Disc(c, radius) => point_seg(c, a, b) - radius,
-            Shape::Line(p, q, half) => seg_seg(a, b, p, q) - half,
+        match &self.shape {
+            Shape::Polygon(poly, around) => {
+                let far = seg_rect(a, b, *around);
+                if far > NEAR_NM {
+                    far
+                } else {
+                    seg_polygon(a, b, poly)
+                }
+            }
+            Shape::Box(r) => seg_rect(a, b, *r),
+            Shape::Disc(c, radius) => point_seg(*c, a, b) - radius,
+            Shape::Line(p, q, half) => seg_seg(a, b, *p, *q) - half,
         }
     }
 
     fn to_point(&self, c: Point) -> f64 {
-        match self.shape {
-            Shape::Box(r) => point_rect(c, r),
+        match &self.shape {
+            Shape::Polygon(..) => self.to_segment(c, c),
+            Shape::Box(r) => point_rect(c, *r),
             Shape::Disc(o, radius) => {
-                let (dx, dy) = sub(c, o);
+                let (dx, dy) = sub(c, *o);
                 dx.hypot(dy) - radius
             }
-            Shape::Line(p, q, half) => point_seg(c, p, q) - half,
+            Shape::Line(p, q, half) => point_seg(c, *p, *q) - half,
         }
     }
 }
@@ -236,17 +312,50 @@ fn obstacles(board: &Board, rules: &BoardRules) -> Vec<Obstacle> {
             } else {
                 rules.of(&p.net).clearance
             };
-            out.push(Obstacle {
-                net: p.net.clone(),
-                layers: if through { vec![] } else { p.layers.clone() },
-                shape,
-                clearance,
-                what: if p.number.is_empty() {
-                    format!("{} (hole)", f.reference)
-                } else {
-                    format!("{}.{}", f.reference, p.number)
-                },
-            });
+            let what = if p.number.is_empty() {
+                format!("{} (hole)", f.reference)
+            } else {
+                format!("{}.{}", f.reference, p.number)
+            };
+            // The exact outline on each layer it was read for (one obstacle for equal ones), the
+            // box on the others.
+            let mut exact: Vec<(&Vec<Point>, Vec<String>)> = Vec::new();
+            for (layer, poly) in p.outlines.iter().filter(|(_, poly)| poly.len() >= 3) {
+                match exact.iter_mut().find(|(q, _)| *q == poly) {
+                    Some((_, layers)) => layers.push(layer.clone()),
+                    None => exact.push((poly, vec![layer.clone()])),
+                }
+            }
+            let boxed: Option<Vec<String>> = if exact.is_empty() {
+                Some(if through { vec![] } else { p.layers.clone() })
+            } else {
+                let all = if through { &board.copper_layers } else { &p.layers };
+                let left: Vec<String> = all
+                    .iter()
+                    .filter(|l| !exact.iter().any(|(_, layers)| layers.contains(l)))
+                    .cloned()
+                    .collect();
+                (!left.is_empty()).then_some(left)
+            };
+            for (poly, layers) in exact {
+                let around = Rect::from_points(poly.iter().copied()).expect("three points or more");
+                out.push(Obstacle {
+                    net: p.net.clone(),
+                    layers,
+                    shape: Shape::Polygon(poly.clone(), around),
+                    clearance,
+                    what: what.clone(),
+                });
+            }
+            if let Some(layers) = boxed {
+                out.push(Obstacle {
+                    net: p.net.clone(),
+                    layers,
+                    shape,
+                    clearance,
+                    what,
+                });
+            }
         }
     }
     for t in &board.tracks {
@@ -277,6 +386,19 @@ enum Piece {
     Via { at: Point },
 }
 
+/// Why a piece cannot be placed, and the item in the way when there is one.
+struct Conflict {
+    reason: String,
+    /// What it is and its net.
+    item: Option<(String, String)>,
+}
+
+impl From<String> for Conflict {
+    fn from(reason: String) -> Self {
+        Conflict { reason, item: None }
+    }
+}
+
 struct Checker<'a> {
     obstacles: Vec<Obstacle>,
     outline: Option<Rect>,
@@ -285,7 +407,7 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     /// The first conflict of a candidate route, in words.
-    fn conflict(&self, net: &str, width: Nm, via: (Nm, Nm), pieces: &[Piece]) -> Option<String> {
+    fn conflict(&self, net: &str, width: Nm, via: (Nm, Nm), pieces: &[Piece]) -> Option<Conflict> {
         let own = self.rules.of(net).clearance;
         let half = width.0 as f64 / 2.0;
         let vr = via.0 .0 as f64 / 2.0;
@@ -309,12 +431,15 @@ impl Checker<'_> {
                     .unwrap_or(0) as f64
                         - r;
                     if gap < keep - 1.0 {
-                        return Some(format!(
-                            "copper at {} is {:.2} mm from the board edge; it needs {:.2} mm",
-                            fmt_pt(p),
-                            gap.max(0.0) / 1e6,
-                            keep / 1e6
-                        ));
+                        return Some(
+                            format!(
+                                "copper at {} is {:.2} mm from the board edge; it needs {:.2} mm",
+                                fmt_pt(p),
+                                gap.max(0.0) / 1e6,
+                                keep / 1e6
+                            )
+                            .into(),
+                        );
                     }
                 }
             }
@@ -329,13 +454,16 @@ impl Checker<'_> {
                     Piece::Via { at } => (o.to_point(*at) - vr, true, format!("the via at {}", fmt_pt(*at))),
                 };
                 if layer_ok && gap < need - 1.0 {
-                    return Some(format!(
-                        "{desc} comes {:.2} mm from {} (net '{}'); the clearance is {:.2} mm",
-                        gap.max(0.0) / 1e6,
-                        o.what,
-                        o.net,
-                        need / 1e6
-                    ));
+                    return Some(Conflict {
+                        reason: format!(
+                            "{desc} comes {:.2} mm from {} (net '{}'); the clearance is {:.2} mm",
+                            gap.max(0.0) / 1e6,
+                            o.what,
+                            o.net,
+                            need / 1e6
+                        ),
+                        item: Some((o.what.clone(), o.net.clone())),
+                    });
                 }
             }
         }
@@ -384,7 +512,9 @@ impl<'a> ViaChecker<'a> {
 
     /// The first conflict of a via of `net` at `at` (diameter, drill), in words.
     pub fn conflict(&self, net: &str, at: Point, via: (Nm, Nm)) -> Option<String> {
-        self.checker.conflict(net, Nm(0), via, &[Piece::Via { at }])
+        self.checker
+            .conflict(net, Nm(0), via, &[Piece::Via { at }])
+            .map(|c| c.reason)
     }
 
     /// A planned via becomes an obstacle for other nets.
@@ -400,6 +530,7 @@ struct Chosen {
     path: Vec<Point>,
     layers: Vec<String>,
     pieces: Vec<Piece>,
+    planes: Vec<PlaneTie>,
 }
 
 /// The paths tried between two points, shortest kinds first.
@@ -437,12 +568,46 @@ pub fn plan_routes(
     rules: &BoardRules,
     requests: &[RouteRequest],
 ) -> Result<(BoardEditPlan, Vec<RouteSummary>), ToolError> {
+    plan_routes_with(board, rules, &[], requests, false).map(|p| (p.plan, p.routes))
+}
+
+/// The layers, other than `from`, where the net's pour has copper at a point: by the fills when
+/// the net has any, else by the box of the zones' outlines.
+fn plane_layers(board: &Board, fills: &[ZoneFill], net: &str, at: Point, from: &str) -> Vec<String> {
+    let own: Vec<&ZoneFill> = fills.iter().filter(|f| f.net == net).collect();
+    let mut layers: Vec<String> = if own.is_empty() {
+        board
+            .zones
+            .iter()
+            .filter(|z| z.net == net && z.bounds.is_some_and(|b| b.contains(at)))
+            .flat_map(|z| z.layers.iter().cloned())
+            .collect()
+    } else {
+        own.iter().filter(|f| f.covers(at)).map(|f| f.layer.clone()).collect()
+    };
+    layers.retain(|l| l != from);
+    layers.sort();
+    layers.dedup();
+    layers
+}
+
+/// As [`plan_routes`], with the pours' copper for `plane` points, and with `skip_blocked` the
+/// routes that cannot keep their clearance left out and reported instead of refusing them all. A
+/// request that makes no sense (an unknown pad, a short) is refused either way.
+pub fn plan_routes_with(
+    board: &Board,
+    rules: &BoardRules,
+    fills: &[ZoneFill],
+    requests: &[RouteRequest],
+    skip_blocked: bool,
+) -> Result<RoutePlan, ToolError> {
     if requests.is_empty() {
         return Err(bad("nothing to route; give at least one route"));
     }
     let outer = |l: &str| board.copper_layers.iter().any(|c| c == l);
-    let front = board.copper_layers.first().cloned().unwrap_or_else(|| "F.Cu".into());
-    let back = board.copper_layers.last().cloned().unwrap_or_else(|| "B.Cu".into());
+    // KiCad lists the outer layers first, not in stack order, so they are taken by name.
+    let front = "F.Cu".to_owned();
+    let back = "B.Cu".to_owned();
     let mut checker = Checker {
         obstacles: obstacles(board, rules),
         outline: board.outline,
@@ -451,7 +616,8 @@ pub fn plan_routes(
     let mut expected = board.clone();
     let mut operations = Vec::new();
     let mut summaries = Vec::new();
-    let mut failures = Vec::new();
+    let mut refused: Vec<RefusedRoute> = Vec::new();
+    let mut warnings = Vec::new();
 
     for (n, req) in requests.iter().enumerate() {
         let label = format!("route {}", n + 1);
@@ -489,10 +655,12 @@ pub fn plan_routes(
             .iter()
             .filter_map(|(_, pad, name)| pad.map(|p| (name, p.net.as_str())))
             .collect();
-        let net = match (&req.net, pad_nets.first()) {
-            (Some(n), _) => n.clone(),
-            (None, Some((_, n))) => (*n).to_owned(),
-            (None, None) => return Err(bad(format!("{label}: give the net, or start or end at a pad"))),
+        let plane = req.points.iter().find_map(|p| p.plane.as_ref());
+        let net = match (&req.net, pad_nets.first(), plane) {
+            (Some(n), ..) => n.clone(),
+            (None, Some((_, n)), _) => (*n).to_owned(),
+            (None, None, Some(n)) => n.clone(),
+            (None, None, None) => return Err(bad(format!("{label}: give the net, or start or end at a pad"))),
         };
         if net.is_empty() {
             return Err(bad(format!(
@@ -511,6 +679,11 @@ pub fn plan_routes(
                 )));
             }
         }
+        if let Some(other) = req.points.iter().filter_map(|p| p.plane.as_ref()).find(|n| **n != net) {
+            return Err(bad(format!(
+                "{label}: to_plane is '{other}', the route is for '{net}'; a via there would short them"
+            )));
+        }
         let class = rules.of(&net);
         let width = req.width.unwrap_or(class.track_width);
         if width < rules.min_track_width || width.0 <= 0 {
@@ -520,7 +693,17 @@ pub fn plan_routes(
                 mm(rules.min_track_width.0)
             )));
         }
-        let via = (class.via_diameter, class.via_drill);
+        let via = (
+            req.via_diameter.unwrap_or(class.via_diameter),
+            req.via_drill.unwrap_or(class.via_drill),
+        );
+        if via.1 .0 <= 0 || via.1 >= via.0 {
+            return Err(bad(format!(
+                "{label}: a via of {:.2} mm with a {:.2} mm drill; the drill must be above zero and smaller than the diameter",
+                mm(via.0 .0),
+                mm(via.1 .0)
+            )));
+        }
         // Layers: the asked one, else the first point's, else a layer every pad of the route is
         // on, front first.
         let reaches = |pad: Option<&crate::board::BoardPad>, layer: &str| {
@@ -591,10 +774,11 @@ pub fn plan_routes(
 
         // Build each candidate's pieces and keep the shortest clear one.
         let mut best: Option<Chosen> = None;
-        let mut first_problem: Option<String> = None;
+        let mut first_problem: Option<Conflict> = None;
         for (shape, path, layers) in candidates {
             let mut pieces = Vec::new();
-            let mut problem = None;
+            let mut problem: Option<Conflict> = None;
+            let mut planes = Vec::new();
             // The asked point at each corner of the path: every one when given, else the two ends.
             let last = path.len() - 1;
             let point_at = |k: usize| -> Option<usize> {
@@ -614,23 +798,53 @@ pub fn plan_routes(
                             problem = Some(format!(
                                 "{} is not on {layer}; give that point the pad's layer, or route to it on its own layer",
                                 pts[idx].2
-                            ));
+                            ).into());
                         }
                     }
                 }
-                if i > 0 && layers[i - 1] != *layer {
-                    let through_pad = point_at(i)
-                        .and_then(|idx| pts[idx].1)
-                        .is_some_and(|p| p.kind == "thru_hole");
-                    if !through_pad {
-                        pieces.push(Piece::Via { at: w[0] });
+                // The via at the start of this leg, and after the last leg the one at its end.
+                let mut via_at = |k: usize, at: Point, arriving: Option<&str>, leaving: Option<&str>| {
+                    let idx = point_at(k);
+                    let pad = idx.and_then(|idx| pts[idx].1);
+                    let mut wanted = matches!((arriving, leaving), (Some(a), Some(b)) if a != b);
+                    if idx.is_some_and(|idx| req.points[idx].plane.is_some()) {
+                        let on = arriving.or(leaving).unwrap_or(layer);
+                        let met = plane_layers(board, fills, &net, at, on);
+                        if met.is_empty() {
+                            problem.get_or_insert_with(|| {
+                                Conflict::from(format!(
+                                    "'{net}' has no pour at {} on a layer other than {on}; pour it there first (pcb_zone_plan), or move the point",
+                                    fmt_pt(at)
+                                ))
+                            });
+                        }
+                        planes.push(PlaneTie {
+                            x_mm: (at.x.0 as f64 / 1e3).round() / 1e3,
+                            y_mm: (at.y.0 as f64 / 1e3).round() / 1e3,
+                            layers: met,
+                        });
+                        wanted = true;
                     }
-                }
+                    if !wanted || pad.is_some_and(|p| p.kind == "thru_hole") {
+                        return None;
+                    }
+                    Some(Piece::Via { at })
+                };
+                let arriving = i.checked_sub(1).map(|j| layers[j].as_str());
+                let before = via_at(i, w[0], arriving, Some(layer));
+                let after = if i + 1 == last {
+                    let end = req.points.last().and_then(|p| p.layer.as_deref());
+                    via_at(last, w[1], Some(layer), end)
+                } else {
+                    None
+                };
+                pieces.extend(before);
                 pieces.push(Piece::Track {
                     a: w[0],
                     b: w[1],
                     layer: layer.clone(),
                 });
+                pieces.extend(after);
             }
             if problem.is_none() {
                 problem = checker.conflict(&net, width, via, &pieces);
@@ -648,6 +862,7 @@ pub fn plan_routes(
                             path,
                             layers,
                             pieces,
+                            planes,
                         });
                     }
                 }
@@ -659,19 +874,28 @@ pub fn plan_routes(
             path,
             layers,
             pieces,
+            planes,
         }) = best
         else {
-            failures.push(format!(
-                "{label} ({net}, {} to {}): {}{}",
-                pts[0].2,
-                pts[pts.len() - 1].2,
-                first_problem.unwrap_or_else(|| "no path".into()),
-                if auto {
-                    "; no straight, 45° or L path is clear: give waypoints"
-                } else {
-                    ""
-                }
-            ));
+            let why = first_problem.unwrap_or_else(|| Conflict::from("no path".to_owned()));
+            let (blocked_by, blocked_by_net) = why.item.unzip();
+            refused.push(RefusedRoute {
+                route: n + 1,
+                net,
+                from: pts[0].2.clone(),
+                to: pts[pts.len() - 1].2.clone(),
+                reason: format!(
+                    "{}{}",
+                    why.reason,
+                    if auto {
+                        "; no straight, 45° or L path is clear: give waypoints"
+                    } else {
+                        ""
+                    }
+                ),
+                blocked_by,
+                blocked_by_net,
+            });
             continue;
         };
         checker.add(&net, width, via.0, &pieces);
@@ -699,6 +923,11 @@ pub fn plan_routes(
                 }
                 Piece::Via { at } => {
                     vias += 1;
+                    if let Some((_, _, name)) = pts.iter().find(|(p, pad, _)| p == at && pad.is_some()) {
+                        warnings.push(format!(
+                            "{label}: the via is in the pad {name}; solder can run into it unless the board house fills and caps it"
+                        ));
+                    }
                     operations.push(BoardOp::AddVia {
                         net: net.clone(),
                         at: *at,
@@ -728,27 +957,40 @@ pub fn plan_routes(
             length_mm: (len / 1e4).round() / 100.0,
             width_mm: mm(width.0),
             pads: pts.iter().filter(|p| p.1.is_some()).map(|p| p.2.clone()).collect(),
+            planes,
         });
     }
-    if !failures.is_empty() {
+    if !refused.is_empty() && (!skip_blocked || summaries.is_empty()) {
+        let list: Vec<String> = refused
+            .iter()
+            .map(|r| format!("route {} ({}, {} to {}): {}", r.route, r.net, r.from, r.to, r.reason))
+            .collect();
         return Err(bad(format!(
             "{} of {} route(s) cannot keep their clearance; nothing was planned: {}",
-            failures.len(),
+            refused.len(),
             requests.len(),
-            failures.join(" | ")
+            list.join(" | ")
         )));
     }
-    Ok((
-        BoardEditPlan {
+    if !refused.is_empty() {
+        warnings.push(format!(
+            "{} of {} route(s) are left out of the plan (listed under refused); the others are planned",
+            refused.len(),
+            requests.len()
+        ));
+    }
+    Ok(RoutePlan {
+        plan: BoardEditPlan {
             kind: "route",
             operations,
             before: measure(board),
             after: measure(&expected),
-            warnings: vec![],
+            warnings,
             expected,
         },
-        summaries,
-    ))
+        routes: summaries,
+        refused,
+    })
 }
 
 #[cfg(test)]
@@ -769,6 +1011,7 @@ mod tests {
             size: Some((Nm(1_000_000), Nm(1_000_000))),
             angle_deg: 0.0,
             layers: vec![layer.into()],
+            ..Default::default()
         }
     }
 
@@ -835,6 +1078,7 @@ mod tests {
                     number: n.into(),
                 },
                 layer: None,
+                plane: None,
             }
         };
         RouteRequest {
@@ -868,10 +1112,12 @@ mod tests {
                 RoutePoint {
                     at: RouteEnd::At(p(5.0, 12.0)),
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(25.0, 12.0)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -905,10 +1151,12 @@ mod tests {
                         number: "1".into(),
                     },
                     layer: None,
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(24.0, 20.0)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -928,14 +1176,17 @@ mod tests {
                         number: "1".into(),
                     },
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(10.0, 5.0)),
                     layer: Some("B.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(20.0, 5.0)),
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::Pad {
@@ -943,6 +1194,7 @@ mod tests {
                         number: "1".into(),
                     },
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -977,10 +1229,12 @@ mod tests {
                 RoutePoint {
                     at: RouteEnd::At(p(0.2, 5.0)),
                     layer: None,
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(0.2, 9.0)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -997,10 +1251,12 @@ mod tests {
                 RoutePoint {
                     at: RouteEnd::At(p(8.0, 16.0)),
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(8.0, 24.0)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -1011,10 +1267,12 @@ mod tests {
                 RoutePoint {
                     at: RouteEnd::At(p(4.0, 20.0)),
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(12.0, 20.0)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -1044,10 +1302,12 @@ mod tests {
                 RoutePoint {
                     at: RouteEnd::At(p(15.0, y)),
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(25.0, y)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()
@@ -1070,5 +1330,202 @@ mod tests {
         assert_eq!(seg_rect(p(2.0, -1.0), p(2.0, 2.0), r), 1e6);
         assert_eq!(seg_rect(p(-1.0, 0.5), p(2.0, 0.5), r), 0.0);
         assert_eq!(point_rect(p(4.0, 5.0), r), 5e6);
+    }
+
+    fn at(x: f64, y: f64, layer: Option<&str>, plane: Option<&str>) -> RoutePoint {
+        RoutePoint {
+            at: RouteEnd::At(p(x, y)),
+            layer: layer.map(Into::into),
+            plane: plane.map(Into::into),
+        }
+    }
+
+    fn from_pad(reference: &str, number: &str) -> RoutePoint {
+        RoutePoint {
+            at: RouteEnd::Pad {
+                reference: reference.into(),
+                number: number.into(),
+            },
+            layer: None,
+            plane: None,
+        }
+    }
+
+    #[test]
+    fn a_blocked_route_is_left_out_when_asked_and_the_rest_planned() {
+        let mut b = board();
+        b.footprints.push(fp("X1", vec![pad("1", p(15.0, 10.0), "C", "F.Cu")]));
+        // R1.1 to R2.1 runs through X1; R1.2 to R2.2 is clear.
+        let requests = [pads("R1.1", "R2.1"), pads("R1.2", "R2.2")];
+        assert!(plan_routes(&b, &rules(), &requests)
+            .unwrap_err()
+            .message
+            .contains("1 of 2 route(s)"));
+        let r = plan_routes_with(&b, &rules(), &[], &requests, true).unwrap();
+        assert_eq!(r.routes.len(), 1);
+        assert_eq!(r.routes[0].net, "B");
+        assert_eq!(r.plan.expected.tracks.len(), 1);
+        assert_eq!((r.refused[0].route, r.refused[0].net.as_str()), (1, "A"));
+        assert_eq!(r.refused[0].blocked_by.as_deref(), Some("X1.1"));
+        assert_eq!(r.refused[0].blocked_by_net.as_deref(), Some("C"));
+        assert!(r.plan.warnings[0].contains("1 of 2"), "{:?}", r.plan.warnings);
+        // Nothing left to plan, or a request that makes no sense, is still refused.
+        assert!(plan_routes_with(&b, &rules(), &[], &requests[..1], true).is_err());
+        let bad = [pads("R1.1", "R9.1"), pads("R1.2", "R2.2")];
+        assert!(plan_routes_with(&b, &rules(), &[], &bad, true).is_err());
+    }
+
+    /// The board with four copper layers and a filled pour of A on In1.Cu, x from 0 to 15.
+    fn with_plane() -> (Board, Vec<ZoneFill>) {
+        let mut b = board();
+        // KiCad's own order.
+        b.copper_layers = ["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"].map(Into::into).to_vec();
+        let fill = ZoneFill {
+            id: "z".into(),
+            name: String::new(),
+            net: "A".into(),
+            layer: "In1.Cu".into(),
+            pieces: vec![vec![p(0.0, 0.0), p(15.0, 0.0), p(15.0, 30.0), p(0.0, 30.0)]],
+            holes: vec![vec![]],
+        };
+        (b, vec![fill])
+    }
+
+    #[test]
+    fn a_pad_is_tied_to_a_plane_with_one_via_of_the_asked_size() {
+        let (b, fills) = with_plane();
+        let req = |x: f64| RouteRequest {
+            points: vec![from_pad("R1", "1"), at(x, 8.0, None, Some("A"))],
+            via_diameter: Some(Nm(450_000)),
+            via_drill: Some(Nm(200_000)),
+            ..Default::default()
+        };
+        let r = plan_routes_with(&b, &rules(), &fills, &[req(10.0)], false).unwrap();
+        assert_eq!((r.routes[0].segments, r.routes[0].vias), (1, 1));
+        assert_eq!(r.routes[0].layers, ["F.Cu"]);
+        assert_eq!(r.routes[0].planes[0].layers, ["In1.Cu"]);
+        assert!(r.plan.operations.iter().any(|o| matches!(
+            o,
+            BoardOp::AddVia { at, diameter, drill, .. }
+                if *at == p(10.0, 8.0) && *diameter == Nm(450_000) && *drill == Nm(200_000)
+        )));
+        assert!(r.plan.warnings.is_empty(), "{:?}", r.plan.warnings);
+        // Beside the pour there is nothing to tie to.
+        let err = plan_routes_with(&b, &rules(), &fills, &[req(17.0)], false).unwrap_err();
+        assert!(err.message.contains("no pour at"), "{}", err.message);
+        // Another net's plane would be a short.
+        let mut short = req(10.0);
+        short.points[1].plane = Some("B".into());
+        let err = plan_routes_with(&b, &rules(), &fills, &[short], false).unwrap_err();
+        assert!(err.message.contains("short"), "{}", err.message);
+        // A drill as wide as its via.
+        let mut ring = req(10.0);
+        ring.via_drill = Some(Nm(450_000));
+        assert!(plan_routes_with(&b, &rules(), &fills, &[ring], false).is_err());
+    }
+
+    #[test]
+    fn a_via_in_a_pad_is_named_and_a_through_pad_needs_none() {
+        let (mut b, fills) = with_plane();
+        let mut start = from_pad("R1", "1");
+        start.plane = Some("A".into());
+        let req = RouteRequest {
+            points: vec![start, at(10.0, 8.0, None, None)],
+            ..Default::default()
+        };
+        let r = plan_routes_with(&b, &rules(), &fills, std::slice::from_ref(&req), false).unwrap();
+        assert_eq!(r.routes[0].vias, 1);
+        assert!(r.plan.warnings[0].contains("in the pad R1.1"), "{:?}", r.plan.warnings);
+        b.footprints[0].pads[0].kind = "thru_hole".into();
+        let r = plan_routes_with(&b, &rules(), &fills, &[req], false).unwrap();
+        assert_eq!(r.routes[0].vias, 0);
+        assert!(r.plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_layer_on_the_last_point_ends_with_a_via_only_when_it_differs() {
+        let (b, _) = with_plane();
+        for (layer, vias) in [("In2.Cu", 1), ("F.Cu", 0)] {
+            let mut start = from_pad("R1", "1");
+            start.layer = Some("F.Cu".into());
+            let req = RouteRequest {
+                points: vec![start, at(10.0, 8.0, Some(layer), None)],
+                ..Default::default()
+            };
+            assert_eq!(plan_routes(&b, &rules(), &[req]).unwrap().1[0].vias, vias, "{layer}");
+        }
+    }
+
+    #[test]
+    fn a_free_route_on_four_layers_takes_an_outer_layer() {
+        let (mut b, _) = with_plane();
+        // Through-hole pads, the front blocked in every way tried.
+        for f in &mut b.footprints {
+            f.pads[0].kind = "thru_hole".into();
+        }
+        b.footprints.push(fp("X1", vec![pad("1", p(15.0, 10.0), "C", "F.Cu")]));
+        let (_, s) = plan_routes(&b, &rules(), &[pads("R1.1", "R2.1")]).unwrap();
+        assert_eq!(s[0].layers, ["B.Cu"]);
+    }
+
+    #[test]
+    fn the_exact_outline_decides_past_a_rounded_pad() {
+        // A round 1 mm pad at (15, 12): its box has corners its copper does not.
+        let mut b = board();
+        let mut round = pad("1", p(15.0, 12.0), "C", "F.Cu");
+        let circle: Vec<Point> = (0..72)
+            .map(|i| {
+                let a = f64::from(i) * std::f64::consts::TAU / 72.0;
+                p(15.0 + 0.5 * a.cos(), 12.0 + 0.5 * a.sin())
+            })
+            .collect();
+        round.outlines.insert("F.Cu".into(), circle);
+        let boxed = {
+            let mut q = round.clone();
+            q.outlines.clear();
+            q
+        };
+        // A 45 degree track whose centre line passes `d` from the pad's centre.
+        let past = |d: f64| {
+            let o = d * std::f64::consts::SQRT_2;
+            RouteRequest {
+                net: Some("A".into()),
+                points: vec![at(13.0 + o, 10.0, Some("F.Cu"), None), at(17.0 + o, 14.0, None, None)],
+                ..Default::default()
+            }
+        };
+        b.footprints.push(fp("X1", vec![round]));
+        // 0.5 copper + 0.1 half width + 0.2 clearance = 0.8 mm.
+        assert!(plan_routes(&b, &rules(), &[past(0.82)]).is_ok());
+        assert!(plan_routes(&b, &rules(), &[past(0.78)])
+            .unwrap_err()
+            .message
+            .contains("X1.1"));
+        // The box refuses the legal one.
+        b.footprints.last_mut().unwrap().pads = vec![boxed];
+        assert!(plan_routes(&b, &rules(), &[past(0.82)]).is_err());
+    }
+
+    #[test]
+    fn a_via_is_checked_against_each_layer_of_a_pad() {
+        // A through-hole pad with an outline on one layer only: the others keep the box.
+        let mut b = board();
+        let mut hole = pad("1", p(15.0, 12.0), "C", "F.Cu");
+        hole.kind = "thru_hole".into();
+        hole.layers = b.copper_layers.clone();
+        let small = [(14.8, 11.8), (15.2, 11.8), (15.2, 12.2), (14.8, 12.2)];
+        hole.outlines
+            .insert("B.Cu".into(), small.iter().map(|(x, y)| p(*x, *y)).collect());
+        b.footprints.push(fp("X1", vec![hole]));
+        let track = |layer: &str| RouteRequest {
+            net: Some("A".into()),
+            points: vec![at(13.0, 12.55, Some(layer), None), at(17.0, 12.55, None, None)],
+            ..Default::default()
+        };
+        assert!(plan_routes(&b, &rules(), &[track("B.Cu")]).is_ok());
+        assert!(plan_routes(&b, &rules(), &[track("F.Cu")]).is_err());
+        let r = rules();
+        let vias = ViaChecker::new(&b, &r);
+        assert!(vias.conflict("A", p(15.0, 12.75), (Nm(600_000), Nm(300_000))).is_some());
     }
 }

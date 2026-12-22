@@ -1974,6 +1974,20 @@ async fn board_read_flow(provider: &str) {
     assert!(gnd.len() >= 6, "{nets}");
     let tracks = mcp.call("pcb_list_tracks", json!({ "session_id": id })).await;
     assert_eq!(tracks["result"]["track_count"], 0, "{tracks}");
+    // One call for every net, and several nets by name (Phase 25.5).
+    let all = mcp
+        .call("pcb_list_tracks", json!({ "session_id": id, "summary_only": true }))
+        .await;
+    assert_eq!(all["result"]["nets"], nets["result"]["count"], "{all}");
+    assert!(all["result"]["tracks"].is_null(), "{all}");
+    let two = mcp
+        .call("pcb_list_tracks", json!({ "session_id": id, "nets": ["GND", "+3V3"] }))
+        .await;
+    assert_eq!(two["result"]["by_net"].as_array().unwrap().len(), 2, "{two}");
+    let bad = mcp
+        .call("pcb_list_tracks", json!({ "session_id": id, "nets": ["NOPE"] }))
+        .await;
+    assert_eq!(bad["ok"], false, "{bad}");
 
     let drc = mcp.call("pcb_run_drc", json!({ "session_id": id })).await;
     assert_eq!(drc["ok"], true, "{drc}");
@@ -9733,4 +9747,195 @@ async fn live_mains_net_needs_input_until_declared() {
     );
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
+}
+
+/// Phase 25 on a dense board: a pad tied to a plane in one call, a blocked route left out of a
+/// batch, exact pad outlines, every net's tracks in one call, and an autoroute cut short by its
+/// time limit whose plan can still be applied. Set THINGSVU_LIVE_BOARD to a routed `.kicad_pcb`
+/// with GND planes; its folder is copied and the copy is used. Needs Freerouting for the last part.
+#[tokio::test]
+async fn live_dense_board_routing() {
+    let board = std::env::var_os("THINGSVU_LIVE_BOARD").map(std::path::PathBuf::from);
+    let (Ok("1"), Some(source)) = (std::env::var("KICAD_LIVE").as_deref(), board) else {
+        eprintln!("skipped: set KICAD_LIVE=1 and THINGSVU_LIVE_BOARD");
+        return;
+    };
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy(&e.path(), &target);
+            } else if e.path().extension().is_none_or(|x| x != "lck") {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-dense-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy(source.parent().unwrap(), &dir);
+    let pcb = dir.join(source.file_name().unwrap());
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("pcb-dense-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+
+    // R7: every net in one call.
+    let all = mcp
+        .call("pcb_list_tracks", json!({ "session_id": id, "summary_only": true }))
+        .await;
+    assert_eq!(all["ok"], true, "{all}");
+    println!(
+        "DENSE nets {} with loose ends {}",
+        all["result"]["nets"], all["result"]["nets_with_loose_ends"]
+    );
+    for n in all["result"]["by_net"].as_array().unwrap() {
+        if !n["loose_ends"].as_array().unwrap().is_empty() {
+            println!("DENSE loose {n}");
+        }
+    }
+
+    // R4: an SMD pad of GND tied to its plane, at the first place beside it that is clear.
+    let nets = mcp.call("pcb_list_nets", json!({ "session_id": id })).await;
+    let list = mcp
+        .call(
+            "pcb_list_footprints",
+            json!({ "session_id": id, "detail": "full", "limit": 1000 }),
+        )
+        .await;
+    let mut tie = None;
+    let mut tried = 0;
+    'search: for name in nets["result"]["nets"]["GND"]["pads"].as_array().unwrap() {
+        let (reference, number) = name.as_str().unwrap().split_once('.').unwrap();
+        let f = footprint(&list, reference);
+        let Some(p) = f["detail"]["pads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["number"] == number && p["kind"] == "smd")
+        else {
+            continue;
+        };
+        let (x, y) = (p["at"]["x"].as_f64().unwrap(), p["at"]["y"].as_f64().unwrap());
+        for (dx, dy) in [(1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)] {
+            let route = json!({
+                "points": [{ "pad": name }, { "x_mm": x + dx, "y_mm": y + dy, "to_plane": "GND" }],
+                "width_mm": 0.3, "via_diameter_mm": 0.5, "via_drill_mm": 0.3,
+            });
+            let plan = mcp
+                .call("pcb_route_plan", json!({ "session_id": id, "routes": [route.clone()] }))
+                .await;
+            tried += 1;
+            if plan["ok"] == true {
+                tie = Some((route, plan));
+                break 'search;
+            }
+            if tried >= 200 {
+                break 'search;
+            }
+        }
+    }
+    let (route, plan) = tie.expect("a GND pad with room for a via beside it");
+    println!("DENSE tie after {tried}: {}", plan["result"]["measured"]["routes"][0]);
+    let shapes = plan["result"]["measured"]["pad_shapes"].as_str().unwrap();
+    assert!(shapes.starts_with("exact outlines"), "{shapes}");
+    println!("DENSE {shapes}");
+    assert_eq!(plan["result"]["measured"]["routes"][0]["vias"], 1, "{plan}");
+    assert!(
+        !plan["result"]["measured"]["routes"][0]["planes"][0]["layers"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{plan}"
+    );
+
+    // R2: the same route in a batch with one between two far pads of another net, which other
+    // copper blocks on a dense board.
+    let mut blocked = None;
+    for (name, net) in nets["result"]["nets"].as_object().unwrap() {
+        let pads = net["pads"].as_array().unwrap();
+        if name == "GND" || pads.len() < 2 {
+            continue;
+        }
+        let other = json!({ "points": [{ "pad": pads[0] }, { "pad": pads[pads.len() - 1] }] });
+        let one = mcp
+            .call("pcb_route_plan", json!({ "session_id": id, "routes": [other.clone()] }))
+            .await;
+        if one["ok"] == false && one["error"]["message"].as_str().unwrap().contains("comes") {
+            blocked = Some(other);
+            break;
+        }
+    }
+    let batch = [blocked.expect("a route something is in the way of"), route];
+    let refused = mcp
+        .call("pcb_route_plan", json!({ "session_id": id, "routes": batch }))
+        .await;
+    assert_eq!(refused["ok"], false, "the default refuses the batch: {refused}");
+    let plan = mcp
+        .call(
+            "pcb_route_plan",
+            json!({ "session_id": id, "routes": batch, "on_conflict": "skip" }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let left = &plan["result"]["refused"][0];
+    println!("DENSE refused {left}");
+    assert_eq!(left["route"], 1, "{plan}");
+    assert!(left["blocked_by"].is_string(), "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("tie")).await;
+    println!("DENSE tie applied {}", applied["result"]["drc"]);
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+
+    // R1: the signal nets ripped up and routed again with too little time.
+    if !freerouting_configured() {
+        eprintln!("the autoroute part is skipped: set up Freerouting");
+        return;
+    }
+    let signals: Vec<&String> = nets["result"]["nets"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(n, v)| *n != "GND" && !n.starts_with('+') && v["pads"].as_array().unwrap().len() > 1)
+        .map(|(n, _)| n)
+        .collect();
+    let rip = mcp
+        .call(
+            "pcb_track_edit_plan",
+            json!({ "session_id": id, "select": { "nets": signals }, "action": "delete" }),
+        )
+        .await;
+    assert_eq!(rip["ok"], true, "{rip}");
+    let ripped = apply_board(&mut mcp, &id, &rip, &key("rip")).await;
+    println!("DENSE ripped {}", ripped["result"]["drc"]);
+    assert_eq!(ripped["ok"], true, "{ripped}");
+    let started = std::time::Instant::now();
+    let plan = mcp
+        .call(
+            "pcb_autoroute_plan",
+            json!({ "session_id": id, "nets": signals, "passes": 200, "time_limit_s": 20 }),
+        )
+        .await;
+    println!("DENSE autoroute returned after {:.0?}", started.elapsed());
+    assert_eq!(plan["ok"], true, "a run cut short still gives a plan: {plan}");
+    println!("DENSE router {}", plan["result"]["router"]);
+    println!("DENSE warnings {}", plan["result"]["warnings"]);
+    println!("DENSE unrouted {}", plan["result"]["unrouted_connections"]);
+    assert_eq!(plan["result"]["partial"], true, "{plan}");
+    let listed = plan["result"]["unrouted_connections"]["count"].as_u64().unwrap();
+    let applied = apply_board(&mut mcp, &id, &plan, &key("partial")).await;
+    println!(
+        "DENSE partial applied: verified {} problems {} drc {}",
+        applied["result"]["verified"], applied["result"]["problems"], applied["result"]["drc"]
+    );
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    println!(
+        "DENSE listed {listed}, KiCad's own unrouted count {}",
+        applied["result"]["drc"]["unrouted_after"]
+    );
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

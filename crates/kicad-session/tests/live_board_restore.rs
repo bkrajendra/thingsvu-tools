@@ -122,14 +122,17 @@ async fn a_board_is_put_back_after_changes() {
                 RoutePoint {
                     at: RouteEnd::At(p(-10.0, 18.0)),
                     layer: Some("F.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(-5.0, 18.0)),
                     layer: Some("B.Cu".into()),
+                    plane: None,
                 },
                 RoutePoint {
                     at: RouteEnd::At(p(-5.0, 14.0)),
                     layer: None,
+                    plane: None,
                 },
             ],
             ..Default::default()

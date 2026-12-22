@@ -160,7 +160,7 @@ fn zone_message(z: &kicad_domain::zones::ZoneSpec) -> Result<Zone, ToolError> {
 }
 
 /// `F.Cu` to `BL_F_Cu`.
-fn board_layer(name: &str) -> Result<BoardLayer, ToolError> {
+pub(super) fn board_layer(name: &str) -> Result<BoardLayer, ToolError> {
     BoardLayer::from_str_name(&format!("BL_{}", name.replace('.', "_")))
         .ok_or_else(|| ToolError::new(ErrorCode::InvalidArgument, format!("unknown layer {name}")))
 }

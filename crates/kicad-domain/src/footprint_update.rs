@@ -422,6 +422,7 @@ pub fn plan_footprint_updates(
                     size: Some(p.size),
                     angle_deg: f.rotation_deg,
                     layers: Vec::new(),
+                    ..Default::default()
                 })
                 .collect();
         }
@@ -686,6 +687,7 @@ mod tests {
                 size: Some(lp.size),
                 angle_deg: deg,
                 layers: vec![],
+                ..Default::default()
             })
             .collect();
         f.courtyard = lib.courtyard.map(|c| courtyard_on_board(&f, c));

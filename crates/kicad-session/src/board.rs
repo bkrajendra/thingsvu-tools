@@ -28,6 +28,7 @@ use crate::session::{new_session_id, Provider, SessionConfig};
 mod detail;
 mod edit;
 pub mod fills;
+mod pad_outlines;
 mod reload;
 mod rules;
 pub mod silk;
@@ -741,6 +742,8 @@ impl BoardSession {
                     .filter(|i| i.type_url == Pad::type_url())
                     .filter_map(|i| i.to_msg::<Pad>().ok())
                     .map(|p| BoardPad {
+                        id: p.id.as_ref().map(|k| k.value.clone()).unwrap_or_default(),
+                        outlines: Default::default(),
                         kind: match p.r#type {
                             1 => "thru_hole",
                             2 => "smd",

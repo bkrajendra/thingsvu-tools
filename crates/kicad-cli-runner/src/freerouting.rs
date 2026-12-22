@@ -2,8 +2,9 @@
 //! Freerouting, the optional external autorouter (Phase 12.7), used only when configured: the
 //! native command-line executable Freerouting publishes since 2.5.0 (no Java needed), or the jar
 //! with a Java runtime. The server never downloads it (the installer can, when asked). Each run is
-//! a separate headless process on a Specctra DSN file that writes a session (`.ses`); it is killed
-//! when the time limit passes. The GUI is off (the version check only runs with the GUI) and usage
+//! a separate headless process on a Specctra DSN file that writes a session (`.ses`). Freerouting is
+//! given the time limit itself, so it stops and writes what it has routed so far; it is killed only
+//! when it has not ended [`STOP_GRACE`] after that. The GUI is off (the version check only runs with the GUI) and usage
 //! data is turned off, so Freerouting makes no network calls.
 
 use std::ffi::OsString;
@@ -22,6 +23,10 @@ pub struct Freerouting {
     pub java: Option<PathBuf>,
 }
 
+/// How long after its time limit Freerouting may take to stop and write its session (it allows
+/// itself 30 s) before it is killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(45);
+
 /// What one routing run reports.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RouterRun {
@@ -30,6 +35,8 @@ pub struct RouterRun {
     /// Clearance violations it reports.
     pub violations: Option<u32>,
     pub seconds: f64,
+    /// The time limit ended the routing: the session holds what was routed until then.
+    pub stopped_by_limit: bool,
     /// The last summary lines of its log, for the user.
     pub log_tail: Vec<String>,
 }
@@ -39,7 +46,7 @@ pub enum RouterError {
     #[error("could not start Freerouting ({program}): {source}")]
     Spawn { program: PathBuf, source: std::io::Error },
     #[error(
-        "Freerouting did not finish within {0:?}; it and everything it started were ended, and nothing was routed. \
+        "Freerouting did not stop within {0:?}, its time limit and the time to write its result; it and everything it started were ended, and nothing was routed. \
          Give a longer time limit or fewer passes. A build that crashes can hang instead of exiting \
          (Freerouting 2.5.0's native Windows build does on KiCad boards): use its .jar, or run \
          install.ps1 -FreeroutingOnly, which checks the router on a test board"
@@ -96,26 +103,21 @@ impl Freerouting {
     }
 
     /// Routes `dsn` and writes the session to `ses`.
-    pub async fn route(
-        &self,
-        dsn: &Path,
-        ses: &Path,
-        passes: u32,
-        timeout: Duration,
-    ) -> Result<RouterRun, RouterError> {
-        self.route_with(dsn, ses, passes, timeout, true, None).await
+    pub async fn route(&self, dsn: &Path, ses: &Path, passes: u32, limit: Duration) -> Result<RouterRun, RouterError> {
+        self.route_with(dsn, ses, passes, limit, true, None).await
     }
 
     /// As [`Freerouting::route`], with progress and cancelling (Phase 19.8): each log line goes
     /// to the control's `on_line`, and a cancel ends the router and its helpers. With `optimize`
     /// false the optimizer stage after routing is turned off, so the session is written as soon as
-    /// the routing passes end (the optimizer can run past any time limit on dense boards).
+    /// the routing passes end (the optimizer can take long on dense boards). At `limit` the router stops and keeps what it
+    /// has; it is killed only [`STOP_GRACE`] later.
     pub async fn route_with(
         &self,
         dsn: &Path,
         ses: &Path,
         passes: u32,
-        timeout: Duration,
+        limit: Duration,
         optimize: bool,
         control: Option<crate::run::RunControl>,
     ) -> Result<RouterRun, RouterError> {
@@ -130,6 +132,7 @@ impl Freerouting {
             "-do".into(),
             ses.as_os_str().to_owned(),
             format!("--router.autorouter.max_passes={passes}").into(),
+            format!("--router.job_timeout={}", timespan(limit)).into(),
             "--gui.enabled=false".into(),
             // Tracks keep the net class width into small pads, so DRC's minimum width holds.
             "--router.automatic_neckdown=false".into(),
@@ -142,7 +145,7 @@ impl Freerouting {
         }
         let launcher = self.java.clone().unwrap_or_else(|| self.program.clone());
         let started = Instant::now();
-        let out = crate::run::run_controlled(&launcher, &args, timeout, control)
+        let out = crate::run::run_controlled(&launcher, &args, limit + STOP_GRACE, control)
             .await
             .map_err(|e| match e {
                 CliError::Timeout(t) => RouterError::Timeout(t),
@@ -176,9 +179,22 @@ impl Freerouting {
             unrouted,
             violations,
             seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            stopped_by_limit: stopped_by_limit(&log),
             log_tail,
         })
     }
+}
+
+/// `HH:MM:SS`, as Freerouting reads a time span.
+fn timespan(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Whether the log says that Freerouting stopped at its own time limit.
+fn stopped_by_limit(log: &str) -> bool {
+    log.lines()
+        .any(|l| l.contains("finished with state: TIMED_OUT") || l.contains("stage completed with timeout"))
 }
 
 /// The last "(N unrouted and M violations)" in the log.
@@ -210,6 +226,22 @@ mod tests {
                    INFO Optimizer pass #1 ... (0 unrouted and 0 violations).";
         assert_eq!(summary(log), (Some(0), Some(0)));
         assert_eq!(summary("nothing"), (None, None));
+    }
+
+    #[test]
+    fn the_time_limit_is_given_to_the_router_and_read_back() {
+        assert_eq!(timespan(Duration::from_secs(25)), "00:00:25");
+        assert_eq!(timespan(Duration::from_secs(3725)), "01:02:05");
+        // As Freerouting 2.5.0 writes them.
+        assert!(stopped_by_limit(
+            "INFO [367E95] Job '367E95' finished with state: TIMED_OUT (elapsed: 33.15 seconds)."
+        ));
+        assert!(stopped_by_limit(
+            "INFO Auto-routing stage completed with timeout: started with 429 unrouted nets"
+        ));
+        assert!(!stopped_by_limit(
+            "INFO Auto-routing stage completed: started with 3 unrouted nets"
+        ));
     }
 
     #[test]

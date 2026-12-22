@@ -171,6 +171,7 @@ pub fn read_board(text: &str) -> Result<Board, BoardError> {
                             angle_deg: at.arg_f64(2).unwrap_or(0.0),
                             layers,
                             kind,
+                            ..Default::default()
                         })
                     })
                     .collect();

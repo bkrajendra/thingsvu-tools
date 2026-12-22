@@ -116,6 +116,13 @@ pub struct PcbTracksArgs {
     /// Only items on this net.
     #[serde(default)]
     pub net: Option<String>,
+    /// Only items on these nets; each also gets a line in by_net (track length, vias, layers,
+    /// loose ends).
+    #[serde(default)]
+    pub nets: Vec<String>,
+    /// Give only by_net, without the items: for the named nets, or for every net of the board.
+    #[serde(default)]
+    pub summary_only: bool,
     /// How many tracks to return (default 200, at most 1000).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -343,9 +350,15 @@ pub struct RoutePointArg {
     #[serde(default)]
     pub y_mm: Option<f64>,
     /// The layer of the segment that leaves this point (F.Cu, B.Cu, ...). A change of layer puts a
-    /// via here (none at a through-hole pad).
+    /// via here (none at a through-hole pad). On the last point it is the layer to end on: another
+    /// layer than the track arrives on puts a via there.
     #[serde(default)]
     pub layer: Option<String>,
+    /// Tie this point to the net's pour on another layer: puts a via here (none at a through-hole
+    /// pad). The name of the pour's net, e.g. GND; it must be the route's net. Refused when no pour
+    /// of the net covers the point. For a pad: two points, the pad and a place beside it with this.
+    #[serde(default)]
+    pub to_plane: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -363,6 +376,11 @@ pub struct RouteArg {
     /// Track width, mm (default: the net class's).
     #[serde(default)]
     pub width_mm: Option<f64>,
+    /// Diameter and drill of the vias of this route, mm (default: the net class's, each on its own).
+    #[serde(default)]
+    pub via_diameter_mm: Option<f64>,
+    #[serde(default)]
+    pub via_drill_mm: Option<f64>,
     /// Lock the tracks and vias this route makes, so a later rip-up (pcb_track_edit_plan) or
     /// autoroute keeps them.
     #[serde(default)]
@@ -375,6 +393,10 @@ pub struct PcbRouteArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub routes: Vec<RouteArg>,
+    /// What to do with a route that cannot keep its clearance: refuse (default) refuses the whole
+    /// plan; skip plans the others and lists it under refused with the item in its way.
+    #[serde(default)]
+    pub on_conflict: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -470,13 +492,13 @@ pub struct PcbAutorouteArgs {
     /// Most routing passes (default 20, 1 to 200).
     #[serde(default)]
     pub passes: Option<u32>,
-    /// Stop the router after this many seconds (default 120, 10 to 900). Its processes are all
-    /// ended when the time is up.
+    /// Stop the router after this many seconds (default 120, 10 to 900). It then writes what it has
+    /// routed, which can take up to 45 s more; the plan is marked partial and lists the connections
+    /// left. A router that does not stop by then is ended with everything it started.
     #[serde(default)]
     pub time_limit_s: Option<u64>,
     /// Run Freerouting's optimizer after the routing passes (default false). It shortens and
-    /// straightens tracks but can run past the time limit on dense boards, and a run stopped by
-    /// the limit keeps nothing.
+    /// straightens tracks but takes long on dense boards; the time limit ends it too.
     #[serde(default)]
     pub optimize: Option<bool>,
     /// Route only these nets; every other net is left as it is (its tracks stay, its pads are
@@ -1906,7 +1928,7 @@ impl KicadAiServer {
 
     #[tool(
         name = "pcb_list_tracks",
-        description = "Tracks (start, end, width, layer, net), vias, and zones of the board, optionally \\nfor one net. Read-only."
+        description = "Tracks (start, end, width, layer, net), vias, and zones of the board, optionally \nfor one net or several (nets). With nets or summary_only, by_net gives each net's track length, vias, layers, and \nloose ends (track ends on nothing of the net); summary_only leaves the items out, and without nets covers every net \nof the board in one call. Read-only."
     )]
     pub async fn pcb_list_tracks(&self, Parameters(args): Parameters<PcbTracksArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -1917,7 +1939,40 @@ impl KicadAiServer {
         match board.read().await {
             Ok(data) => {
                 let limit = args.limit.unwrap_or(200).clamp(1, 1000);
-                let keep = |net: &str| args.net.as_deref().is_none_or(|n| n == net);
+                let names: Vec<String> = args.net.iter().chain(&args.nets).cloned().collect();
+                let by_net = if args.nets.is_empty() && !args.summary_only {
+                    None
+                } else {
+                    if let Some(n) = names.iter().find(|n| !data.nets.contains(n)) {
+                        return envelope::error(
+                            &cid,
+                            &bad_arg(format!("the board has no net '{n}' (use pcb_list_nets)")),
+                        );
+                    }
+                    let fills = if board.is_live() {
+                        match board.zone_fills().await {
+                            Ok(f) => f,
+                            Err(e) => return envelope::error(&cid, &e),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    Some(kicad_domain::net_tracks::summarize(&data, &fills, &names))
+                };
+                if args.summary_only {
+                    let by_net = by_net.unwrap_or_default();
+                    return envelope::ok(
+                        &cid,
+                        serde_json::json!({
+                            "nets": by_net.len(),
+                            "nets_with_loose_ends": by_net.iter().filter(|n| !n.loose_ends.is_empty()).count(),
+                            "by_net": by_net,
+                        }),
+                        board_provenance(&board),
+                        vec![],
+                    );
+                }
+                let keep = |net: &str| names.is_empty() || names.iter().any(|n| n == net);
                 let tracks: Vec<_> = data.tracks.iter().filter(|t| keep(&t.net)).collect();
                 let rows: Vec<_> = tracks
                     .iter()
@@ -1950,15 +2005,14 @@ impl KicadAiServer {
                         })
                     })
                     .collect();
-                envelope::ok(
-                    &cid,
-                    serde_json::json!({
-                        "track_count": tracks.len(), "tracks": rows, "vias": vias, "zones": zones,
-                        "truncated": tracks.len() > limit,
-                    }),
-                    board_provenance(&board),
-                    vec![],
-                )
+                let mut body = serde_json::json!({
+                    "track_count": tracks.len(), "tracks": rows, "vias": vias, "zones": zones,
+                    "truncated": tracks.len() > limit,
+                });
+                if let Some(by_net) = by_net {
+                    body["by_net"] = serde_json::json!(by_net);
+                }
+                envelope::ok(&cid, body, board_provenance(&board), vec![])
             }
             Err(e) => envelope::error(&cid, &e),
         }
@@ -3106,7 +3160,7 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_route_plan",
-        description = "Plan tracks and vias for named nets. Each route is a list of points (pads as \\nREF.PAD, or x_mm/y_mm); a point's layer applies to the segment leaving it, and a change of layer puts a \\nvia there from the net class (none at a through-hole pad). A route of two points with no layers is given \\na path: straight if clear, else a 45° dogleg or an L, on the asked layer or either outer layer, the \\nshortest that keeps clearance. Widths, clearances, and vias come from the board's net classes and \\nminimums. Every segment and via is checked against other nets' pads, tracks, vias, and holes and the \\nboard edge; a route that cannot keep clearance refuses the whole plan with the reason. Zones are not \\nchecked (a pour is refilled around tracks). Needs a live KiCad 11 session. Apply with pcb_apply_plan, \\nwhich runs DRC before and after. \\nUse it for deliberate tracks: power, short links, fixed paths. It finds only simple paths. For nets with many pads or routes that must find their way around parts, use pcb_autoroute_plan (Freerouting); the route plan then places only what you name. To change tracks that are already on the board (rip up, widen, lock), use pcb_track_edit_plan; to see them, pcb_list_tracks."
+        description = "Plan tracks and vias for named nets. Each route is a list of points (pads as \\nREF.PAD, or x_mm/y_mm); a point's layer applies to the segment leaving it, and a change of layer puts a \\nvia there from the net class (none at a through-hole pad). A route of two points with no layers is given \\na path: straight if clear, else a 45° dogleg or an L, on the asked layer or either outer layer, the \\nshortest that keeps clearance. Widths, clearances, and vias come from the board's net classes and \\nminimums. Every segment and via is checked against other nets' pads, tracks, vias, and holes and the \\nboard edge; a route that cannot keep clearance refuses the whole plan with the reason, or with on_conflict: skip is left \nout and listed under refused with the item in its way while the others are planned. Pads are checked by KiCad's \nexact outline. to_plane: GND on a point ties it to that net's pour on another layer with a via \n(a pad to an inner plane: the pad, then a place beside it with to_plane). Zones are not \\nchecked (a pour is refilled around tracks). Needs a live KiCad 11 session. Apply with pcb_apply_plan, \\nwhich runs DRC before and after. \\nUse it for deliberate tracks: power, short links, fixed paths. It finds only simple paths. For nets with many pads or routes that must find their way around parts, use pcb_autoroute_plan (Freerouting); the route plan then places only what you name. To change tracks that are already on the board (rip up, widen, lock), use pcb_track_edit_plan; to see them, pcb_list_tracks."
     )]
     pub async fn pcb_route_plan(&self, Parameters(args): Parameters<PcbRouteArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3116,15 +3170,25 @@ layer count. The stackup is read back and compared."
         };
         let result = async {
             refuse_unless_live(&board)?;
-            let data = board.read().await?;
+            let skip = match args.on_conflict.as_deref() {
+                None | Some("refuse") => false,
+                Some("skip") => true,
+                Some(other) => return Err(bad_arg(format!("on_conflict is refuse or skip, not '{other}'"))),
+            };
+            let (data, pad_shapes) = read_for_routing(&board).await?;
             let rules = board.routing_rules(&data.nets).await?;
+            let fills = if args.routes.iter().flat_map(|r| &r.points).any(|p| p.to_plane.is_some()) {
+                board.zone_fills().await?
+            } else {
+                Vec::new()
+            };
             let requests = args
                 .routes
                 .iter()
                 .enumerate()
                 .map(|(i, r)| route_request(i, r))
                 .collect::<Result<Vec<_>, _>>()?;
-            let (plan, summaries) = routing::plan_routes(&data, &rules, &requests).map_err(|mut e| {
+            let planned = routing::plan_routes_with(&data, &rules, &fills, &requests, skip).map_err(|mut e| {
                 if e.message.contains("cannot keep their clearance") {
                     e.message = format!(
                         "{} - pcb_route_plan only finds simple paths. {}",
@@ -3134,6 +3198,7 @@ layer count. The stackup is read back and compared."
                 }
                 e
             })?;
+            let (plan, summaries, refused) = (planned.plan, planned.routes, planned.refused);
             let used: BTreeMap<&str, serde_json::Value> = summaries
                 .iter()
                 .map(|s| {
@@ -3149,17 +3214,19 @@ layer count. The stackup is read back and compared."
                 .collect();
             let measured = serde_json::json!({
                 "routes": summaries,
+                "pad_shapes": pad_shapes,
                 "rules": used,
                 "copper_edge_clearance": mm(rules.copper_edge_clearance.0),
             });
-            Ok::<_, ToolError>((plan, measured, fingerprint(&data)))
+            Ok::<_, ToolError>((plan, measured, refused, fingerprint(&data)))
         }
         .await;
         match result {
-            Ok((plan, measured, fp)) => {
+            Ok((plan, measured, refused, fp)) => {
                 // What the server chose for the user (Phase 22.2), kept in the journal.
                 let extras = serde_json::json!({
                     "measured": measured,
+                    "refused": refused,
                     "assumed": ["where a width, clearance, or via was not given, each net's class gave it (listed under measured.rules)"],
                 });
                 self.store_edit_plan_extras(&cid, &board, plan, fp, Some(extras)).await
@@ -3252,7 +3319,7 @@ layer count. The stackup is read back and compared."
         };
         let result = async {
             refuse_unless_live(&board)?;
-            let mut data = board.read().await?;
+            let (mut data, pad_shapes) = read_for_routing(&board).await?;
             let libs = self.footprint_libraries_in(board.document_path().parent()).await;
             fill_courtyards(&mut data, &libs);
             let rules = board.routing_rules(&data.nets).await?;
@@ -3293,17 +3360,17 @@ layer count. The stackup is read back and compared."
                 locked: args.locked,
             };
             let (plan, summary) = stitching::plan_stitching(&data, &rules, &fills, &request)?;
-            Ok::<_, ToolError>((plan, summary, fingerprint(&data)))
+            Ok::<_, ToolError>((plan, summary, pad_shapes, fingerprint(&data)))
         }
         .await;
         match result {
-            Ok((plan, summary, fp)) => {
+            Ok((plan, summary, pad_shapes, fp)) => {
                 self.store_edit_plan_extras(
                     &cid,
                     &board,
                     plan,
                     fp,
-                    Some(serde_json::json!({ "stitching": summary })),
+                    Some(serde_json::json!({ "stitching": summary, "pad_shapes": pad_shapes })),
                 )
                 .await
             }
@@ -3596,7 +3663,7 @@ layer count. The stackup is read back and compared."
             use kicad_domain::diff_pairs;
             use kicad_domain::routing::{RouteEnd, RoutePoint, RouteRequest};
             refuse_unless_live(&board)?;
-            let data = board.read().await?;
+            let (data, _) = read_for_routing(&board).await?;
             let pair = diff_pairs::pair_named(&data.nets, &args.pair)
                 .ok_or_else(|| bad_arg(format!("no pair '{}' (pcb_diff_pairs lists them)", args.pair)))?;
             if args.start.len() != 2 || args.end.len() != 2 {
@@ -3683,11 +3750,13 @@ layer count. The stackup is read back and compared."
                                 RouteEnd::At(*p)
                             },
                             layer: Some(layer.clone()),
+                            plane: None,
                         })
                         .collect(),
                     layer: Some(layer.clone()),
                     width: Some(width),
                     locked: args.locked,
+                    ..Default::default()
                 }
             };
             let requests = [request(&pair.p, &p_path, &ps, &pe), request(&pair.n, &n_path, &ns, &ne)];
@@ -3739,7 +3808,7 @@ layer count. The stackup is read back and compared."
             use kicad_domain::diff_pairs;
             use kicad_domain::routing::{RouteEnd, RoutePoint, RouteRequest};
             refuse_unless_live(&board)?;
-            let data = board.read().await?;
+            let (data, _) = read_for_routing(&board).await?;
             let stackup = board.stackup().await?;
             let via_mm = stackup.thickness_mm();
             let net_length = |net: &str| {
@@ -3837,11 +3906,13 @@ layer count. The stackup is read back and compared."
                             .map(|p| RoutePoint {
                                 at: RouteEnd::At(*p),
                                 layer: Some(t.layer.clone()),
+                                plane: None,
                             })
                             .collect(),
                         layer: Some(t.layer.clone()),
                         width: Some(t.width),
                         locked: t.locked,
+                        ..Default::default()
                     };
                     match routing::plan_routes(&data, &rules, &[request]) {
                         Ok((mut plan, _)) => {
@@ -3887,7 +3958,7 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_autoroute_plan",
-        description = "Plan routing the board with Freerouting, the optional external autorouter \\n(only when configured: install.ps1 -WithFreerouting, or --freerouting <path>; the server never downloads it).\\nThe live board is exported as Specctra DSN (its net classes and rules go with it), routed in a separate \\nheadless process with a pass and time limit (default 20 passes, 120 s; no network calls), and the session \\nis summarized: per net the segments, vias, length, layers, and narrowest track, Freerouting's own unrouted \\nand violation counts, and the unlocked tracks and vias the import will replace (locked ones are kept). \\nA wire the router draws narrower than the board's minimum track width is widened to it (the plan says how many), \\nand vias that join fewer than two layers are removed after the import. Nothing changes. Apply with pcb_apply_plan: KiCad imports the session, and the board is read back and \\nchecked with DRC before and after; no footprint may move. \\nnets routes only those nets and exclude_nets leaves some alone (their tracks stay); keep_existing (default true) keeps every track and via already drawn and routes what is left, false rips up the unlocked ones of the nets it routes first (locked tracks always stay); net classes (pcb_rules_plan) give nets their widths; the time limit ends the router and everything it started. \\nThis is the tool for complex routing: multi-pad nets and anything that must find a way around parts. session_status says whether Freerouting is configured."
+        description = "Plan routing the board with Freerouting, the optional external autorouter \\n(only when configured: install.ps1 -WithFreerouting, or --freerouting <path>; the server never downloads it).\\nThe live board is exported as Specctra DSN (its net classes and rules go with it), routed in a separate \\nheadless process with a pass and time limit (default 20 passes, 120 s; no network calls), and the session \\nis summarized: per net the segments, vias, length, layers, and narrowest track, Freerouting's own unrouted \\nand violation counts, and the unlocked tracks and vias the import will replace (locked ones are kept). \\nA wire the router draws narrower than the board's minimum track width is widened to it (the plan says how many), \\nand vias that join fewer than two layers are removed after the import. Nothing changes. Apply with pcb_apply_plan: KiCad imports the session, and the board is read back and \\nchecked with DRC before and after; no footprint may move. \\nnets routes only those nets and exclude_nets leaves some alone (their tracks stay); keep_existing (default true) keeps every track and via already drawn and routes what is left, false rips up the unlocked ones of the nets it routes first (locked tracks always stay); net classes (pcb_rules_plan) give nets their widths; at the time limit the router stops and the plan holds what it had routed (partial: true, with unrouted_connections); apply it and run again for the rest. \\nThis is the tool for complex routing: multi-pad nets and anything that must find a way around parts. session_status says whether Freerouting is configured."
     )]
     pub async fn pcb_autoroute_plan(
         &self,
@@ -4103,14 +4174,28 @@ layer count. The stackup is read back and compared."
             let width_note = (min_width, widened);
             // What the session does to the tracks and vias that are there.
             let changes = session_changes(&data, &widened_text)?;
-            Ok::<_, ToolError>((data, dir, ses, run, summary, width_note, scope, changes))
+            // What is still to connect, when something is.
+            let left = if run.stopped_by_limit || run.unrouted.unwrap_or(0) > 0 {
+                let fills = board.zone_fills().await?;
+                unrouted_after(&data, &fills, &rules, &widened_text, &scope.0)?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, ToolError>((data, dir, ses, run, summary, width_note, scope, changes, left))
         }
         .await;
-        let (data, dir, ses, run, summary, (min_width, widened), scope, changes) = match result {
+        let (data, dir, ses, run, summary, (min_width, widened), scope, changes, left) = match result {
             Ok(r) => r,
             Err(e) => return envelope::error(&cid, &e),
         };
         let mut warnings = Vec::new();
+        if run.stopped_by_limit {
+            warnings.push(format!(
+                "partial: the time limit stopped the router after {:.0} s and the plan holds what it had routed by then; \
+                 apply it and run again to route the rest (keep_existing keeps these tracks), or give a longer time_limit_s",
+                run.seconds
+            ));
+        }
         if run.unrouted.unwrap_or(0) > 0 {
             warnings.push(format!(
                 "Freerouting left {} connection(s) unrouted; more passes, a larger board, or a better placement may help",
@@ -4148,6 +4233,12 @@ layer count. The stackup is read back and compared."
             "plan_id": plan_id,
             "kind": "autoroute",
             "can_apply": true,
+            "partial": run.stopped_by_limit,
+            "unrouted_connections": {
+                "count": left.len(),
+                "list": left.iter().take(MAX_UNROUTED_LISTED).collect::<Vec<_>>(),
+                "note": "worked out from the session and the pours as they are filled now; pcb_run_drc after applying gives KiCad's own list",
+            },
             "router": run,
             "session": summary,
             "minimum_width": { "mm": min_width, "wires_widened": widened },
@@ -5136,6 +5227,56 @@ fn session_changes(board: &Board, ses_text: &str) -> Result<SessionChanges, Tool
     Ok(out)
 }
 
+/// How many missing connections an autoroute plan lists.
+const MAX_UNROUTED_LISTED: usize = 200;
+
+/// The connections the routed nets still miss once a session is imported: for each separate group
+/// of a net's pads, one pad of it and one of the net's largest group.
+fn unrouted_after(
+    board: &Board,
+    fills: &[zones::ZoneFill],
+    rules: &routing::BoardRules,
+    ses_text: &str,
+    routed: &[String],
+) -> Result<Vec<serde_json::Value>, ToolError> {
+    let (segments, vias, per_mm) = kicad_sexpr::ses::items(ses_text)
+        .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot read the session: {e}")))?;
+    let nm = |v: i64| kicad_domain::Nm((v as f64 * 1e6 / per_mm).round() as i64);
+    let place = |(x, y): (i64, i64)| Point::new(nm(x), nm(-y));
+    let mut after = board.clone();
+    after.tracks.retain(|t| t.locked);
+    after.vias.retain(|v| v.locked);
+    after
+        .tracks
+        .extend(segments.into_iter().map(|s| kicad_domain::board::BoardTrack {
+            id: String::new(),
+            start: place(s.a),
+            end: place(s.b),
+            width: nm(s.width),
+            layer: s.layer,
+            net: s.net,
+            locked: false,
+        }));
+    after.vias.extend(vias.into_iter().map(|v| {
+        let size = rules.of(&v.net);
+        kicad_domain::board::BoardVia {
+            id: String::new(),
+            at: place(v.at),
+            diameter: size.via_diameter,
+            drill: size.via_drill,
+            net: v.net,
+            locked: false,
+        }
+    }));
+    let mut out = Vec::new();
+    for net in kicad_domain::pockets::pockets(&after, fills, routed) {
+        let mut groups = net.pockets.iter().filter_map(|p| p.pads.first());
+        let Some(first) = groups.next() else { continue };
+        out.extend(groups.map(|pad| serde_json::json!({ "net": net.net, "from": pad, "to": first })));
+    }
+    Ok(out)
+}
+
 fn track_selector(s: &TrackSelectArg) -> Result<track_edit::Selector, ToolError> {
     let area = match &s.area {
         Some(r) => Some(
@@ -5432,6 +5573,20 @@ fn zone_request(i: usize, z: &ZoneArg, copper: &[String]) -> Result<zones::ZoneR
     })
 }
 
+/// The board with KiCad's exact pad outlines, and what the clearance checks use for pads. A KiCad
+/// that cannot give the outlines leaves the pads' boxes.
+async fn read_for_routing(board: &BoardSession) -> Result<(Board, String), ToolError> {
+    let mut data = board.read().await?;
+    let shapes = match board.read_pad_outlines(&mut data).await {
+        Ok(n) => format!("exact outlines from KiCad ({n} pads)"),
+        Err(e) => format!(
+            "boxes around the pads: KiCad gave no exact outlines ({}), so a route past a rounded or turned pad may be refused although it is legal",
+            e.message
+        ),
+    };
+    Ok((data, shapes))
+}
+
 fn route_request(i: usize, r: &RouteArg) -> Result<routing::RouteRequest, ToolError> {
     let points = r
         .points
@@ -5458,6 +5613,7 @@ fn route_request(i: usize, r: &RouteArg) -> Result<routing::RouteRequest, ToolEr
             Ok(routing::RoutePoint {
                 at,
                 layer: p.layer.clone(),
+                plane: p.to_plane.clone(),
             })
         })
         .collect::<Result<Vec<_>, ToolError>>()?;
@@ -5467,6 +5623,8 @@ fn route_request(i: usize, r: &RouteArg) -> Result<routing::RouteRequest, ToolEr
         layer: r.layer.clone(),
         width: r.width_mm.map(|w| nm_arg("width_mm", w)).transpose()?,
         locked: r.locked,
+        via_diameter: r.via_diameter_mm.map(|d| nm_arg("via_diameter_mm", d)).transpose()?,
+        via_drill: r.via_drill_mm.map(|d| nm_arg("via_drill_mm", d)).transpose()?,
     })
 }
 
@@ -6369,6 +6527,34 @@ mod tests {
             courtyard: None,
             courtyard_local: None,
         }
+    }
+
+    #[test]
+    fn a_partial_session_lists_the_connections_that_are_left() {
+        use kicad_domain::board::BoardPad;
+        let mut board = Board {
+            nets: vec!["A".into()],
+            copper_layers: vec!["F.Cu".into(), "B.Cu".into()],
+            ..Default::default()
+        };
+        for (reference, x) in [("R1", 10.0), ("R2", 20.0), ("R3", 30.0)] {
+            let mut f = footprint(reference, "L:R");
+            f.pads = vec![BoardPad {
+                number: "1".into(),
+                kind: "smd".into(),
+                at: Point::from_mm(x, 10.0).unwrap(),
+                net: "A".into(),
+                size: Some((kicad_domain::Nm(1_000_000), kicad_domain::Nm(1_000_000))),
+                layers: vec!["F.Cu".into()],
+                ..Default::default()
+            }];
+            board.footprints.push(f);
+        }
+        // R1 to R2 is routed, R3 is not. The session's y grows up, 10 units to the micrometre.
+        let ses = "(session b.ses (routes (resolution um 10) (network_out \
+                   (net A (wire (path F.Cu 2000 100000 -100000 200000 -100000))))))";
+        let left = unrouted_after(&board, &[], &Default::default(), ses, &["A".to_owned()]).unwrap();
+        assert_eq!(left, [serde_json::json!({ "net": "A", "from": "R3.1", "to": "R1.1" })]);
     }
 
     fn netlist() -> Netlist {

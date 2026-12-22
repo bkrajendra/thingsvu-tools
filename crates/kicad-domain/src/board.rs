@@ -28,6 +28,13 @@ pub struct BoardPad {
     /// The copper layers the pad is on (`F.Cu`, `B.Cu`, ...).
     #[serde(skip)]
     pub layers: Vec<String>,
+    /// KiCad's id of the pad; empty in a file session.
+    #[serde(skip)]
+    pub id: String,
+    /// The pad's exact copper outline per layer, on the board. Read only when asked for
+    /// (`BoardSession::read_pad_outlines`), and not moved with the pad; empty otherwise.
+    #[serde(skip)]
+    pub outlines: BTreeMap<String, Vec<Point>>,
 }
 
 impl BoardPad {

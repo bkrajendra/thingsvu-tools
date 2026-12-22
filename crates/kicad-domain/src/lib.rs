@@ -35,6 +35,7 @@ pub mod layout;
 pub mod layout_checks;
 pub mod library_import;
 pub mod mechanical;
+pub mod net_tracks;
 pub mod parts;
 pub mod pin_net;
 pub mod placement;

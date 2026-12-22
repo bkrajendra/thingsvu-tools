@@ -1139,6 +1139,7 @@ mod tests {
                 size: Some((Nm(1_000_000), Nm(1_000_000))),
                 angle_deg: 0.0,
                 layers: vec!["F.Cu".into()],
+                ..Default::default()
             }],
             courtyard: None,
             courtyard_local: None,
