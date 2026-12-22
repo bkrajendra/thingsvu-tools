@@ -279,3 +279,13 @@ Found while routing by intent, on 10.99, headless:
 - With a clearance and a creepage rule on the same class, DRC on the regulator board reported the pads closer than the clearance as `clearance` violations (14) and no `creepage` ones: a pair already in a clearance violation is not reported again.
 - **Hidden fields**: `thingsvu_source` and `thingsvu_check` are written as hidden custom fields through the paths that already exist: the library symbol's properties (`prepare_symbol`, inherited by every placed copy) and `sch_set_fields_plan` (hidden custom fields, every provider). Both read back as properties; field names with an underscore need nothing special.
 - **Journal lines**: an entry holds a summary, counts, and hashes, not the plan; on the regulator board no line was over 1.2 kB (the largest a recorded verdict; an autoroute apply about 0.9 kB). Lines over 64 kB drop their `record` and trim their lists.
+
+## KiCad 11.0.0-rc1 (Phase 24, 22 Dec 2026)
+
+Observed with `11.0.0-rc1-260-g57c10c0b43` on Windows, on copies of a seven-sheet board.
+
+- Schematics are saved in format 20261130. The headless server reports unsaved changes right after it opens a file in an older format.
+- `ImportNetlist` with `update_footprints: false` sets do-not-populate on every placed footprint that differs from the netlist's (the report says `Added R46 'Do not place' fabrication attribute`).
+- A netlist writes a flag as a property with no value: `(property (name "dnp"))`, `(property (name "exclude_from_bom"))`.
+- `kicad-cli pcb export step` exits with 2 when a part has only a VRML model, and writes the file without that part.
+- Net-class patterns that are a net's exact name work for names with brackets, slashes, and `~{}` (`Net-(U10-~{RST})`), also after saving and opening again.

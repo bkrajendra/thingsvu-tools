@@ -4458,12 +4458,19 @@ layer count. The stackup is read back and compared."
                     None => after,
                 };
                 let differ = footprints_that_differ(&after, &expected);
-                if swapped.as_ref().is_some_and(|s| s["result"]["verified"] != true) {
+                let differs_from_netlist = !problems.is_empty() || report.errors > 0;
+                let swap_failed = swapped.as_ref().is_some_and(|s| s["result"]["verified"] != true);
+                if swap_failed {
                     problems.push(
-                        "the schematic's update is on the board, but swapping the footprints failed its checks; see swap. \
-                         Larger footprints seldom fit the old placement: to keep them and then move parts and routes, plan \
-                         again with swap_footprints: true and apply with keep_if_unverified: true"
-                            .to_owned(),
+                        if args.keep_if_unverified && differ.iter().all(|d| d.locked) {
+                            "the footprints were swapped and kept, but the board fails its checks now (see swap): move the \
+                             parts apart and route them again"
+                        } else {
+                            "the schematic's update is on the board, but swapping the footprints failed its checks and was \
+                             undone; see swap. Larger footprints seldom fit the old placement: to keep them and then move \
+                             parts and routes, plan again with swap_footprints: true and apply with keep_if_unverified: true"
+                        }
+                        .to_owned(),
                     );
                 }
                 let verified = problems.is_empty() && report.errors == 0;
@@ -4501,11 +4508,21 @@ layer count. The stackup is read back and compared."
                         &cid,
                         kicad_domain::ResultState::Partial,
                         serde_json::json!({ "applied": true, "verified": false, "problems": problems, "report": report.report,
-                            "footprints_differ": differ, "swap": swap_report }),
+                            "footprints_differ": differ, "swap": swap_report,
+                            "do_not_populate_taken_back": marked }),
                         board_provenance(&board),
-                        std::iter::once("applied, but the board differs from the netlist; see problems".to_owned())
-                            .chain(left)
-                            .collect(),
+                        [
+                            differs_from_netlist
+                                .then(|| "applied, but the board differs from the netlist; see problems".to_owned()),
+                            swap_failed.then(|| {
+                                "the schematic's update is applied, but the footprint swap failed its checks; see problems"
+                                    .to_owned()
+                            }),
+                            left,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
                     );
                 }
                 r
