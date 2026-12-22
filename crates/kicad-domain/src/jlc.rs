@@ -106,6 +106,18 @@ pub fn table_rotation(package: &str) -> Option<(i32, &'static str)> {
         .find(|(prefix, _)| package.starts_with(prefix))
         .map(|(prefix, deg)| (*deg, *prefix))
         .or_else(|| is_table_qfn(package).then_some((270, "QFN-16/20/24/28/40")))
+        .or_else(|| is_ipc_name(package).then_some((270, "IPC-7351 name, pin 1 top left as in KiCad's SOIC")))
+}
+
+/// Not in the table: an IPC-7351 name with its pitch (`SOIC127P600X175-8N`, `SON40P...`), as part
+/// libraries give. Pin 1 is at the top left, as in KiCad's own SOIC, SOP, QFP, and DFN.
+fn is_ipc_name(package: &str) -> bool {
+    ["SOIC", "SOP", "QFP", "QFN", "SON"].iter().any(|family| {
+        package.strip_prefix(family).is_some_and(|r| {
+            let digits = r.chars().take_while(char::is_ascii_digit).count();
+            digits > 0 && r[digits..].starts_with('P')
+        })
+    })
 }
 
 /// Where a part's turn comes from.
@@ -142,8 +154,7 @@ pub struct Placement {
     #[serde(skip)]
     pub kicad_csv: String,
     pub corrections: Vec<Correction>,
-    /// Parts whose turn is not confirmed by a field and would matter: more than two pads, or a
-    /// polarity.
+    /// Parts whose turn is not confirmed by a field and could be wrong: all but two-pad passives.
     pub check_in_preview: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -200,9 +211,11 @@ fn turn(deg: f64) -> f64 {
     }
 }
 
-fn polarised(reference: &str, package: &str) -> bool {
+/// Parts that look the same turned by 180 degrees and are drawn the same way everywhere: two-pad
+/// resistors, capacitors, inductors, ferrites, fuses, jumpers, and test points.
+fn turn_cannot_be_wrong(reference: &str, package: &str, pads: usize) -> bool {
     let letters: String = reference.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    matches!(letters.as_str(), "D" | "LED" | "BT") || package.starts_with("CP_") || package.starts_with("LED_")
+    pads <= 2 && !package.starts_with("CP_") && matches!(letters.as_str(), "R" | "C" | "L" | "FB" | "F" | "JP" | "TP")
 }
 
 /// JLCPCB's placement file from KiCad's position file (`Ref,Val,Package,PosX,PosY,Rot,Side`).
@@ -307,7 +320,7 @@ pub fn placement(kicad_csv: &str, board: &Board, fields: &BTreeMap<String, BTree
                 why,
             });
         }
-        if source != RotationSource::Field && (pads > 2 || polarised(reference, package)) {
+        if source != RotationSource::Field && !turn_cannot_be_wrong(reference, package, pads) {
             out.check_in_preview.push(reference.to_owned());
         }
     }
@@ -365,6 +378,10 @@ mod tests {
         assert_eq!(deg("QFN-32-1EP_5x5mm"), None);
         assert_eq!(deg("WQFN-16"), None);
         assert_eq!(deg("R_0805_2012Metric"), None);
+        assert_eq!(deg("SOIC127P600X175-8N"), Some(270));
+        assert_eq!(deg("SON40P200X200X80-11N"), Some(270));
+        assert_eq!(deg("SOT95P280X145-6N"), None);
+        assert_eq!(deg("SONIC"), None);
     }
 
     #[test]
@@ -454,7 +471,7 @@ mod tests {
         let changed: Vec<&str> = p.corrections.iter().map(|c| c.reference.as_str()).collect();
         assert_eq!(changed, ["U1", "J1", "Q1", "Q2"]);
         assert_eq!(p.corrections[1].moved_mm, (0.0, -2.5));
-        assert_eq!(p.check_in_preview, ["U1", "J1"], "Q1 is confirmed by its field");
+        assert_eq!(p.check_in_preview, ["U1", "J1", "Q2"], "Q1 is confirmed by its field");
         assert!(
             p.warnings.len() == 1 && p.warnings[0].contains("R1"),
             "{:?}",

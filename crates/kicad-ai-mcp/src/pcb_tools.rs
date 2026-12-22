@@ -1461,6 +1461,40 @@ fn flag_changes_by_import(board: &Board, netlist: &kicad_cli_runner::netlist::Ne
     out
 }
 
+/// Whether the schematic marks a part do not populate: its files' word, or else the netlist's.
+fn schematic_dnp(
+    netlist: &kicad_cli_runner::netlist::Netlist,
+    design: Option<&kicad_domain::SchematicDesign>,
+    reference: &str,
+) -> bool {
+    let mut units = design
+        .into_iter()
+        .flat_map(|d| d.symbols.iter().filter(|s| s.reference == reference))
+        .peekable();
+    if units.peek().is_some() {
+        units.any(|s| s.dnp)
+    } else {
+        netlist.components.iter().any(|c| c.reference == reference && c.dnp)
+    }
+}
+
+/// Placed footprints an import marked do not populate although the schematic does not.
+fn marked_dnp_by_import(
+    before: &Board,
+    after: &Board,
+    netlist: &kicad_cli_runner::netlist::Netlist,
+    design: Option<&kicad_domain::SchematicDesign>,
+) -> Vec<String> {
+    after
+        .footprints
+        .iter()
+        .filter(|f| f.dnp && !f.reference.is_empty())
+        .filter(|f| before.footprints.iter().any(|b| b.id == f.id && !b.dnp))
+        .filter(|f| !schematic_dnp(netlist, design, &f.reference))
+        .map(|f| f.reference.clone())
+        .collect()
+}
+
 /// Flags an import changed to something the schematic does not say. A flag may stay as it was or
 /// become the schematic's; `design` is the schematic as its files have it (none: the netlist's word
 /// is taken).
@@ -4329,17 +4363,38 @@ layer count. The stackup is read back and compared."
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot read the netlist: {e}")))?;
             let expected = kicad_cli_runner::netlist::Netlist::parse(&text)
                 .map_err(|e| ToolError::new(ErrorCode::KicadError, format!("cannot read the netlist: {e}")))?;
-            Ok::<_, ToolError>((before, snapshot, report, after, expected))
+            // The flags may only become what the schematic itself says, read from its files and not
+            // from the netlist: a part wrongly left off the assembly shows no other sign.
+            let design = kicad_sexpr::hierarchy::load(&schematic)
+                .ok()
+                .map(|s| s.project_design());
+            // KiCad's import marks every placed footprint that is not the schematic's as do not
+            // populate when it is not told to replace it (seen live: 84 parts). That is taken back.
+            let marked = marked_dnp_by_import(&before, &after, &expected, design.as_ref());
+            let mut after = after;
+            if !marked.is_empty() {
+                let requests: Vec<_> = marked
+                    .iter()
+                    .map(|reference| board_edit::AttributeRequest {
+                        reference: reference.clone(),
+                        dnp: Some(false),
+                        exclude_from_bom: None,
+                        exclude_from_pos: None,
+                        board_only: None,
+                    })
+                    .collect();
+                // Whatever this leaves undone is found by the check of the flags below.
+                if let Ok(back) = board_edit::plan_attributes(&after, &requests, false) {
+                    let _ = board.apply_edit(&back).await;
+                    after = board.read().await?;
+                }
+            }
+            Ok::<_, ToolError>((before, snapshot, report, after, expected, design, marked))
         }
         .await;
         match result {
-            Ok((before, snapshot, report, after, expected)) => {
+            Ok((before, snapshot, report, after, expected, design, marked)) => {
                 let mut problems: Vec<String> = Vec::new();
-                // The flags may only become what the schematic itself says, read from its files and
-                // not from the netlist: a part wrongly left off the assembly shows no other sign.
-                let design = kicad_sexpr::hierarchy::load(&schematic)
-                    .ok()
-                    .map(|s| s.project_design());
                 let wrong_flags = unexpected_import_flags(&before, &after, &expected, design.as_ref());
                 for c in &expected.components {
                     if !after.footprints.iter().any(|f| f.reference == c.reference) {
@@ -4405,7 +4460,9 @@ layer count. The stackup is read back and compared."
                 let differ = footprints_that_differ(&after, &expected);
                 if swapped.as_ref().is_some_and(|s| s["result"]["verified"] != true) {
                     problems.push(
-                        "the schematic's update is on the board, but swapping the footprints failed; see swap"
+                        "the schematic's update is on the board, but swapping the footprints failed its checks; see swap. \
+                         Larger footprints seldom fit the old placement: to keep them and then move parts and routes, plan \
+                         again with swap_footprints: true and apply with keep_if_unverified: true"
                             .to_owned(),
                     );
                 }
@@ -4432,6 +4489,7 @@ layer count. The stackup is read back and compared."
                         "footprints_on_board": after.footprints.len(),
                         "footprints_differ": differ,
                         "swap": swap_report,
+                        "do_not_populate_taken_back": marked,
                         "problems": problems,
                         "next": "Place the footprints, then save with pcb_save.",
                     }),
@@ -6339,6 +6397,7 @@ mod tests {
         let mut after = before.clone();
         after.footprints[0].dnp = true;
         after.footprints[1].dnp = true;
+        assert_eq!(marked_dnp_by_import(&before, &after, &n, None), ["R1"]);
         let found = unexpected_import_flags(&before, &after, &n, None);
         assert_eq!(found.len(), 1);
         assert!(found[0].ends_with("1 footprint(s): R1"), "{found:?}");

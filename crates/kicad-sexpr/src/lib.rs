@@ -21,5 +21,5 @@ pub mod sym;
 
 pub use emit::{add_plan, apply_sheet_edits, set_instance_references, set_property, EmitError};
 pub use node::{mm, parse, quote, Kind, Node, ParseError};
-pub use sch::{empty_schematic, DocError, Document, PlacedSymbol, MAX_VERSION, MIN_VERSION};
+pub use sch::{empty_schematic, DocError, Document, PlacedSymbol, MAX_VERSION, MIN_VERSION, NEW_FILE_VERSION};
 pub use sym::{describe, property, SymError, SymbolLibrary};

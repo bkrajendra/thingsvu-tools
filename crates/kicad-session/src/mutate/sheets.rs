@@ -119,9 +119,13 @@ impl Session {
             {
                 let path = root_dir.join(file);
                 if !path.exists() {
-                    std::fs::write(&path, kicad_sexpr::empty_schematic(kicad_sexpr::MAX_VERSION, "10.99")).map_err(
-                        |err| ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {err}", path.display())),
-                    )?;
+                    std::fs::write(
+                        &path,
+                        kicad_sexpr::empty_schematic(kicad_sexpr::NEW_FILE_VERSION, "10.99"),
+                    )
+                    .map_err(|err| {
+                        ToolError::new(ErrorCode::KicadError, format!("cannot write {}: {err}", path.display()))
+                    })?;
                     written.push(path);
                 }
             }

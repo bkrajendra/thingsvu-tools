@@ -15,8 +15,11 @@ use crate::node::{parse, Node, ParseError};
 
 /// Oldest schematic format the writer targets: KiCad 10.0 (`generator_version "10.0"`).
 pub const MIN_VERSION: u32 = 20260306;
-/// Newest: the KiCad 11 nightly pinned in docs/kicad-api-compatibility.md.
-pub const MAX_VERSION: u32 = 20261015;
+/// Newest it reads and edits: KiCad 11.0.0-rc1 (docs/kicad-api-compatibility.md).
+pub const MAX_VERSION: u32 = 20261130;
+/// What a new file is written in: older than [`MAX_VERSION`], so that every KiCad 11 build this tool
+/// supports opens it (KiCad brings it up to date on its next save).
+pub const NEW_FILE_VERSION: u32 = 20261015;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DocError {

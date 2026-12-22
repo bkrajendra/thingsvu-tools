@@ -151,14 +151,43 @@ pub async fn export_step(
         output.into(),
         board.into(),
     ];
-    let out = check(run(&install.cli, &args, timeout).await?, board)?;
+    // An earlier file must not pass for this one's result.
+    let _ = std::fs::remove_file(output);
+    let mut out = run(&install.cli, &args, timeout).await?;
+    let without_models = only_vrml_models_left_out(&out);
+    if without_models > 0 {
+        // KiCad 11 exits 2 when a part has only a VRML model, though it writes the file with
+        // everything else in it (seen on a real board).
+        out.exit_code = Some(0);
+    }
+    let out = check(out, board)?;
     exists(output, "STEP file")?;
-    Ok(format!("{}\n{}", out.stdout, out.stderr)
+    let mut notes: Vec<String> = format!("{}\n{}", out.stdout, out.stderr)
         .lines()
         .map(str::trim)
         .filter(|l| l.contains("Warning") || l.contains("not found") || l.contains("Could not"))
         .map(str::to_owned)
-        .collect())
+        .collect();
+    if without_models > 0 {
+        notes.push(format!(
+            "{without_models} VRML (.wrl) model(s) cannot go into a STEP file, so those parts are missing from it"
+        ));
+    }
+    Ok(notes)
+}
+
+const VRML_REFUSED: &str = "Cannot use VRML models when exporting to non-mesh formats";
+
+/// How many VRML models the export left out, when that is the only reason it exited with 2.
+fn only_vrml_models_left_out(out: &crate::run::CliOutput) -> usize {
+    if out.exit_code != Some(2) {
+        return 0;
+    }
+    let lines = || out.stdout.lines().chain(out.stderr.lines());
+    if lines().any(|l| !l.contains(VRML_REFUSED) && l.to_ascii_lowercase().contains("error")) {
+        return 0;
+    }
+    lines().filter(|l| l.contains(VRML_REFUSED)).count()
 }
 
 /// Board exchange and test formats (Phase 15.8).
@@ -437,5 +466,22 @@ mod tests {
         let layers = fab_layers(&["F.Cu".into(), "In1.Cu".into(), "B.Cu".into()]);
         assert_eq!(&layers[..3], ["F.Cu", "In1.Cu", "B.Cu"]);
         assert_eq!(layers.last().map(String::as_str), Some("Edge.Cuts"));
+    }
+
+    #[test]
+    fn a_step_export_without_vrml_models_is_a_warning() {
+        let out = |exit_code, stderr: &str| crate::run::CliOutput {
+            exit_code: Some(exit_code),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        };
+        let twice = format!("{VRML_REFUSED}.\n{VRML_REFUSED}.\n");
+        assert_eq!(only_vrml_models_left_out(&out(2, &twice)), 2);
+        assert_eq!(only_vrml_models_left_out(&out(1, &twice)), 0);
+        assert_eq!(only_vrml_models_left_out(&out(2, "Error: no outline")), 0);
+        assert_eq!(
+            only_vrml_models_left_out(&out(2, &format!("{twice}Error: no outline"))),
+            0
+        );
     }
 }

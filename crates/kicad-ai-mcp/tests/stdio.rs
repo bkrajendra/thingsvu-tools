@@ -325,7 +325,9 @@ async fn live_headless_session_round_trip() {
     assert_eq!(opened["ok"], true, "{opened}");
     let result = &opened["result"];
     assert_eq!(result["connected"], true);
-    assert!(result["kicad_version"].as_str().unwrap().starts_with("10.99"));
+    // 10.99 is the nightly of 11.
+    let version = result["kicad_version"].as_str().unwrap();
+    assert!(version.starts_with("10.99") || version.starts_with("11."), "{version}");
     assert_eq!(result["capabilities"]["sch.place_symbol"]["available"], true);
     assert_eq!(result["capabilities"]["sch.erc"]["backend"], "kicad_cli");
     assert_eq!(opened["provenance"][0]["origin"], "kicad_ipc");
@@ -533,7 +535,12 @@ async fn live_demo_circuit_end_to_end() {
 
     // The saved file, checked independently with kicad-cli.
     let installs = kicad_cli_runner::discover(&[]).await;
-    let cli = installs.iter().find(|i| i.version.series() >= 11).unwrap();
+    // The newest: an older one cannot read what the session's KiCad saved.
+    let cli = installs
+        .iter()
+        .filter(|i| i.version.series() >= 11)
+        .max_by_key(|i| (i.version.major, i.version.minor, i.version.patch))
+        .unwrap();
     let netlist =
         kicad_cli_runner::netlist::export_netlist(cli, &schematic, &dir.join("check.net"), Duration::from_secs(120))
             .await

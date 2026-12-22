@@ -19,7 +19,7 @@ use kicad_domain::{
 };
 use kicad_sexpr::{
     add_plan, describe, empty_schematic, DocError, Document, Node, PlacedSymbol, SymbolLibrary, MAX_VERSION,
-    MIN_VERSION,
+    MIN_VERSION, NEW_FILE_VERSION,
 };
 use tokio::sync::Mutex;
 
@@ -30,22 +30,28 @@ use crate::session::{
     check_target_with, design_counts, lock_file, new_session_id, OpenTarget, Provider, SessionConfig, SessionStatus,
 };
 
-/// The newest schematic format a `kicad-cli` of this series reads and writes.
-fn format_of(series: u32) -> u32 {
-    if series >= 11 {
+/// The newest schematic format a `kicad-cli` is known to read and write.
+fn format_of(version: &kicad_cli_runner::KicadVersion) -> u32 {
+    if version.major >= 11 {
         MAX_VERSION
+    } else if version.series() >= 11 {
+        // A 10.99 nightly.
+        NEW_FILE_VERSION
     } else {
         MIN_VERSION
     }
 }
 
 /// The oldest install that can read a file of `format`: a file stays readable by every KiCad
-/// that can read the one that edits it.
+/// that can read the one that edits it. A file newer than every nightly here is known to read goes to
+/// the newest KiCad 11 series install, which says so when it cannot load it.
 fn pick_cli(installs: &[KicadInstall], format: Option<u32>) -> Option<&KicadInstall> {
+    let key = |i: &&KicadInstall| (i.version.major, i.version.minor, i.version.patch);
     installs
         .iter()
-        .filter(|i| i.version.series() >= 10 && format_of(i.version.series()) >= format.unwrap_or(0))
-        .min_by_key(|i| (i.version.series(), i.version.minor, i.version.patch))
+        .filter(|i| i.version.series() >= 10 && format_of(&i.version) >= format.unwrap_or(0))
+        .min_by_key(key)
+        .or_else(|| installs.iter().filter(|i| i.version.series() >= 11).max_by_key(key))
 }
 
 fn doc_error(e: DocError) -> ToolError {
@@ -241,7 +247,7 @@ impl FileSession {
         }
         if matches!(target, OpenTarget::New(_)) {
             let text = empty_schematic(
-                format_of(cli.version.series()),
+                format_of(&cli.version).min(NEW_FILE_VERSION),
                 &format!("{}.{}", cli.version.major, cli.version.minor),
             );
             std::fs::write(&path, text).map_err(|e| io_error("create", &path, e))?;
