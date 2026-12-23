@@ -12,7 +12,7 @@ use crate::board::{Board, BoardPad};
 use crate::board_detail::BoardDetail;
 use crate::geometry::{Nm, Point, Rect};
 use crate::zone_edit::Pour;
-use crate::zones::{contains, net_copper, piece_reaches_pad, PadConnection, ZoneFill};
+use crate::zones::{contains, net_copper, PadConnection, ZoneFill};
 
 const ARC_STEP_RAD: f64 = std::f64::consts::PI / 18.0;
 
@@ -120,6 +120,13 @@ fn crossings(contour: &[Point], ring: &[Point], near: Rect) -> usize {
     found.len()
 }
 
+/// Do two outlines share copper?
+fn touches(a: &[Point], b: &[Point]) -> bool {
+    a.iter().any(|p| contains(b, *p))
+        || b.iter().any(|p| contains(a, *p))
+        || Rect::from_points(b.iter().copied()).is_some_and(|near| crossings(a, b, near) > 0)
+}
+
 /// How a pour meets a pad: the pad's own setting, else its footprint's, else the pour's. Returns the
 /// thermal gap when it is by spokes.
 fn thermal_gap(pour: &Pour, pad: &BoardPad, own: &crate::board_detail::PadDetail, footprint: &str) -> Option<Nm> {
@@ -151,7 +158,15 @@ pub fn count_spokes(
         let Some(pour) = pours.iter().find(|p| p.id == fill.id) else {
             continue;
         };
-        let (net_pads, points) = net_copper(board, &fill.net, &fill.layer);
+        let (_, points) = net_copper(board, &fill.net, &fill.layer);
+        // By their outlines: the corner of a round pad's box can lie in copper that misses the pad.
+        let net_pads: Vec<(&BoardPad, &[Point])> = board
+            .footprints
+            .iter()
+            .flat_map(|f| &f.pads)
+            .filter(|p| p.net == fill.net)
+            .filter_map(|p| Some((p, p.outlines.get(&fill.layer)?.as_slice())))
+            .collect();
         for f in &board.footprints {
             let Some(d) = detail.footprint(&f.reference) else {
                 continue;
@@ -179,9 +194,10 @@ pub fn count_spokes(
                         continue;
                     }
                     // Copper that reaches only this pad connects it to nothing.
-                    let me = pad.copper();
                     let alone = !points.iter().any(|p| contains(piece, *p) && !contains(&ring, *p))
-                        && !net_pads.iter().any(|r| Some(*r) != me && piece_reaches_pad(piece, *r));
+                        && !net_pads
+                            .iter()
+                            .any(|(other, shape)| !std::ptr::eq(*other, pad) && touches(piece, shape));
                     if alone {
                         to_islands += crossed / 2;
                     } else {
@@ -418,6 +434,17 @@ mod tests {
         let outline = b.0.footprints[0].pads[0].outlines["F.Cu"].clone();
         b.0.footprints[0].pads[0].outlines.insert("B.Cu".into(), outline);
         assert_eq!(of_r1(&b, pour(PadConnection::Thermal), one(), 2), Some(2));
+    }
+
+    #[test]
+    fn copper_at_the_corner_of_a_round_pads_box_does_not_touch_it() {
+        let round: Vec<_> = (0..36)
+            .map(|i| f64::from(i) * std::f64::consts::PI / 18.0)
+            .map(|t| p(t.cos(), t.sin()))
+            .collect();
+        assert!(!touches(&rect(0.9, 0.9, 3.0, 3.0), &round));
+        assert!(touches(&rect(0.5, 0.5, 3.0, 3.0), &round));
+        assert!(touches(&rect(-0.1, -3.0, 0.1, 3.0), &round));
     }
 
     #[test]

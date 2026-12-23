@@ -10077,7 +10077,7 @@ async fn live_dense_board_pours_models_names_and_layers() {
     println!(
         "P26 clearance {clearance}: verified {}, rolled back {}, DRC before {} after {}, too few {}",
         applied["result"]["verified"],
-        applied["result"]["rolled_back"],
+        applied["result"]["rollback"]["rolled_back"],
         applied["result"]["drc"]["by_type_before"],
         applied["result"]["drc"]["by_type_after"],
         applied["result"]["thermal_spokes"]["too_few"]
@@ -10102,7 +10102,7 @@ async fn live_dense_board_pours_models_names_and_layers() {
             }
         }
     }
-    if applied["result"]["rolled_back"] == true {
+    if applied["result"]["rollback"]["rolled_back"] == true {
         let after = mcp.call("pcb_zone_edit_plan", session.clone()).await;
         same_pours(&pours, &after);
         let plan = mcp
