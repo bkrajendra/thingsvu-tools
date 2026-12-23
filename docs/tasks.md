@@ -778,3 +778,18 @@ Exit criteria: on a copy of the multi-sheet board, a saved file needs no refill 
 - [x] **26.7 New boards** (P8): `create: true` on `pcb_open` (headless).
 - [x] **26.8 A starved pad after autorouting**: the router's nearest new track beside the pad is taken out like any other run that breaks a rule, so one pad with too few spokes no longer rolls the whole session back. Seen on the ThingsVU Node board, always at one pad: 3 of 3 runs on v0.20.0 and 4 of 4 on this phase before the fix.
   - **Review:** 3 of 3 runs since then verified with no DRC errors, each with one run (18 items) taken out. Its connection is listed in `runs_taken_out`, not in the plan's `unrouted_connections`, which is made before the apply.
+
+### Phase 27: Schematic drawing without scripts (v0.22.0)
+
+Exit criteria: tidied copies of three sheets of the multi-sheet board have no doubled power symbols or labels, their nets are unchanged, and the drawing is on its page or the page it needs is named; a sheet is wired by coordinates with a tool; a sub-sheet is changed from the root session; part numbers for the whole board go in as one plan; an imported regulator passes ERC; the board's main steps need no file edited by hand.
+
+- [x] **27.1 Tidy** (B8): nothing is drawn twice, and the drawing stays on its page (`TIDY_OFF_PAGE`, `TIDY_PAGE_TOO_SMALL`).
+  - **Review:** On the RS485, RTC, and expansion sheets of the ThingsVU Node board a second tidy changes nothing. Live runs found what the unit tests had not: labels joining a net KiCad named itself were dropped although no wire joined it; `#PWR` references repeat from sheet to sheet, so nets must not be looked up by them; and on a connector a ground symbol bent down onto the next pin's name. Such a symbol now stays in its row, with its name level. A sheet of small parts still comes out spread, with many labels: for those `sch_arrange_plan` and `sch_wire_plan` give the better drawing.
+- [x] **27.2 Wires** (S1): `sch_wire_plan` (`kicad_domain::wiring`), by pin or place, with power symbols and dots.
+  - **Review:** All wires of the three sheets were removed and drawn again from their coordinates: the nets are the same. Two places in line give a straight wire, also over a label that waits there.
+- [x] **27.3 One session for all sheets** (S2): `sheet` on the drawing, tidying, page, and render tools.
+- [x] **27.4 Fields on every sheet** (S3): one `sch_set_fields_plan`, all sheets or none.
+- [x] **27.5 Line styles** (S4): dashed, dotted, and coloured boxes and lines.
+- [x] **27.6 Moving a drawing** (S5): `sch_shift_plan`, by an offset or to the page's middle.
+- [x] **27.7 Pin types on import** (S6): `pin_types` on `lib_import_plan`.
+- [x] **27.8 Guidance**: a job-to-tool table in the skill; results name the next tool (`next`).

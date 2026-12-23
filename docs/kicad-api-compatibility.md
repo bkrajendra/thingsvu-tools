@@ -301,3 +301,14 @@ Observed on Windows, headless, on copies.
 - `min_resolved_spokes` is read and set with the board's design rules and saved in `.kicad_pro`.
 - 3D model offsets are millimetres, turns are degrees, and scales are factors, though the API's field names end in `_nm`.
 - The type of a copper layer (`signal`, `power`, …) is not in the API. Changed in the saved file and read with `RevertDocument`, it stays through the next save, and nothing else in the file changes.
+
+## KiCad 11.0.0 (Phase 27, 23 Dec 2026)
+
+Observed on Windows and on Linux (the `11.0.0-rc1` image), headless, on copies.
+
+- `GetItemsFromLibrary` refuses an empty list, and answers `none of the requested items were found` when no asked symbol is in the configured libraries. A new KiCad profile without a symbol library table has none.
+- Items on a sub-sheet are read and changed with the sheet's path in the document of the request; the page of a sub-sheet too.
+- `#PWR` references are unique only on their sheet in files drawn with tools, so a pin of the netlist cannot be matched to a power symbol by its reference alone.
+- A net KiCad named itself (`Net-(JP4-A)`) takes the sheet's path (`/RTC/Net-(JP4-A)`) once a label with that name is on it. The pins stay the same; the board takes the new name with the next update.
+- The angle of a field is stored relative to its symbol, over the API as in the file: 90 on a symbol turned by 90 or 270 degrees reads level.
+- A board saved by 11.0.0 (format 20261217) does not open in `11.0.0-rc1`.

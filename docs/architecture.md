@@ -201,6 +201,8 @@ flowchart LR
 
 Moving parts and drawing the connections are separate steps, so an assistant can place everything where it belongs and wire once. `sch_arrange_plan` changes only the named parts (wires stay and break); the server remembers the nets KiCad reported just before the first such change; `sch_reconnect_plan` then removes the old wiring and draws it again around the parts where they are, with a router that never crosses a part or touches another net (and falls back to labels). The same router draws the wires when `sch_tidy_plan` is given layout hints.
 
+**Sheets and single wires (Phase 27).** The schematic tools take a `sheet`. The server then plans on a view of that sheet: its design, the nets under their names on it, and the references used elsewhere; the expected nets are turned back into the names of the whole project before the plan is applied and read back. `sch_wire_plan` (`kicad_domain::wiring`) draws only the wires asked for. It works out which connected pieces of the drawing each wire would join, refuses to join two named nets unless both are named in `join`, and expects exactly the nets that follow.
+
 ```mermaid
 flowchart LR
     DESCRIBE["sch_describe_layout<br/>positions, bodies, pins, nets"] --> ARRANGE["sch_arrange_plan<br/>move, turn, mirror, delete<br/>(wires stay and break)"]
