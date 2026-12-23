@@ -759,3 +759,20 @@ Exit criteria: on a copy of the multi-sheet board, an autoroute cut short by its
   - **Review:** On boards with more than two copper layers a route with free choice of layer could take the last inner layer, since KiCad lists `F.Cu`, `B.Cu`, then the inner ones. The outer layers are taken by name now.
 - [x] **25.4 Exact pad outlines** (R5): `BoardSession::read_pad_outlines` (`GetPadShapeAsPolygon`, one request per copper layer) for route, stitch, pair, and length plans. When KiCad gives none the boxes are used and the plan says so (`pad_shapes`).
 - [x] **25.5 Every net in one call** (R7): `pcb_list_tracks` with `nets` or `summary_only`: length, vias, layers, and loose ends per net (`kicad_domain::net_tracks`).
+
+### Phase 26: Pours, silkscreen, and layers (v0.21.0)
+
+Exit criteria: on a copy of the multi-sheet board, a saved file needs no refill for DRC; a new clearance leaves a pour's other settings; the spoke count agrees with DRC; no reference text on a pad and at most 8 that do not fit; inner layers change type with nothing else in the file; an empty folder gets a board and a project.
+
+- [x] **26.1 Refill on save** (P1): `refill_zones` on `pcb_save`.
+  - **Review:** On the ThingsVU Node board, DRC counts with and without a refill are the same after such a save.
+- [x] **26.2 Changing a pour** (P2): `pcb_zone_edit_plan` (`kicad_domain::zone_edit`). The zone goes back to KiCad as it came, with only what differs changed; every other setting, id, and pour is compared on reading back.
+  - **Review:** 0.05 mm more clearance on the outer ground pour starved four pads, so the apply put the pour back as it was. Kept with `keep_if_unverified`, only the clearance differed.
+- [x] **26.3 Thermal spokes** (P3): the board's fewest spokes per pad in `pcb_rules_plan`, `spoke_angle_deg` per pad, and the count per pad in `pcb_connectivity` (`spokes: true`) and after every refill (`kicad_domain::spokes`).
+  - **Review:** KiCad has no spoke angle on a pour, so it is offered per pad. With four spokes asked of every pad, the count and DRC name the same 55 pads and layers, with the same numbers. That took KiCad's own counting: tracks on a through-hole pad's other layers count, a track that ends on the edge of the fill counts, and a piece is isolated by the pads' outlines, not their boxes. Custom rules that allow a pad fewer spokes are not taken into the count.
+- [x] **26.4 3D models** (P4): `models` in `pcb_footprint_edit_plan`: add, remove, or change file, offset, turn, scale, opacity. A file that is not there is a warning.
+- [x] **26.5 Reference names** (P6): places slide along the part's sides; `turn`, `min_height_mm`, `hide_unplaced`. A name never lands past a neighbour.
+  - **Review:** On the ThingsVU Node board all references found a place at their full height (126 moved, 9 turned, none on a pad). The 7 findings left are board text, which the tool does not move.
+- [x] **26.6 Layer types** (P7): `layer_types` in `pcb_rules_plan`, written into the saved file and reloaded; refused in the editor and over unsaved changes.
+  - **Review:** Two layers changed gave two changed lines in the file, and changing them back gave the same file.
+- [x] **26.7 New boards** (P8): `create: true` on `pcb_open` (headless).
