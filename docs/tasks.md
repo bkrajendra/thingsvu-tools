@@ -793,3 +793,5 @@ Exit criteria: tidied copies of three sheets of the multi-sheet board have no do
 - [x] **27.6 Moving a drawing** (S5): `sch_shift_plan`, by an offset or to the page's middle.
 - [x] **27.7 Pin types on import** (S6): `pin_types` on `lib_import_plan`.
 - [x] **27.8 Guidance**: a job-to-tool table in the skill; results name the next tool (`next`).
+- [x] **27.9 Final check**: `live_board_steps_need_no_file_edits` adds a sheet with a circuit to a copy of the ThingsVU Node project and takes it to fabrication files with tools only.
+  - **Review:** Passes on Windows: ERC and DRC without errors, one connection left open by the test. The first run stopped at the board update, because KiCad was still loading footprint libraries and gave no reply in 30 s; the import now has 180 s. File sessions use the oldest KiCad that reads the project, so on that PC they ran with 10.99; the same sheets were tested by file with `11.0.0-rc1` on Linux.
