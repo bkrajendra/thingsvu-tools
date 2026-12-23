@@ -10822,3 +10822,154 @@ async fn live_imported_regulator_passes_erc() {
         .await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 27's last check: the main steps of a board on a copy, with tools only and no file edited
+/// by hand: a new sheet, a circuit on it, moved and wired again, a box, a page, part numbers, ERC,
+/// the board brought up to date, parts placed and routed, DRC, and the fabrication files. Set
+/// THINGSVU_LIVE_SCHEMATIC to the root `.kicad_sch` of a project with a board.
+#[tokio::test]
+async fn live_board_steps_need_no_file_edits() {
+    let source = std::env::var_os("THINGSVU_LIVE_SCHEMATIC").map(std::path::PathBuf::from);
+    let (Ok("1"), Some(source)) = (std::env::var("KICAD_LIVE").as_deref(), source) else {
+        eprintln!("skipped: set KICAD_LIVE=1 and THINGSVU_LIVE_SCHEMATIC");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("thingsvu-p27-steps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_folder(source.parent().unwrap(), &dir);
+    let root = dir.join(source.file_name().unwrap());
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call("session_open", json!({ "schematic_path": root, "provider": "file" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let sheet = "/P27 Test/";
+    let pin = |c: &str, n: u8| json!({ "component_id": c, "pin_number": n.to_string() });
+    let port = json!({ "kind": "global", "shape": "input" });
+    let part = |id: &str, lib: &str, value: &str, reference: &str, footprint: &str| {
+        json!({ "id": id, "library_id": lib, "value": value, "reference_preference": reference,
+            "footprint": footprint })
+    };
+    let r0805 = "Resistor_SMD:R_0805_2012Metric";
+    let steps = [
+        (
+            "sch_sheet_plan",
+            json!({ "add": [{ "name": "P27 Test", "x_mm": 200, "y_mm": 120, "width_mm": 40, "height_mm": 20 }] }),
+        ),
+        (
+            "sch_plan_changes",
+            json!({ "sheet": sheet, "circuit": { "schema_version": 1, "name": "led",
+                "components": [
+                    part("r1", "Device:R", "1k", "R90", r0805),
+                    part("d1", "Device:LED", "red", "D90", "LED_SMD:LED_0805_2012Metric"),
+                    part("r2", "Device:R", "10k", "R91", r0805),
+                ],
+                "nets": [
+                    { "name": "P27_A", "pins": [pin("r1", 1)], "port": port },
+                    { "name": "LED_A", "pins": [pin("r1", 2), pin("d1", 2)] },
+                    { "name": "GND", "pins": [pin("d1", 1), pin("r2", 2)] },
+                    { "name": "P27_B", "pins": [pin("r2", 1)], "port": port },
+                ] } }),
+        ),
+        (
+            "sch_arrange_plan",
+            json!({ "sheet": sheet, "edits": [{ "reference": "R91", "dx_mm": 25.4, "dy_mm": 0 }] }),
+        ),
+        ("sch_reconnect_plan", json!({ "sheet": sheet })),
+        (
+            "sch_wire_plan",
+            json!({ "sheet": sheet, "join": ["P27_A", "P27_B"], "wires": [
+                { "from": { "pin": "R90.1" }, "to": { "pin": "R91.1" } }] }),
+        ),
+        (
+            "sch_page_plan",
+            json!({ "sheet": sheet, "size": "A4", "title": "Test sheet" }),
+        ),
+        ("sch_shift_plan", json!({ "sheet": sheet, "centre": true })),
+        (
+            "sch_set_fields_plan",
+            json!({ "edits": [
+                { "reference": "R90", "fields": { "LCSC": "C17513" } },
+                { "reference": "R91", "fields": { "LCSC": "C17414" } },
+                { "reference": "D90", "fields": { "LCSC": "C84256" } },
+                { "reference": "C1", "fields": { "P27": "yes" } },
+            ] }),
+        ),
+    ];
+    for (n, (tool, mut args)) in steps.into_iter().enumerate() {
+        args["session_id"] = id.clone();
+        let plan = mcp.call(tool, args).await;
+        assert_eq!(plan["result"]["can_apply"], true, "{tool}: {plan}");
+        let r = apply_sch_plan(&mut mcp, &id, &plan, &format!("p27-steps-{n}-{}", std::process::id())).await;
+        assert_eq!(r["result"]["verified"], true, "{tool}: {r}");
+        println!("P27 steps {tool} ok");
+    }
+    let erc = mcp.call("sch_run_erc", json!({ "session_id": id })).await;
+    println!("P27 steps ERC errors {}", erc["result"]["errors"]);
+    assert_eq!(erc["result"]["errors"], 0, "{erc}");
+
+    let opened = mcp
+        .call(
+            "pcb_open",
+            json!({ "pcb_path": root.with_extension("kicad_pcb"), "provider": "headless" }),
+        )
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let board = opened["result"]["session_id"].clone();
+    let steps = [
+        ("pcb_update_from_schematic_plan", json!({})),
+        (
+            "pcb_place_plan",
+            json!({ "only": ["R90", "D90", "R91"], "place": [
+                { "reference": "R90", "x_mm": 205, "y_mm": 120 },
+                { "reference": "D90", "x_mm": 205, "y_mm": 125 },
+                { "reference": "R91", "x_mm": 205, "y_mm": 130 },
+            ] }),
+        ),
+        (
+            "pcb_route_plan",
+            json!({ "routes": [{ "points": [{ "pad": "R90.2" }, { "pad": "D90.2" }] }] }),
+        ),
+    ];
+    for (n, (tool, mut args)) in steps.into_iter().enumerate() {
+        args["session_id"] = board.clone();
+        let plan = mcp.call(tool, args).await;
+        assert_eq!(plan["result"]["can_apply"], true, "{tool}: {plan}");
+        let r = mcp
+            .call(
+                "pcb_apply_plan",
+                json!({ "session_id": board, "plan_id": plan["result"]["plan_id"], "confirm": true,
+                    "idempotency_key": format!("p27-board-{n}-{}", std::process::id()) }),
+            )
+            .await;
+        assert_eq!(r["result"]["verified"], true, "{tool}: {r}");
+        println!("P27 steps {tool} ok");
+    }
+    let saved = mcp
+        .call("pcb_save", json!({ "session_id": board, "refill_zones": true }))
+        .await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    let drc = mcp
+        .call(
+            "pcb_run_drc",
+            json!({ "session_id": board, "summary_only": true, "schematic_parity": true }),
+        )
+        .await;
+    assert_eq!(drc["ok"], true, "{drc}");
+    println!("P27 steps DRC {}", drc["result"]);
+    // The new parts stand outside the board on purpose, so the package has problems to accept.
+    let fab = mcp
+        .call(
+            "pcb_fab_package",
+            json!({ "session_id": board, "output_dir": dir.join("fab-p27"), "accept_problems": true,
+                "acceptance_note": "test copy" }),
+        )
+        .await;
+    println!(
+        "P27 steps fab {}",
+        fab.to_string().chars().take(1500).collect::<String>()
+    );
+    assert_eq!(fab["ok"], true, "{fab}");
+    println!("P27 steps copy kept at {}", dir.display());
+}
