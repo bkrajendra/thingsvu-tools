@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use kicad_cli_runner::KicadInstall;
@@ -157,8 +158,7 @@ impl SheetView {
 
 struct State {
     options: Options,
-    /// Filled by the first detection that finds an install (see [`found_or_retry`]).
-    installs: OnceCell<Vec<KicadInstall>>,
+    installs: Installs,
     sessions: Mutex<BTreeMap<String, Arc<AnySession>>>,
     plans: Mutex<PlanStore>,
     /// The nets a session's circuit is meant to have, kept from just before its first arrange
@@ -1307,24 +1307,39 @@ fn from_cli(session: &AnySession) -> Vec<Provenance> {
     prov
 }
 
-/// The installs in `cell`, detecting them first if it is empty. Finding none is not remembered:
-/// kicad-cli may only have been held up (macOS asking for access to a folder), or KiCad may be
-/// installed while the server runs, so the next call looks again.
-async fn found_or_retry<F, Fut>(cell: &OnceCell<Vec<KicadInstall>>, detect: F) -> &[KicadInstall]
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Vec<KicadInstall>>,
-{
-    cell.get_or_try_init(|| async {
-        let found = detect().await;
-        if found.is_empty() {
-            Err(())
-        } else {
-            Ok(found)
-        }
-    })
-    .await
-    .map_or(&[], Vec::as_slice)
+/// The KiCad installs, detected when first needed and kept once there are any.
+#[derive(Default)]
+struct Installs {
+    found: OnceCell<Vec<KicadInstall>>,
+    /// How many detections found nothing.
+    empty_runs: AtomicU64,
+}
+
+impl Installs {
+    /// Finding none is not remembered: kicad-cli may only have been held up (macOS asking for
+    /// access to a folder), or KiCad may be installed while the server runs, so the next call looks
+    /// again. Calls that waited for a detection share its result, also when it found nothing.
+    async fn get<F, Fut>(&self, detect: F) -> &[KicadInstall]
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<KicadInstall>>,
+    {
+        let before = self.empty_runs.load(Ordering::Acquire);
+        self.found
+            .get_or_try_init(|| async {
+                if self.empty_runs.load(Ordering::Acquire) != before {
+                    return Err(());
+                }
+                let found = detect().await;
+                if found.is_empty() {
+                    self.empty_runs.fetch_add(1, Ordering::Release);
+                    return Err(());
+                }
+                Ok(found)
+            })
+            .await
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 impl KicadAiServer {
@@ -1332,7 +1347,7 @@ impl KicadAiServer {
         Self {
             state: Arc::new(State {
                 options,
-                installs: OnceCell::new(),
+                installs: Installs::default(),
                 sessions: Mutex::new(BTreeMap::new()),
                 plans: Mutex::new(PlanStore::default()),
                 intended: Mutex::new(BTreeMap::new()),
@@ -1358,12 +1373,14 @@ impl KicadAiServer {
     }
 
     async fn installs(&self) -> &[KicadInstall] {
-        found_or_retry(&self.state.installs, || async {
-            let found = kicad_cli_runner::discover(&self.state.options.configured_cli).await;
-            tracing::info!(count = found.len(), "KiCad installs discovered");
-            found
-        })
-        .await
+        self.state
+            .installs
+            .get(|| async {
+                let found = kicad_cli_runner::discover(&self.state.options.configured_cli).await;
+                tracing::info!(count = found.len(), "KiCad installs discovered");
+                found
+            })
+            .await
     }
 
     async fn session(&self, id: &str) -> Result<Arc<AnySession>, ToolError> {
@@ -4602,19 +4619,37 @@ fn bom_settings(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn detection_is_retried_until_an_install_is_found() {
-        let install = KicadInstall {
+    fn install() -> KicadInstall {
+        KicadInstall {
             cli: PathBuf::from("kicad-cli"),
             version: kicad_cli_runner::KicadVersion::parse("Version: 11.0.0, release build").unwrap(),
             source: kicad_cli_runner::InstallSource::Path,
-        };
-        let cell = OnceCell::new();
-        assert!(found_or_retry(&cell, || async { vec![] }).await.is_empty());
-        let found = found_or_retry(&cell, || async { vec![install.clone()] }).await;
-        assert_eq!(found, std::slice::from_ref(&install));
+        }
+    }
+
+    #[tokio::test]
+    async fn detection_is_retried_until_an_install_is_found() {
+        let installs = Installs::default();
+        assert!(installs.get(|| async { vec![] }).await.is_empty());
+        assert_eq!(installs.get(|| async { vec![install()] }).await, [install()]);
         // Once found, installs are kept and detection does not run again.
-        let kept = found_or_retry(&cell, || async { panic!("detected again") }).await;
-        assert_eq!(kept, std::slice::from_ref(&install));
+        let kept = installs.get(|| async { panic!("detected again") }).await;
+        assert_eq!(kept, [install()]);
+    }
+
+    #[tokio::test]
+    async fn calls_that_wait_for_a_detection_share_an_empty_result() {
+        let installs = Installs::default();
+        let slow_and_empty = || async {
+            tokio::task::yield_now().await;
+            vec![]
+        };
+        let (first, waiting) = tokio::join!(
+            installs.get(slow_and_empty),
+            installs.get(|| async { panic!("a waiting call detected again") }),
+        );
+        assert!(first.is_empty() && waiting.is_empty());
+        // A later call looks again.
+        assert_eq!(installs.get(|| async { vec![install()] }).await, [install()]);
     }
 }

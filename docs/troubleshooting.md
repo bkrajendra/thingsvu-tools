@@ -4,7 +4,7 @@
 |---|---|
 | No **KiCad AI: connect** button | Restart KiCad after installing. The plugin must be in `<KiCad user folder>/<version>/plugins/com.thingsvu.kicad-ai`: `Documents\KiCad` on Windows (your Documents folder may be redirected, e.g. to OneDrive; the installer handles that), `~/Documents/KiCad` on macOS, `~/.local/share/kicad` on Linux. It needs KiCad 11 or the 10.99 nightly, and the button appears in the Schematic Editor. If KiCad has not run yet, start it once and run the installer again |
 | `session_status` shows no editors | Enable the KiCad API in Preferences → Plugins, restart KiCad, then press the button again |
-| No KiCad install is found on macOS | macOS may be asking whether the assistant's app may open your Documents folder, and `kicad-cli` waits for the answer. Allow it, then ask again: KiCad is looked for on every call until it is found, without a restart |
+| No KiCad install is found on macOS | macOS may be asking whether the assistant's app may open your Documents folder, and `kicad-cli` waits for the answer. Allow it, then ask for `session_status` without a session, or repeat what failed: calls that need KiCad look for it again until it is found, without a restart |
 | `DOCUMENT_OPEN_ELSEWHERE` | The file is open in a KiCad editor. Use the `gui` provider for that editor, or close it before using `file` or `headless` |
 | `STALE_PLAN` | The schematic changed after the plan was made. Ask for a new plan |
 | `FEATURE_UNAVAILABLE` for rendering | KiCad 10's `kicad-cli` cannot export PNG. Install KiCad 11 (or the 10.99 nightly) next to it |
