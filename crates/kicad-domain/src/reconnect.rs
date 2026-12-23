@@ -154,8 +154,13 @@ pub fn route(
             })
             .collect(),
     };
-    for pin in &pins {
-        router.drawing.end(pin.at);
+    // Pins stacked on one point are one connection in the drawing.
+    for (x, y) in pins
+        .iter()
+        .map(|p| (p.at.x.0, p.at.y.0))
+        .collect::<BTreeSet<(i64, i64)>>()
+    {
+        router.drawing.end(Point::new(Nm(x), Nm(y)));
     }
 
     let mut findings = Vec::new();

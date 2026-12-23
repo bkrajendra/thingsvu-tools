@@ -675,6 +675,17 @@ pub enum AlignArg {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineStyleArg {
+    Default,
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    DashDotDot,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DrawItemArgs {
@@ -686,6 +697,13 @@ pub enum DrawItemArgs {
         height_mm: f64,
         #[serde(default)]
         stroke_mm: Option<f64>,
+        /// default, solid, dash, dot, dash_dot, or dash_dot_dot.
+        #[serde(default)]
+        style: Option<LineStyleArg>,
+        /// `#RRGGBB`, `#RRGGBBAA`, or black, red, green, blue, orange, yellow, purple, gray, white.
+        /// Default: the theme's colour.
+        #[serde(default)]
+        color: Option<String>,
         #[serde(default)]
         filled: bool,
     },
@@ -695,6 +713,13 @@ pub enum DrawItemArgs {
         radius_mm: f64,
         #[serde(default)]
         stroke_mm: Option<f64>,
+        /// default, solid, dash, dot, dash_dot, or dash_dot_dot.
+        #[serde(default)]
+        style: Option<LineStyleArg>,
+        /// `#RRGGBB`, `#RRGGBBAA`, or black, red, green, blue, orange, yellow, purple, gray, white.
+        /// Default: the theme's colour.
+        #[serde(default)]
+        color: Option<String>,
         #[serde(default)]
         filled: bool,
     },
@@ -705,6 +730,13 @@ pub enum DrawItemArgs {
         y2_mm: f64,
         #[serde(default)]
         stroke_mm: Option<f64>,
+        /// default, solid, dash, dot, dash_dot, or dash_dot_dot.
+        #[serde(default)]
+        style: Option<LineStyleArg>,
+        /// `#RRGGBB`, `#RRGGBBAA`, or black, red, green, blue, orange, yellow, purple, gray, white.
+        /// Default: the theme's colour.
+        #[serde(default)]
+        color: Option<String>,
     },
     /// A text note anchored at its left end (or as `align` says), sitting on its baseline.
     Text {
@@ -728,6 +760,13 @@ pub enum DrawItemArgs {
         title: Option<String>,
         #[serde(default)]
         stroke_mm: Option<f64>,
+        /// default, solid, dash, dot, dash_dot, or dash_dot_dot.
+        #[serde(default)]
+        style: Option<LineStyleArg>,
+        /// `#RRGGBB`, `#RRGGBBAA`, or black, red, green, blue, orange, yellow, purple, gray, white.
+        /// Default: the theme's colour.
+        #[serde(default)]
+        color: Option<String>,
     },
 }
 
@@ -3781,13 +3820,39 @@ fn draw_items(args: &DrawArgs) -> Result<Vec<kicad_domain::DrawItem>, ToolError>
     let nm = |mm: f64| {
         kicad_domain::Nm::from_mm(mm).map_err(|e| ToolError::new(ErrorCode::InvalidArgument, format!("{mm} mm: {e}")))
     };
-    let stroke = |s: Option<f64>| match s {
-        Some(v) if v >= 0.0 => nm(v),
-        Some(v) => Err(ToolError::new(
-            ErrorCode::InvalidArgument,
-            format!("stroke_mm {v} is negative"),
-        )),
-        None => Ok(kicad_domain::edits::DEFAULT_STROKE),
+    let stroke = |width: Option<f64>, style: Option<LineStyleArg>, color: &Option<String>| {
+        use kicad_domain::schematic::{LineStyle, Rgba, Stroke};
+        Ok::<_, ToolError>(Stroke {
+            width: match width {
+                Some(v) if v >= 0.0 => nm(v)?,
+                Some(v) => {
+                    return Err(ToolError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("stroke_mm {v} is negative"),
+                    ))
+                }
+                None => kicad_domain::edits::DEFAULT_STROKE,
+            },
+            style: match style {
+                None | Some(LineStyleArg::Default) => LineStyle::Default,
+                Some(LineStyleArg::Solid) => LineStyle::Solid,
+                Some(LineStyleArg::Dash) => LineStyle::Dash,
+                Some(LineStyleArg::Dot) => LineStyle::Dot,
+                Some(LineStyleArg::DashDot) => LineStyle::DashDot,
+                Some(LineStyleArg::DashDotDot) => LineStyle::DashDotDot,
+            },
+            color: color
+                .as_deref()
+                .map(|c| {
+                    Rgba::parse(c).ok_or_else(|| {
+                        ToolError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("'{c}' is not a colour; write #RRGGBB or a common name such as red"),
+                        )
+                    })
+                })
+                .transpose()?,
+        })
     };
     args.items
         .iter()
@@ -3799,11 +3864,13 @@ fn draw_items(args: &DrawArgs) -> Result<Vec<kicad_domain::DrawItem>, ToolError>
                     width_mm,
                     height_mm,
                     stroke_mm,
+                    style,
+                    color,
                     filled,
                 } => kicad_domain::DrawItem::Rectangle {
                     min: mm_point(*x_mm, *y_mm)?,
                     max: mm_point(x_mm + width_mm, y_mm + height_mm)?,
-                    stroke: stroke(*stroke_mm)?,
+                    stroke: stroke(*stroke_mm, *style, color)?,
                     filled: *filled,
                 },
                 DrawItemArgs::Circle {
@@ -3811,11 +3878,13 @@ fn draw_items(args: &DrawArgs) -> Result<Vec<kicad_domain::DrawItem>, ToolError>
                     y_mm,
                     radius_mm,
                     stroke_mm,
+                    style,
+                    color,
                     filled,
                 } => kicad_domain::DrawItem::Circle {
                     center: mm_point(*x_mm, *y_mm)?,
                     radius: nm(*radius_mm)?,
-                    stroke: stroke(*stroke_mm)?,
+                    stroke: stroke(*stroke_mm, *style, color)?,
                     filled: *filled,
                 },
                 DrawItemArgs::Line {
@@ -3824,10 +3893,12 @@ fn draw_items(args: &DrawArgs) -> Result<Vec<kicad_domain::DrawItem>, ToolError>
                     x2_mm,
                     y2_mm,
                     stroke_mm,
+                    style,
+                    color,
                 } => kicad_domain::DrawItem::Line {
                     start: mm_point(*x1_mm, *y1_mm)?,
                     end: mm_point(*x2_mm, *y2_mm)?,
-                    stroke: stroke(*stroke_mm)?,
+                    stroke: stroke(*stroke_mm, *style, color)?,
                 },
                 DrawItemArgs::Text {
                     x_mm,
@@ -3862,11 +3933,13 @@ fn draw_items(args: &DrawArgs) -> Result<Vec<kicad_domain::DrawItem>, ToolError>
                     margin_mm,
                     title,
                     stroke_mm,
+                    style,
+                    color,
                 } => kicad_domain::DrawItem::BoxAround {
                     parts: parts.clone(),
                     margin: nm(margin_mm.unwrap_or(5.08).max(0.0))?,
                     title: title.clone(),
-                    stroke: stroke(*stroke_mm)?,
+                    stroke: stroke(*stroke_mm, *style, color)?,
                 },
             })
         })

@@ -1018,10 +1018,7 @@ async fn finish(
             }
             Operation::AddShape { kind, stroke, filled } => {
                 labels += 1;
-                let stroke_attrs = Some(kicad_ipc::proto::kiapi::common::types::StrokeAttributes {
-                    width: Some(kicad_ipc::proto::kiapi::common::types::Distance { value_nm: stroke.0 }),
-                    ..Default::default()
-                });
+                let stroke_attrs = Some(stroke_attributes(stroke));
                 match kind {
                     kicad_domain::schematic::ShapeKind::Line { start, end } => {
                         items.push(encode(Any::from_msg(&SchematicLine {
@@ -1116,6 +1113,33 @@ async fn finish(
         ));
     }
     Ok((wires, labels))
+}
+
+/// Our stroke as the API's.
+fn stroke_attributes(
+    stroke: &kicad_domain::schematic::Stroke,
+) -> kicad_ipc::proto::kiapi::common::types::StrokeAttributes {
+    use kicad_domain::schematic::LineStyle as L;
+    use kicad_ipc::proto::kiapi::common::types::{Color, Distance, StrokeAttributes, StrokeLineStyle as S};
+    StrokeAttributes {
+        width: Some(Distance {
+            value_nm: stroke.width.0,
+        }),
+        style: (match stroke.style {
+            L::Default => S::SlsDefault,
+            L::Solid => S::SlsSolid,
+            L::Dash => S::SlsDash,
+            L::Dot => S::SlsDot,
+            L::DashDot => S::SlsDashdot,
+            L::DashDotDot => S::SlsDashdotdot,
+        }) as i32,
+        color: stroke.color.map(|c| Color {
+            r: f64::from(c.r) / 255.0,
+            g: f64::from(c.g) / 255.0,
+            b: f64::from(c.b) / 255.0,
+            a: f64::from(c.a) / 255.0,
+        }),
+    }
 }
 
 /// The KIID of a created wire, label, or junction.

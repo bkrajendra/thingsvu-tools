@@ -160,6 +160,45 @@ impl Drawing {
         }
     }
 
+    /// Leaves out what is drawn twice on the same place (B8): pins stacked on one point each get
+    /// a stub and a name of their own, which would sit on top of each other. A label where a power
+    /// symbol already names the net goes too.
+    pub(crate) fn without_duplicates(&self) -> Drawing {
+        let mut out = Drawing {
+            ends: self.ends.clone(),
+            ..Default::default()
+        };
+        let mut drop_end = |p: Point| {
+            if let Some(count) = out.ends.get_mut(&(p.x.0, p.y.0)) {
+                *count = count.saturating_sub(1);
+            }
+        };
+        let mut wires = BTreeSet::new();
+        for (net, a, b) in &self.wires {
+            let (from, to) = ((a.x.0, a.y.0), (b.x.0, b.y.0));
+            if wires.insert((net.as_str(), from.min(to), from.max(to))) {
+                out.wires.push((net.clone(), *a, *b));
+            } else {
+                drop_end(*a);
+                drop_end(*b);
+            }
+        }
+        let mut named = BTreeSet::new();
+        for (net, at, facing) in &self.power {
+            if named.insert((net.as_str(), at.x.0, at.y.0)) {
+                out.power.push((net.clone(), *at, *facing));
+            } else {
+                drop_end(*at);
+            }
+        }
+        for (net, at, direction) in &self.labels {
+            if named.insert((net.as_str(), at.x.0, at.y.0)) {
+                out.labels.push((net.clone(), *at, *direction));
+            }
+        }
+        out
+    }
+
     /// Would a wire of `net` from `a` to `b` connect to anything of another net? Touching a pin
     /// or wire end, or running along another wire, connects in KiCad; a plain crossing does not.
     pub(crate) fn touches_other_net(&self, net: &str, a: Point, b: Point, pins: &[(String, Point)]) -> bool {
@@ -539,8 +578,13 @@ fn layout_chain(
                 }
             }
         }
-        for &(p, _, _) in &terminals {
-            drawing.end(p);
+        // Pins stacked on one point (the ground pins of an IC) are one connection in the drawing.
+        for (x, y) in terminals
+            .iter()
+            .map(|t| (t.0.x.0, t.0.y.0))
+            .collect::<BTreeSet<(i64, i64)>>()
+        {
+            drawing.end(Point::new(Nm(x), Nm(y)));
         }
 
         if kinds[n] == NetKind::Ground {
@@ -828,6 +872,7 @@ pub(crate) fn drawing_operations(
     library: &BTreeMap<LibraryId, LibrarySymbol>,
     taken: &mut BTreeSet<String>,
 ) -> Vec<Operation> {
+    let drawing = &drawing.without_duplicates();
     let mut operations = Vec::new();
     for (net, at, facing) in &drawing.power {
         let Some(symbol) = power_symbol(library, net) else {

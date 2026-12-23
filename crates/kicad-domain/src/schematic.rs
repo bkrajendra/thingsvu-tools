@@ -215,12 +215,119 @@ impl DesignText {
     }
 }
 
+/// How a drawn line is broken up (Phase 27.4). `Default` is KiCad's own default, a solid line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineStyle {
+    #[default]
+    Default,
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    DashDotDot,
+}
+
+impl LineStyle {
+    /// The word the file uses (`(type dash)`).
+    pub fn file_word(self) -> &'static str {
+        match self {
+            LineStyle::Default => "default",
+            LineStyle::Solid => "solid",
+            LineStyle::Dash => "dash",
+            LineStyle::Dot => "dot",
+            LineStyle::DashDot => "dash_dot",
+            LineStyle::DashDotDot => "dash_dot_dot",
+        }
+    }
+
+    pub fn from_file_word(word: &str) -> Self {
+        match word {
+            "solid" => LineStyle::Solid,
+            "dash" => LineStyle::Dash,
+            "dot" => LineStyle::Dot,
+            "dash_dot" => LineStyle::DashDot,
+            "dash_dot_dot" => LineStyle::DashDotDot,
+            _ => LineStyle::Default,
+        }
+    }
+}
+
+/// A colour with its opacity, 0 to 255 each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    /// `#RRGGBB`, `#RRGGBBAA`, or a common colour name.
+    pub fn parse(text: &str) -> Option<Rgba> {
+        let t = text.trim().to_ascii_lowercase();
+        let hex = match t.as_str() {
+            "black" => "000000",
+            "white" => "ffffff",
+            "red" => "c80000",
+            "green" => "008400",
+            "blue" => "0000c8",
+            "orange" => "e67300",
+            "yellow" => "c8c800",
+            "purple" => "840084",
+            "gray" | "grey" => "848484",
+            other => other.strip_prefix('#')?,
+        };
+        if !hex.is_ascii() || !matches!(hex.len(), 6 | 8) {
+            return None;
+        }
+        let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+        Some(Rgba {
+            r: byte(0)?,
+            g: byte(2)?,
+            b: byte(4)?,
+            a: if hex.len() == 8 { byte(6)? } else { 255 },
+        })
+    }
+
+    /// The colour from KiCad's fractions; nothing for a fully transparent one, which KiCad uses
+    /// for "the theme's colour".
+    pub fn from_unit(r: f64, g: f64, b: f64, a: f64) -> Option<Rgba> {
+        let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        (a > 0.0).then(|| Rgba {
+            r: byte(r),
+            g: byte(g),
+            b: byte(b),
+            a: byte(a),
+        })
+    }
+}
+
+/// The line a shape is drawn with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Stroke {
+    pub width: Nm,
+    pub style: LineStyle,
+    /// None for the theme's own colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+}
+
+impl From<Nm> for Stroke {
+    fn from(width: Nm) -> Self {
+        Stroke {
+            width,
+            ..Default::default()
+        }
+    }
+}
+
 /// A line, rectangle, or circle drawn on the sheet (not a wire).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DesignShape {
     pub id: String,
     pub kind: ShapeKind,
-    pub stroke: Nm,
+    pub stroke: Stroke,
     pub filled: bool,
 }
 
@@ -365,7 +472,7 @@ pub struct DesignSheet {
 }
 
 impl SchematicDesign {
-    /// The area the drawing covers: every part's anchor and visible text, wires, labels, junctions,
+    /// The area the drawing covers: every part's anchor and visible text, wires, labels, sheet symbols, junctions,
     /// no-connect flags, text notes, and shapes (Phase 15.8, a render cropped to the drawing). Part
     /// bodies are not in the design, so the caller adds a margin for them. None for an empty sheet.
     pub fn drawing_extent(&self) -> Option<Rect> {
@@ -381,6 +488,16 @@ impl SchematicDesign {
             boxes.extend(Rect::from_points([w.start, w.end]));
         }
         boxes.extend(self.labels.iter().map(DesignLabel::bounds));
+        boxes.extend(
+            self.global_labels
+                .iter()
+                .chain(&self.hier_labels)
+                .map(|l| label_box(&l.text, l.position, crate::text::DEFAULT_SIZE, l.direction)),
+        );
+        boxes.extend(self.sheets.iter().map(|s| Rect {
+            min: s.position,
+            max: s.position + s.size,
+        }));
         boxes.extend(self.texts.iter().map(DesignText::bounds));
         boxes.extend(self.shapes.iter().map(|s| s.kind.bounds()));
         boxes.extend(self.junctions.iter().map(|j| Rect {

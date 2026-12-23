@@ -360,6 +360,38 @@ pub fn sheet_view(
     (view, back)
 }
 
+/// [`sheet_view`], with every net a hierarchical label of this sheet names called by the label's
+/// text instead of the parent's name (Phase 27.2), so a redraw can put the label back on its net.
+pub fn port_view(
+    design: &crate::schematic::SchematicDesign,
+    library: &BTreeMap<crate::ids::LibraryId, crate::plan::LibrarySymbol>,
+    nets: &[crate::schematic::NetInfo],
+    sheet_path: &str,
+) -> (Vec<crate::schematic::NetInfo>, BTreeMap<String, String>) {
+    let (mut view, mut back) = sheet_view(nets, sheet_path);
+    for label in &design.hier_labels {
+        let wanted = format!("/{}", label.text);
+        if view.iter().any(|n| n.name.trim_start_matches('/') == label.text) {
+            continue;
+        }
+        let Some(old) = crate::connectivity::net_at(design, library, &view, label.position).map(|n| n.name.clone())
+        else {
+            continue;
+        };
+        // Only a name this sheet did not give is replaced: the first of two labels wins.
+        if !old.starts_with(ELSEWHERE) {
+            continue;
+        }
+        if let Some(kicad) = back.get(old.as_str()).cloned() {
+            back.insert(label.text.clone(), kicad);
+        }
+        if let Some(net) = view.iter_mut().find(|n| n.name == old) {
+            net.name = wanted;
+        }
+    }
+    (view, back)
+}
+
 /// What a plan on one sheet instance needs to know about the rest of the project (Phase 17.3).
 #[derive(Debug, Clone, Default)]
 pub struct SheetContext {

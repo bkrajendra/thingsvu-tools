@@ -2,8 +2,8 @@
 //! Reading a `.kicad_sch` file: what is placed, and which symbol definitions it carries.
 
 use kicad_domain::schematic::{
-    DesignField, DesignPortLabel, DesignShape, DesignSheet, DesignSheetPin, DesignText, LabelShape, ShapeKind,
-    SheetSide,
+    DesignField, DesignPortLabel, DesignShape, DesignSheet, DesignSheetPin, DesignText, LabelShape, LineStyle, Rgba,
+    ShapeKind, SheetSide, Stroke,
 };
 use kicad_domain::text::{HAlign, VAlign};
 use kicad_domain::{
@@ -329,9 +329,7 @@ impl Document {
                                 design.shapes.push(DesignShape {
                                     id,
                                     kind,
-                                    stroke: Nm((item.child("stroke").and_then(|s| s.child_f64("width")).unwrap_or(0.0)
-                                        * 1e6)
-                                        .round() as i64),
+                                    stroke: stroke(item.child("stroke")),
                                     filled: item
                                         .child("fill")
                                         .and_then(|f| f.child_text("type"))
@@ -371,6 +369,23 @@ impl Document {
             .children("sheet")
             .filter_map(|n| sheet_symbol(n, instance))
             .collect()
+    }
+}
+
+/// The line of a `(stroke …)` node.
+fn stroke(node: Option<&Node>) -> Stroke {
+    let Some(node) = node else { return Stroke::default() };
+    Stroke {
+        width: Nm((node.child_f64("width").unwrap_or(0.0) * 1e6).round() as i64),
+        style: LineStyle::from_file_word(node.child_text("type").unwrap_or_default()),
+        color: node.child("color").and_then(|c| {
+            Rgba::from_unit(
+                c.arg_f64(0)? / 255.0,
+                c.arg_f64(1)? / 255.0,
+                c.arg_f64(2)? / 255.0,
+                c.arg_f64(3)?,
+            )
+        }),
     }
 }
 

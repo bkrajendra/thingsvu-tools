@@ -1337,7 +1337,7 @@ mod tests {
                     min: p(0.0, 0.0),
                     max: p(30.0, 30.0),
                 },
-                stroke: Nm(0),
+                stroke: Default::default(),
                 filled: false,
             }],
             ..Default::default()

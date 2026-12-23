@@ -109,7 +109,7 @@ pub enum Operation {
     /// A line, rectangle, or circle (not a wire).
     AddShape {
         kind: ShapeKind,
-        stroke: Nm,
+        stroke: crate::schematic::Stroke,
         filled: bool,
     },
 }
@@ -178,6 +178,13 @@ pub struct PropertyChange {
     pub to: String,
 }
 
+/// Fields set on the parts of one sheet, in a plan for several.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SheetFields {
+    pub sheet: crate::hierarchy::SheetInstance,
+    pub changes: Vec<PropertyChange>,
+}
+
 /// The names that are flags, not text fields.
 pub const FLAG_FIELDS: [&str; 3] = ["DNP", "Exclude from BOM", "Exclude from board"];
 
@@ -224,6 +231,14 @@ pub struct OperationPlan {
     /// Fields of existing parts set to new text (part numbers, footprints, flags).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub property_changes: Vec<PropertyChange>,
+    /// The same for parts of several sheets at once (Phase 27.3): all of them are set, or none.
+    /// Nothing else is in such a plan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sheet_fields: Vec<SheetFields>,
+    /// Everything on the sheet moved by this much, in the file (Phase 27.5); nothing else is in
+    /// such a plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift: Option<Point>,
     /// A change of the sheet's page and title block (nothing else is in such a plan).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<crate::sheet::SheetChange>,
@@ -273,7 +288,8 @@ impl OperationPlan {
             moves: self.moves.len(),
             removals: self.removals.len(),
             field_changes: self.field_changes.len(),
-            property_changes: self.property_changes.len(),
+            property_changes: self.property_changes.len()
+                + self.sheet_fields.iter().map(|s| s.changes.len()).sum::<usize>(),
             ..Default::default()
         };
         for op in &self.operations {

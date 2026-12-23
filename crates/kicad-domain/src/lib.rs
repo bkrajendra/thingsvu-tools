@@ -51,6 +51,7 @@ pub mod rules;
 pub mod schematic;
 pub mod sheet;
 pub mod sheet_edit;
+pub mod shift;
 pub mod silkscreen;
 pub mod spokes;
 pub mod stackup_edit;
@@ -60,6 +61,7 @@ pub mod text;
 pub mod tidy;
 pub mod track_edit;
 pub mod validation;
+pub mod wiring;
 pub mod zone_edit;
 pub mod zones;
 
@@ -83,6 +85,7 @@ pub use schematic::{
     SchematicDesign, SymbolInfo, SymbolPins,
 };
 pub use tidy::{
-    design_library_ids, plan_reconnect, plan_tidy, plan_tidy_with_hints, tidy_spec, LayoutHints, NearHint, PlaceHint,
+    design_library_ids, plan_reconnect, plan_reconnect_on, plan_tidy, plan_tidy_on, plan_tidy_with_hints, tidy_spec,
+    LayoutHints, NearHint, PlaceHint, SheetScope,
 };
 pub use validation::{validate_circuit, Finding, Severity};

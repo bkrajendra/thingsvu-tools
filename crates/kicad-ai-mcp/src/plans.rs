@@ -131,7 +131,8 @@ pub fn operation_view(op: &Operation) -> Value {
             "size_mm": size.to_mm(), "rotation_deg": angle_deg,
         }),
         Operation::AddShape { kind, stroke, filled } => json!({
-            "op": "add_shape", "shape": kind, "stroke_mm": stroke.to_mm(), "filled": filled,
+            "op": "add_shape", "shape": kind, "stroke_mm": stroke.width.to_mm(), "style": stroke.style,
+            "color": stroke.color, "filled": filled,
         }),
     }
 }

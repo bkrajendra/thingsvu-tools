@@ -13,7 +13,7 @@ use crate::declutter::free_label_direction;
 use crate::geometry::{Dir, Nm, Point, Rect, GRID};
 use crate::ids::LibraryId;
 use crate::plan::{error, ExpectedNet, LibrarySymbol, Operation, OperationPlan, Removal, RemovedKind};
-use crate::schematic::{NetInfo, SchematicDesign, ShapeKind};
+use crate::schematic::{NetInfo, SchematicDesign, ShapeKind, Stroke};
 use crate::text::{HAlign, VAlign};
 use crate::validation::{has_errors, Finding, Severity};
 
@@ -378,19 +378,19 @@ pub enum DrawItem {
     Rectangle {
         min: Point,
         max: Point,
-        stroke: Nm,
+        stroke: Stroke,
         filled: bool,
     },
     Circle {
         center: Point,
         radius: Nm,
-        stroke: Nm,
+        stroke: Stroke,
         filled: bool,
     },
     Line {
         start: Point,
         end: Point,
-        stroke: Nm,
+        stroke: Stroke,
     },
     Text {
         text: String,
@@ -406,7 +406,7 @@ pub enum DrawItem {
         parts: Vec<String>,
         margin: Nm,
         title: Option<String>,
-        stroke: Nm,
+        stroke: Stroke,
     },
 }
 
@@ -740,20 +740,7 @@ pub fn plan_edit_items(
                 v: t.v,
             });
         } else if let Some(s) = design.shapes.iter().find(|s| &s.id == id) {
-            let kind = match s.kind {
-                ShapeKind::Rectangle { min, max } => ShapeKind::Rectangle {
-                    min: min + delta,
-                    max: max + delta,
-                },
-                ShapeKind::Circle { center, radius } => ShapeKind::Circle {
-                    center: center + delta,
-                    radius,
-                },
-                ShapeKind::Line { start, end } => ShapeKind::Line {
-                    start: start + delta,
-                    end: end + delta,
-                },
-            };
+            let kind = crate::shift::moved_shape(s.kind, delta);
             plan.removals.push(Removal {
                 kind: RemovedKind::Shape,
                 id: id.clone(),

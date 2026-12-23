@@ -4,8 +4,8 @@
 
 use kicad_domain::hierarchy::SheetInstance;
 use kicad_domain::schematic::{
-    DesignField, DesignPortLabel, DesignShape, DesignSheet, DesignSheetPin, DesignText, LabelShape, ShapeKind,
-    SheetSide,
+    DesignField, DesignPortLabel, DesignShape, DesignSheet, DesignSheetPin, DesignText, LabelShape, LineStyle, Rgba,
+    ShapeKind, SheetSide, Stroke,
 };
 use kicad_domain::text::{HAlign, VAlign, DEFAULT_SIZE};
 use kicad_domain::{
@@ -31,8 +31,22 @@ fn point(v: &Option<Vector2>) -> Point {
         .unwrap_or_default()
 }
 
-fn distance(d: &Option<kicad_ipc::proto::kiapi::common::types::Distance>) -> Nm {
-    Nm(d.as_ref().map(|d| d.value_nm).unwrap_or(0))
+/// A drawn line's width, style, and colour as the API gives them.
+fn stroke_of(s: Option<kicad_ipc::proto::kiapi::common::types::StrokeAttributes>) -> Stroke {
+    use kicad_ipc::proto::kiapi::common::types::StrokeLineStyle as S;
+    let Some(s) = s else { return Stroke::default() };
+    Stroke {
+        style: match S::try_from(s.style) {
+            Ok(S::SlsSolid) => LineStyle::Solid,
+            Ok(S::SlsDash) => LineStyle::Dash,
+            Ok(S::SlsDot) => LineStyle::Dot,
+            Ok(S::SlsDashdot) => LineStyle::DashDot,
+            Ok(S::SlsDashdotdot) => LineStyle::DashDotDot,
+            _ => LineStyle::Default,
+        },
+        width: Nm(s.width.map(|w| w.value_nm).unwrap_or_default()),
+        color: s.color.and_then(|c| Rgba::from_unit(c.r, c.g, c.b, c.a)),
+    }
 }
 
 /// The text of a field as drawn, with how it is anchored.
@@ -256,7 +270,7 @@ impl Session {
                                 start: point(&line.start),
                                 end: point(&line.end),
                             },
-                            stroke: distance(&line.stroke.and_then(|s| s.width)),
+                            stroke: stroke_of(line.stroke),
                             filled: false,
                         });
                     }
@@ -403,7 +417,7 @@ impl Session {
                         shapes.push(DesignShape {
                             id: shape.id.map(|k| k.value).unwrap_or_default(),
                             kind,
-                            stroke: distance(&attrs.stroke.and_then(|s| s.width)),
+                            stroke: stroke_of(attrs.stroke),
                             filled: attrs.fill.is_some_and(|f| f.fill_type > 1),
                         });
                     }

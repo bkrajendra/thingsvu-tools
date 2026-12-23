@@ -383,6 +383,8 @@ pub static REGISTRY: &[Entry] = &[
     p("TIDY_DUPLICATE_REFERENCE", SCH, "sch_annotate_plan"),
     p("TIDY_GLOBAL_LABEL_NOT_PLACED", SCH, "sch_tidy_plan"),
     p("TIDY_HINT_UNKNOWN_PART", SCH, "sch_tidy_plan"),
+    p("TIDY_OFF_PAGE", SCH, "sch_shift_plan"),
+    p("TIDY_PAGE_TOO_SMALL", SCH, "sch_page_plan"),
     p("TIDY_PLACED_BELOW_NOTES", SCH, "sch_tidy_plan"),
     p("TIDY_SHEET_SYMBOLS", SCH, "sch_tidy_plan"),
     p("TIDY_UNSUPPORTED_ITEMS", SCH, "sch_tidy_plan"),

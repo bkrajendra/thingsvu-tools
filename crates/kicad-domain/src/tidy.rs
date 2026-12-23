@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::arrange::{mirrored, Mirror};
 use crate::circuit::{CircuitSpec, ComponentSpec, NetSpec, PinRef, SCHEMA_VERSION};
 use crate::geometry::{Dir, Nm, Point, Rect, GRID};
+use crate::hierarchy::LabelScope;
 use crate::ids::{LibraryId, LogicalId};
 use crate::layout;
 use crate::plan::LibrarySymbol;
@@ -23,7 +24,7 @@ use crate::plan::{
     SymbolMove, MAX_OPERATIONS,
 };
 use crate::reconnect::{self, Placement};
-use crate::schematic::{NetInfo, SchematicDesign};
+use crate::schematic::{LabelShape, NetInfo, SchematicDesign};
 use crate::validation::{has_errors, validate_circuit, Finding, Severity};
 
 /// The library symbols the design's own parts use.
@@ -58,12 +59,12 @@ fn logical_id(reference: &str) -> Option<LogicalId> {
 /// the order KiCad returned them in.
 pub fn tidy_spec(design: &SchematicDesign, nets: &[NetInfo]) -> Result<CircuitSpec, Vec<Finding>> {
     let mut findings = Vec::new();
-    // Global labels are drawn again on their nets (Phase 17.3); hierarchical labels need the sheet
-    // a tidy does not redraw (it redraws the root), and sheet symbols are blocks it cannot route to.
+    // Global and hierarchical labels are drawn again on their nets (Phases 17.3 and 27.2); sheet
+    // symbols are blocks it cannot route to.
     let unsupported: BTreeMap<&String, &usize> = design
         .unsupported
         .iter()
-        .filter(|(kind, _)| kind.as_str() != "global_label")
+        .filter(|(kind, _)| !matches!(kind.as_str(), "global_label" | "hierarchical_label"))
         .collect();
     if unsupported.contains_key(&"sheet".to_owned()) {
         findings.push(error(
@@ -88,7 +89,7 @@ pub fn tidy_spec(design: &SchematicDesign, nets: &[NetInfo]) -> Result<CircuitSp
             "TIDY_UNSUPPORTED_ITEMS",
             format!(
                 "the sheet has items that tidying cannot redraw safely ({items}); nothing was planned. \
-                 Tidying handles a single sheet of parts joined by wires, local and global labels, and power symbols"
+                 Tidying handles a sheet of parts joined by wires, labels, and power symbols"
             ),
             unsupported.keys().map(|k| (*k).clone()).collect(),
         ));
@@ -301,6 +302,19 @@ pub struct NearHint {
     pub gap: Nm,
 }
 
+/// Where the sheet being redrawn stands in its project, and the page it is on (Phase 27.2).
+#[derive(Debug, Clone, Default)]
+pub struct SheetScope {
+    /// References used on other sheets, which new power symbols must not take.
+    pub taken: BTreeSet<String>,
+    /// The page's width and height in millimetres, when known.
+    pub page_mm: Option<(f64, f64)>,
+    /// On a sub-sheet: its path (`/CH1/`), and the nets of the whole project under KiCad's names,
+    /// which must all be the same afterwards. The nets a planner gets are then the sheet's view of
+    /// them ([`crate::hierarchy::port_view`]).
+    pub sub_sheet: Option<(String, Vec<ExpectedNet>)>,
+}
+
 /// How the drawing is made again.
 enum Redraw<'a> {
     /// The layout engine decides where parts go (except as the hints say).
@@ -326,7 +340,18 @@ pub fn plan_tidy_with_hints(
     library: &BTreeMap<LibraryId, LibrarySymbol>,
     hints: &LayoutHints,
 ) -> OperationPlan {
-    plan_redraw(design, nets, library, Redraw::Layout(hints))
+    plan_redraw(design, nets, library, Redraw::Layout(hints), &SheetScope::default())
+}
+
+/// [`plan_tidy_with_hints`] for a sheet of a project, on a page of known size.
+pub fn plan_tidy_on(
+    design: &SchematicDesign,
+    nets: &[NetInfo],
+    library: &BTreeMap<LibraryId, LibrarySymbol>,
+    hints: &LayoutHints,
+    scope: &SheetScope,
+) -> OperationPlan {
+    plan_redraw(design, nets, library, Redraw::Layout(hints), scope)
 }
 
 /// Draws every connection again with the parts where they are. `nets` is the circuit that is
@@ -336,7 +361,101 @@ pub fn plan_reconnect(
     nets: &[NetInfo],
     library: &BTreeMap<LibraryId, LibrarySymbol>,
 ) -> OperationPlan {
-    plan_redraw(design, nets, library, Redraw::Reconnect)
+    plan_reconnect_on(design, nets, library, &SheetScope::default())
+}
+
+/// [`plan_reconnect`] for a sheet of a project.
+pub fn plan_reconnect_on(
+    design: &SchematicDesign,
+    nets: &[NetInfo],
+    library: &BTreeMap<LibraryId, LibrarySymbol>,
+    scope: &SheetScope,
+) -> OperationPlan {
+    plan_redraw(design, nets, library, Redraw::Reconnect, scope)
+}
+
+/// A global or hierarchical label of the sheet, to be drawn again on its net.
+struct Port {
+    /// The net's name as the planner knows it, which is the label's text unless the net has two names.
+    net: String,
+    text: String,
+    scope: LabelScope,
+    shape: LabelShape,
+}
+
+/// The labels of the sheet that reach other sheets, one per name.
+fn ports_of(design: &SchematicDesign, nets: &[NetInfo], library: &BTreeMap<LibraryId, LibrarySymbol>) -> Vec<Port> {
+    let mut seen = BTreeSet::new();
+    design
+        .global_labels
+        .iter()
+        .map(|l| (l, LabelScope::Global))
+        .chain(design.hier_labels.iter().map(|l| (l, LabelScope::Hierarchical)))
+        .filter(|(l, scope)| seen.insert((*scope == LabelScope::Global, l.text.clone())))
+        .map(|(l, scope)| {
+            let bare = |n: &NetInfo| n.name.trim_start_matches('/').to_owned();
+            let net = if nets.iter().any(|n| bare(n) == l.text) {
+                l.text.clone()
+            } else {
+                crate::connectivity::net_at(design, library, nets, l.position).map_or(l.text.clone(), bare)
+            };
+            Port {
+                net,
+                text: l.text.clone(),
+                scope,
+                shape: l.shape,
+            }
+        })
+        .collect()
+}
+
+/// Clear space kept between a drawing and the edge of its page: KiCad's frame takes 12 mm.
+const PAGE_MARGIN: Nm = Nm(12_700_000);
+/// The title block of KiCad's default drawing sheet, with the frame around it.
+const TITLE_BLOCK: (Nm, Nm) = (Nm(121_920_000), Nm(46_990_000));
+
+/// The move that brings `area` inside a page of `w` x `h` mm and off its title block: the shortest
+/// one, else to the top left. None when the page is too small.
+pub(crate) fn onto_page(area: Rect, (w, h): (f64, f64)) -> Option<Point> {
+    let (w, h) = (Nm::from_mm(w).ok()?, Nm::from_mm(h).ok()?);
+    let title = Rect {
+        min: Point::new(w - TITLE_BLOCK.0, h - TITLE_BLOCK.1),
+        max: Point::new(w, h),
+    };
+    // Whole grid steps, rounded towards the middle of the page.
+    let step = |lo: Nm, hi: Nm, size: Nm| {
+        if lo < PAGE_MARGIN {
+            Nm((PAGE_MARGIN.0 - lo.0 + GRID.0 - 1).div_euclid(GRID.0) * GRID.0)
+        } else if hi > size - PAGE_MARGIN {
+            Nm((size.0 - PAGE_MARGIN.0 - hi.0).div_euclid(GRID.0) * GRID.0)
+        } else {
+            Nm(0)
+        }
+    };
+    let near = Point::new(step(area.min.x, area.max.x, w), step(area.min.y, area.max.y, h));
+    let up = |v: Nm| Nm((PAGE_MARGIN.0 - v.0 + GRID.0 - 1).div_euclid(GRID.0) * GRID.0);
+    let corner = Point::new(up(area.min.x), up(area.min.y));
+    [near, Point::new(near.x, corner.y), Point::new(corner.x, near.y), corner]
+        .into_iter()
+        .find(|&by| {
+            let r = area.translate(by);
+            r.min.x >= PAGE_MARGIN
+                && r.min.y >= PAGE_MARGIN
+                && r.max.x <= w - PAGE_MARGIN
+                && r.max.y <= h - PAGE_MARGIN
+                && !r.overlaps(title)
+        })
+}
+
+/// The smallest A-series page a drawing of this size fits on.
+pub(crate) fn page_for(area: Rect) -> Option<&'static str> {
+    ["A4", "A3", "A2", "A1", "A0"].into_iter().find(|name| {
+        crate::sheet::size_mm(&crate::sheet::Page {
+            size: (*name).to_owned(),
+            ..Default::default()
+        })
+        .is_some_and(|page| onto_page(area, page).is_some())
+    })
 }
 
 fn plan_redraw(
@@ -344,6 +463,7 @@ fn plan_redraw(
     nets: &[NetInfo],
     library: &BTreeMap<LibraryId, LibrarySymbol>,
     mode: Redraw,
+    scope: &SheetScope,
 ) -> OperationPlan {
     let mut plan = OperationPlan {
         circuit: "tidy".into(),
@@ -405,6 +525,7 @@ fn plan_redraw(
 
     // The layout starts from the top left of the sheet, as for a new circuit.
     let mut taken: BTreeSet<String> = plan.references.values().cloned().collect();
+    taken.extend(scope.taken.iter().cloned());
     let current: BTreeMap<&str, Placement> = design
         .symbols
         .iter()
@@ -489,6 +610,44 @@ fn plan_redraw(
         }
     }
 
+    // The drawing stays on its page (B8): moved there when it fits, else the page it needs is named.
+    if let (Some(page), Some(drawn)) = (scope.page_mm, layout::operations_bounds(&out.operations, library)) {
+        let clear = |by: Point| {
+            let area = drawn.translate(by);
+            !design.notes.iter().any(|n| n.overlaps(area))
+        };
+        match onto_page(drawn, page) {
+            Some(by) if by == Point::default() => {}
+            Some(by) if free_layout && clear(by) => {
+                out.operations = out.operations.into_iter().map(|op| layout::translate(op, by)).collect();
+            }
+            Some(_) => findings.push(Finding {
+                severity: Severity::Warning,
+                code: "TIDY_OFF_PAGE",
+                message: "part of the drawing is off the page or on its title block, though it would fit; \
+                          move it with sch_shift_plan (centre)"
+                    .into(),
+                objects: vec![],
+            }),
+            None => findings.push(Finding {
+                severity: Severity::Warning,
+                code: "TIDY_PAGE_TOO_SMALL",
+                message: format!(
+                    "the drawing is {:.0} x {:.0} mm and does not fit its {:.0} x {:.0} mm page; {} with sch_page_plan",
+                    drawn.width().to_mm(),
+                    drawn.height().to_mm(),
+                    page.0,
+                    page.1,
+                    match page_for(drawn) {
+                        Some(name) => format!("set the page to {name}"),
+                        None => "it needs a custom page".to_owned(),
+                    }
+                ),
+                objects: page_for(drawn).map(str::to_owned).into_iter().collect(),
+            }),
+        }
+    }
+
     // The checks run on the drawing as the layout made it, parts included.
     let drawn = OperationPlan {
         operations: out.operations.clone(),
@@ -500,40 +659,43 @@ fn plan_redraw(
     findings.extend(readability_findings(&plan.readability));
     plan.readability_before = Some(crate::readability::check_design(design, library));
 
-    // Global labels stay global (Phase 17.3): a label the layout puts on such a net becomes the
-    // global label again; a net the layout drew without one gets it on one of its pins.
-    let globals: BTreeMap<String, crate::schematic::LabelShape> =
-        design.global_labels.iter().map(|g| (g.text.clone(), g.shape)).collect();
-    if !globals.is_empty() {
-        let mut drawn: BTreeSet<String> = BTreeSet::new();
+    // Global and hierarchical labels stay what they are (Phases 17.3 and 27.2): a label the layout
+    // puts on such a net becomes that label again; a net the layout drew without one gets it on one
+    // of its pins, unless a power symbol of the same name already names the net everywhere.
+    let ports = ports_of(design, nets, library);
+    if !ports.is_empty() {
+        let mut drawn: BTreeSet<&str> = BTreeSet::new();
         for op in &mut out.operations {
-            if let Operation::AddLabel {
-                net,
-                position,
-                direction,
-            } = op
-            {
-                if let Some(shape) = globals.get(net.as_str()) {
-                    drawn.insert(net.clone());
-                    *op = Operation::AddPortLabel {
-                        net: net.clone(),
-                        position: *position,
-                        direction: *direction,
-                        scope: crate::hierarchy::LabelScope::Global,
-                        shape: *shape,
-                    };
+            match op {
+                Operation::AddLabel {
+                    net,
+                    position,
+                    direction,
+                } => {
+                    if let Some(port) = ports.iter().find(|p| p.text == *net) {
+                        drawn.insert(&port.text);
+                        *op = Operation::AddPortLabel {
+                            net: net.clone(),
+                            position: *position,
+                            direction: *direction,
+                            scope: port.scope,
+                            shape: port.shape,
+                        };
+                    }
                 }
+                Operation::PlacePowerSymbol { net, .. } => {
+                    if let Some(port) = ports.iter().find(|p| p.text == *net && p.scope == LabelScope::Global) {
+                        drawn.insert(&port.text);
+                    }
+                }
+                _ => {}
             }
         }
-        for (name, shape) in &globals {
-            if drawn.contains(name) {
+        for port in &ports {
+            if drawn.contains(port.text.as_str()) {
                 continue;
             }
-            let Some(net) = spec
-                .nets
-                .iter()
-                .find(|n| n.name.trim_start_matches('/') == name.as_str())
-            else {
+            let Some(net) = spec.nets.iter().find(|n| n.name == port.net) else {
                 continue;
             };
             let spot = net.pins.iter().find_map(|p| {
@@ -560,16 +722,19 @@ fn plan_redraw(
             });
             match spot {
                 Some((at, outward)) => out.operations.push(Operation::AddPortLabel {
-                    net: name.clone(),
+                    net: port.text.clone(),
                     position: at,
                     direction: outward,
-                    scope: crate::hierarchy::LabelScope::Global,
-                    shape: *shape,
+                    scope: port.scope,
+                    shape: port.shape,
                 }),
                 None => findings.push(error(
                     "TIDY_GLOBAL_LABEL_NOT_PLACED",
-                    format!("the global label {name} has no part pin on this sheet to go on; nothing was planned"),
-                    vec![name.clone()],
+                    format!(
+                        "the label {} has no part pin on this sheet to go on; nothing was planned",
+                        port.text
+                    ),
+                    vec![port.text.clone()],
                 )),
             }
         }
@@ -634,6 +799,7 @@ fn plan_redraw(
     let (mut keep_wire, mut keep_junction, mut keep_label, mut keep_power) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut keep_global: BTreeSet<usize> = BTreeSet::new();
+    let mut keep_hier: BTreeSet<usize> = BTreeSet::new();
     additions.retain(|op| {
         let matched = match op {
             Operation::AddWire { start, end, .. } => same_runs.contains(&new_wires.key(*start, *end)).then_some(true),
@@ -645,6 +811,17 @@ fn plan_redraw(
                 .get_mut(&(net.clone(), position.x.0, position.y.0))
                 .and_then(Vec::pop)
                 .map(|i| keep_label.insert(i)),
+            Operation::AddPortLabel {
+                net,
+                position,
+                scope: LabelScope::Hierarchical,
+                ..
+            } => design
+                .hier_labels
+                .iter()
+                .position(|g| g.text == *net && g.position == *position)
+                .filter(|i| !keep_hier.contains(i))
+                .map(|i| keep_hier.insert(i)),
             Operation::AddPortLabel { net, position, .. } => design
                 .global_labels
                 .iter()
@@ -707,6 +884,15 @@ fn plan_redraw(
             });
         }
     }
+    for (i, h) in design.hier_labels.iter().enumerate() {
+        if !keep_hier.contains(&i) {
+            plan.removals.push(Removal {
+                kind: RemovedKind::HierLabel,
+                id: h.id.clone(),
+                description: format!("hierarchical label {} at {}", h.text, at(h.position)),
+            });
+        }
+    }
     for (i, j) in design
         .junctions
         .iter()
@@ -731,6 +917,7 @@ fn plan_redraw(
 
     // New power symbols must not reuse a reference that a kept one still has.
     let mut used: BTreeSet<String> = plan.references.values().cloned().collect();
+    used.extend(scope.taken.iter().cloned());
     used.extend(keep_power.iter().map(|&i| design.symbols[i].reference.clone()));
     for op in &mut additions {
         if let Operation::PlacePowerSymbol { reference, .. } = op {
@@ -743,6 +930,17 @@ fn plan_redraw(
         }
     }
     plan.operations = additions;
+
+    // On a sub-sheet every net of the project must stay as it is, under KiCad's names. A net KiCad
+    // named itself takes the sheet's path once a label says its name.
+    if let Some((path, expected)) = &scope.sub_sheet {
+        plan.expected_nets = expected.clone();
+        for net in &mut plan.expected_nets {
+            if net.name.starts_with("Net-(") && plan.fallback_nets.contains(&net.name) {
+                net.name = format!("{}{}", path.trim_start_matches('/'), net.name);
+            }
+        }
+    }
 
     if design.annotations > 0 && free_layout {
         findings.push(Finding {
@@ -1448,6 +1646,234 @@ mod tests {
             .any(|r| r.kind == RemovedKind::GlobalLabel && r.id == id));
     }
 
+    /// The regulator with a second ground pin stacked on the first, as ICs with several ground pins
+    /// are drawn.
+    fn stacked_ground() -> (SchematicDesign, Vec<NetInfo>, BTreeMap<LibraryId, LibrarySymbol>) {
+        let (built, design) = built_regulator();
+        let mut library = library();
+        let mut nets = nets_of(&built);
+        let gnd = nets.iter_mut().find(|n| n.name == "/GND").unwrap();
+        let u1 = design.symbols.iter().find(|s| s.reference == "U1").unwrap();
+        let symbol = library.get_mut(&LibraryId::parse(&u1.library_id).unwrap()).unwrap();
+        let on_gnd = gnd.pins.iter().find(|p| p.reference == "U1").unwrap().clone();
+        let mut pin = symbol.pins.iter().find(|p| p.number == on_gnd.pin).unwrap().clone();
+        pin.number = "99".into();
+        symbol.pins.push(pin);
+        gnd.pins.push(NetPin {
+            pin: "99".into(),
+            ..on_gnd
+        });
+        (design, nets, library)
+    }
+
+    /// What is drawn more than once on one place.
+    fn drawn_twice(design: &SchematicDesign) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let names = design
+            .symbols
+            .iter()
+            .filter(|s| s.reference.starts_with("#PWR"))
+            .map(|s| (s.value.clone(), s.position))
+            .chain(design.labels.iter().map(|l| (l.text.clone(), l.position)))
+            .chain(design.global_labels.iter().map(|l| (l.text.clone(), l.position)))
+            .map(|(text, p)| format!("{text} at {},{}", p.x.0, p.y.0));
+        let wires = design
+            .wires
+            .iter()
+            .map(|w| format!("wire {:?}", wire_key(w.start, w.end)));
+        names.chain(wires).filter(|k| !seen.insert(k.clone())).collect()
+    }
+
+    #[test]
+    fn pins_stacked_on_one_point_get_one_symbol() {
+        let (design, nets, library) = stacked_ground();
+        for plan in [
+            plan_tidy(&design, &nets, &library),
+            plan_reconnect(&design, &nets, &library),
+        ] {
+            assert!(!has_errors(&plan.findings), "{:?}", plan.findings);
+            let after = apply(&design, &plan);
+            assert_eq!(drawn_twice(&after), Vec::<String>::new());
+            assert!(after.symbols.iter().any(|s| s.value == "GND"));
+        }
+        // Copies an earlier tidy left are taken away.
+        let mut twice = design.clone();
+        let mut copy = twice.symbols.iter().find(|s| s.value == "GND").unwrap().clone();
+        copy.id = "00000000-0000-4000-8000-0000000000aa".into();
+        copy.reference = "#PWR77".into();
+        twice.symbols.push(copy);
+        assert_eq!(drawn_twice(&twice).len(), 1);
+        let plan = plan_tidy(&twice, &nets, &library);
+        assert_eq!(drawn_twice(&apply(&twice, &plan)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_net_with_a_power_symbol_gets_no_global_label_on_a_pin() {
+        let (built, mut design) = built_regulator();
+        let power = design
+            .symbols
+            .iter()
+            .find(|s| s.library_id == format!("power:{}", s.value) && s.value != "GND" && s.value != "PWR_FLAG")
+            .unwrap()
+            .clone();
+        design.global_labels.push(crate::schematic::DesignPortLabel {
+            id: "00000000-0000-4000-8000-0000000000ab".into(),
+            text: power.value.clone(),
+            position: power.position,
+            direction: Dir::Right,
+            shape: crate::schematic::LabelShape::Passive,
+        });
+        let plan = plan_tidy(&design, &nets_of(&built), &library());
+        assert!(!has_errors(&plan.findings), "{:?}", plan.findings);
+        assert!(!plan
+            .operations
+            .iter()
+            .any(|op| matches!(op, Operation::AddPortLabel { .. })));
+        assert!(plan.removals.iter().any(|r| r.kind == RemovedKind::GlobalLabel));
+    }
+
+    #[test]
+    fn the_drawing_stays_on_its_page_or_says_which_it_needs() {
+        let (built, design) = built_regulator();
+        let nets = nets_of(&built);
+        let on = |page: (f64, f64)| {
+            plan_tidy_on(
+                &design,
+                &nets,
+                &library(),
+                &LayoutHints::default(),
+                &SheetScope {
+                    page_mm: Some(page),
+                    ..Default::default()
+                },
+            )
+        };
+        let full = plan_tidy(&design, &nets, &library());
+        let size = layout::operations_bounds(&design_ops(&apply(&design, &full)), &library()).unwrap();
+        // Room for it, though not where the layout starts.
+        let (w, h) = (size.width().to_mm() + 30.0, size.height().to_mm() + 80.0);
+        let plan = on((w, h));
+        assert!(
+            !plan.findings.iter().any(|f| f.code.starts_with("TIDY_")),
+            "{:?}",
+            plan.findings
+        );
+        let after = layout::operations_bounds(&design_ops(&apply(&design, &plan)), &library()).unwrap();
+        assert!(
+            after.min.x.to_mm() >= 12.7 && after.max.x.to_mm() <= w - 12.7,
+            "{after:?} on {w} x {h}"
+        );
+        assert!(
+            after.min.y.to_mm() >= 12.7 && after.max.y.to_mm() <= h - 12.7,
+            "{after:?} on {w} x {h}"
+        );
+        let small = on((100.0, 60.0));
+        let f = small.findings.iter().find(|f| f.code == "TIDY_PAGE_TOO_SMALL").unwrap();
+        assert_eq!(f.objects, ["A4"], "{}", f.message);
+    }
+
+    /// A design's symbols and wires as operations, to measure them.
+    fn design_ops(design: &SchematicDesign) -> Vec<Operation> {
+        design
+            .symbols
+            .iter()
+            .map(|s| Operation::PlacePowerSymbol {
+                net: s.value.clone(),
+                library_id: LibraryId::parse(&s.library_id).unwrap(),
+                reference: s.reference.clone(),
+                position: s.position,
+                orientation: s.orientation,
+            })
+            .chain(design.wires.iter().map(|w| Operation::AddWire {
+                net: String::new(),
+                start: w.start,
+                end: w.end,
+            }))
+            .collect()
+    }
+
+    #[test]
+    fn hierarchical_labels_stay_and_every_net_of_the_project_is_expected() {
+        let (built, mut design) = built_regulator();
+        // The sheet is /Reg/; the parent calls the net at one of its pins MAIN_IN.
+        let mut nets = nets_of(&built);
+        let port = built
+            .expected_nets
+            .iter()
+            .find(|n| n.name != "GND" && !n.name.starts_with("Net-(") && design.labels.iter().any(|l| l.text == n.name))
+            .map(|n| n.name.clone())
+            .expect("the regulator has a labelled net");
+        for n in &mut nets {
+            let bare = n.name.trim_start_matches('/').to_owned();
+            n.name = match bare.as_str() {
+                b if b == port => "/MAIN_IN".into(),
+                b if design
+                    .symbols
+                    .iter()
+                    .any(|s| s.reference.starts_with("#PWR") && s.value == b) =>
+                {
+                    bare
+                }
+                b if b.starts_with("Net-(") => bare,
+                _ => format!("/Reg/{bare}"),
+            };
+        }
+        let label = design.labels.iter().position(|l| l.text == port).unwrap();
+        let label = design.labels.remove(label);
+        design.labels.retain(|l| l.text != port);
+        design.hier_labels.push(crate::schematic::DesignPortLabel {
+            id: label.id,
+            text: port.clone(),
+            position: label.position,
+            direction: label.direction,
+            shape: crate::schematic::LabelShape::Input,
+        });
+        design.unsupported.insert("hierarchical_label".into(), 1);
+        nets.push(NetInfo {
+            name: "/OTHER".into(),
+            pins: vec![NetPin {
+                reference: "R99".into(),
+                pin: "1".into(),
+                symbol_id: crate::ids::Kiid::new("00000000-0000-4000-8000-000000000000").unwrap(),
+            }],
+            other_items: 0,
+        });
+        let (view, _) = crate::hierarchy::port_view(&design, &library(), &nets, "/Reg/");
+        assert!(view.iter().any(|n| n.name == format!("/{port}")), "{view:?}");
+        let expected = crate::edits::expected_from(&nets);
+        let plan = plan_tidy_on(
+            &design,
+            &view,
+            &library(),
+            &LayoutHints::default(),
+            &SheetScope {
+                taken: BTreeSet::from(["#PWR01".to_owned(), "#PWR02".to_owned()]),
+                page_mm: None,
+                sub_sheet: Some(("/Reg/".into(), expected.clone())),
+            },
+        );
+        assert!(!has_errors(&plan.findings), "{:?}", plan.findings);
+        let after = plan
+            .operations
+            .iter()
+            .filter(
+                |op| matches!(op, Operation::AddPortLabel { net, scope: LabelScope::Hierarchical, .. } if *net == port),
+            )
+            .count();
+        let kept = design
+            .hier_labels
+            .iter()
+            .filter(|h| !plan.removals.iter().any(|r| r.id == h.id))
+            .count();
+        assert_eq!(after + kept, 1, "one hierarchical label on the net");
+        assert_eq!(plan.expected_nets, expected);
+        for op in &plan.operations {
+            if let Operation::PlacePowerSymbol { reference, .. } = op {
+                assert!(reference != "#PWR01" && reference != "#PWR02");
+            }
+        }
+    }
+
     #[test]
     fn unannotated_parts_are_refused() {
         let (built, mut design) = built_regulator();
@@ -2024,7 +2450,7 @@ mod tests {
                 parts: parts.clone(),
                 margin: Nm(5_080_000),
                 title: Some("Power supply".into()),
-                stroke: crate::edits::DEFAULT_STROKE,
+                stroke: crate::edits::DEFAULT_STROKE.into(),
             }],
         );
         assert_eq!(errors(&plan), Vec::<&Finding>::new(), "{:#?}", plan.findings);
@@ -2069,7 +2495,7 @@ mod tests {
                 parts: vec!["R99".into()],
                 margin: Nm(0),
                 title: None,
-                stroke: crate::edits::DEFAULT_STROKE,
+                stroke: crate::edits::DEFAULT_STROKE.into(),
             }],
         );
         assert!(errors(&missing).iter().any(|f| f.code == "DRAW_UNKNOWN_PART"));

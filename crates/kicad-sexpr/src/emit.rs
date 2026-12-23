@@ -331,11 +331,25 @@ fn text_node(text: &str, position: Point, size: Nm, angle: u16, h: HAlign, v: VA
     )
 }
 
-fn shape_node(kind: ShapeKind, stroke: Nm, filled: bool) -> Node {
-    let stroke = item(
-        "stroke",
-        vec![item("width", vec![num(stroke)]), word("type", "default")],
-    );
+fn shape_node(kind: ShapeKind, stroke: kicad_domain::schematic::Stroke, filled: bool) -> Node {
+    let mut line = vec![
+        item("width", vec![num(stroke.width)]),
+        word("type", stroke.style.file_word()),
+    ];
+    if let Some(c) = stroke.color {
+        // As KiCad writes it: 0 to 255 for the colour, 0 to 1 for the opacity.
+        let opacity = (f64::from(c.a) / 255.0 * 1e4).round() / 1e4;
+        line.push(item(
+            "color",
+            vec![
+                atom(c.r.to_string()),
+                atom(c.g.to_string()),
+                atom(c.b.to_string()),
+                atom(opacity.to_string()),
+            ],
+        ));
+    }
+    let stroke = item("stroke", line);
     let fill = item("fill", vec![word("type", if filled { "outline" } else { "none" })]);
     let xy = |p: Point| item("xy", vec![num(p.x), num(p.y)]);
     match kind {
