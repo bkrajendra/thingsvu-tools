@@ -1606,6 +1606,8 @@ impl KicadAiServer {
             let library = session
                 .library_symbols(&kicad_domain::design_library_ids(&parent_design))
                 .await?;
+            let mut nets = nets.to_vec();
+            kicad_domain::own_power_pins(&parent_design, &library, &mut nets);
             let Some(symbol) = parent_design
                 .sheets
                 .iter()
@@ -1618,7 +1620,7 @@ impl KicadAiServer {
                 .iter()
                 .map(|pin| {
                     let net =
-                        kicad_domain::connectivity::net_at(&parent_design, &library, nets, pin.position).map(|n| {
+                        kicad_domain::connectivity::net_at(&parent_design, &library, &nets, pin.position).map(|n| {
                             n.pins
                                 .iter()
                                 .filter(|p| !p.reference.starts_with('#'))
@@ -2942,7 +2944,8 @@ against KiCad after applying. Returns a plan_id."
                 .library_symbols(&kicad_domain::design_library_ids(&design))
                 .await?;
             let path = sheet.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| "/".into());
-            let (view, back) = kicad_domain::hierarchy::sheet_view(&nets, &path);
+            let (mut view, back) = kicad_domain::hierarchy::sheet_view(&nets, &path);
+            kicad_domain::own_power_pins(&design, &library, &mut view);
             let mut plan = kicad_domain::plan_labels(&design, &view, &library, &edits);
             let ctx = self.sheet_context(&session, sheet.as_ref(), &design, &nets).await?;
             kicad_domain::hierarchy::scope_plan(&mut plan, &view, &back, &ctx);

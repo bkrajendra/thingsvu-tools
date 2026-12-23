@@ -68,7 +68,7 @@ pub mod zones;
 pub use arrange::{plan_arrange, Mirror, PartEdit};
 pub use capability::{Backend, Capability, CapabilitySet, Support};
 pub use circuit::{CircuitSpec, ComponentSpec, NetSpec, PinRef};
-pub use connectivity::attach_power_pins;
+pub use connectivity::{attach_power_pins, own_power_pins};
 pub use declutter::plan_declutter;
 pub use edits::{plan_draw, plan_edit_items, plan_labels, DrawItem, LabelAdd, LabelAt, LabelEdits};
 pub use footprint::{plan_footprints, FootprintInfo, FootprintPad};

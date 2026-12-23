@@ -360,7 +360,7 @@ pub fn sheet_view(
     (view, back)
 }
 
-/// [`sheet_view`], with every net a hierarchical label of this sheet names called by the label's
+/// [`sheet_view`] with the sheet's own power symbols on the nets, and with every net a hierarchical label of this sheet names called by the label's
 /// text instead of the parent's name (Phase 27.2), so a redraw can put the label back on its net.
 pub fn port_view(
     design: &crate::schematic::SchematicDesign,
@@ -369,6 +369,7 @@ pub fn port_view(
     sheet_path: &str,
 ) -> (Vec<crate::schematic::NetInfo>, BTreeMap<String, String>) {
     let (mut view, mut back) = sheet_view(nets, sheet_path);
+    crate::connectivity::own_power_pins(design, library, &mut view);
     for label in &design.hier_labels {
         let wanted = format!("/{}", label.text);
         if view.iter().any(|n| n.name.trim_start_matches('/') == label.text) {
@@ -389,6 +390,8 @@ pub fn port_view(
             net.name = wanted;
         }
     }
+    // Flags that only a hierarchical label's name connects.
+    crate::connectivity::attach_power_pins(design, library, &mut view);
     (view, back)
 }
 

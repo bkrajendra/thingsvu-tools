@@ -984,6 +984,35 @@ mod tests {
         plan.expected_nets.iter().find(|e| e.pins.contains(pin)).unwrap()
     }
 
+    /// Seen on a seven-sheet board: `#PWR01` is a ground symbol here and a +3V3 symbol elsewhere,
+    /// and drawing this sheet's wires again seemed to join the two nets.
+    #[test]
+    fn a_power_symbol_reference_used_on_another_sheet_names_no_net_here() {
+        let library = library();
+        let symbol = power_symbol(&library, "GND").unwrap();
+        let mut ground = part("#PWR01", g(20, 23) - symbol.pins[0].local);
+        ground.library_id = "power:GND".into();
+        ground.value = "GND".into();
+        let design = SchematicDesign {
+            symbols: vec![part("R1", g(20, 20)), part("R2", g(30, 20)), ground],
+            ..Default::default()
+        };
+        let nets = vec![
+            net("+3V3", &["U9.1", "#PWR01.1"]),
+            net("GND", &["R1.2", "U9.2"]),
+            net("Net-(R2-Pad2)", &["R2.2", "R1.1"]),
+        ];
+        let (view, _) = crate::hierarchy::port_view(&design, &library, &nets, "/Sheet/");
+        let plan = plan_wires(&design, &view, &library, &request(vec![wire("R1.2", "R2.2")]));
+        assert!(!has_errors(&plan.findings), "{:?}", plan.findings);
+        assert_eq!(
+            expected(&plan, "U9.1").pins,
+            BTreeSet::from(["U9.1".into()]),
+            "+3V3 is untouched"
+        );
+        assert!(expected(&plan, "U9.2").pins.contains("R2.2"));
+    }
+
     #[test]
     fn two_pins_are_wired_around_what_is_between_them() {
         let (design, nets) = row();

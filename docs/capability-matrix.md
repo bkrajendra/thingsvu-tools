@@ -30,7 +30,7 @@ What each kind of session can do, and which backend serves it. This is what `ses
 
 ## Review, tidy, and field changes
 
-These need no capability of their own: `parts_lookup` (read-only; it returns calls for the assistant to make on the pcbparts MCP), `sch_review`, `sch_describe_layout`, `sch_tidy_plan`, `sch_arrange_plan`, `sch_reconnect_plan`, `sch_pin_net_plan`, `sym_search`, `sym_get`, `sch_declutter_plan`, `sch_label_plan`, `sch_draw_plan`, `sch_edit_items_plan`, `bom_get`, `bom_review`, `sch_set_fields_plan`, and `sch_footprint_plan` read the sheet (`fp_search` and `fp_get` read library files and need no session) (`sch.read_symbols`, `sch.netlist`), and applying a tidy or `sch_set_field` needs `sch.place_symbol` and `sch.edit_items`.
+These need no capability of their own: `parts_lookup` (read-only; it returns calls for the assistant to make on the pcbparts MCP), `sch_review`, `sch_describe_layout`, `sch_tidy_plan`, `sch_arrange_plan`, `sch_reconnect_plan`, `sch_wire_plan`, `sch_shift_plan`, `sch_pin_net_plan`, `sym_search`, `sym_get`, `sch_declutter_plan`, `sch_label_plan`, `sch_draw_plan`, `sch_edit_items_plan`, `bom_get`, `bom_review`, `sch_set_fields_plan`, and `sch_footprint_plan` read the sheet (`fp_search` and `fp_get` read library files and need no session) (`sch.read_symbols`, `sch.netlist`), and applying a tidy or `sch_set_field` needs `sch.place_symbol` and `sch.edit_items`.
 
 | | Headless | GUI | File |
 |---|---|---|---|
@@ -39,6 +39,9 @@ These need no capability of their own: `parts_lookup` (read-only; it returns cal
 | Applying a tidy | Two commits; reloads the saved file if it fails, so unsaved changes must be saved first | Two commits (two undo steps); a failure after the first says how many undo steps to take | Verified copy, then atomic replace |
 | Circuit plans with `no_connects` and `power_flags` (`sch_plan_changes`) | ipc; each flag read back | ipc; not yet tried in the editor | Verified copy; each flag read back from the file |
 | Page and title block (`sch_page_plan`) | `SetPageSettings` and `SetTitleBlockInfo`, read back | same; not yet tried in the editor | `(paper …)` and `(title_block …)` rewritten in the text, loaded in `kicad-cli`, read back |
+| A sub-sheet (`sheet`) tidied, arranged, wired, drawn on, shifted, or given a page (Phase 27) | ipc, through the sheet's path; save before `sch_render` or `sch_run_erc` | same; not yet tried in the editor | The sheet's file, checked in a copy of the whole project |
+| Moving a whole drawing (`sch_shift_plan`) | Parts moved, the rest drawn again; refused with images, buses, or sheet symbols | same; not yet tried in the editor | Every coordinate in the sheet's file |
+| Fields on parts of several sheets (`sch_set_fields_plan`) | One commit per sheet; if one fails, the others get their old text back | same; not yet tried in the editor | All files checked together, then all replaced |
 | `sch_set_field` | One commit | One commit (one undo step) | Verified copy, then atomic replace |
 
 ## Board sessions (Phase 11)

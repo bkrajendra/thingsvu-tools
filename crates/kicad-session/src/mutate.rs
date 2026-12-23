@@ -124,6 +124,10 @@ mod sheets;
 impl Session {
     /// Pin geometry of library symbols, before placement. Missing entries are left out.
     pub async fn library_symbols(&self, ids: &[LibraryId]) -> Result<BTreeMap<LibraryId, LibrarySymbol>, ToolError> {
+        // KiCad refuses an empty list (a sheet with no parts of its own).
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let item_ids: Vec<LibraryIdentifier> = ids
             .iter()
             .map(|id| LibraryIdentifier {

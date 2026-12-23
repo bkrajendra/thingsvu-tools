@@ -88,6 +88,16 @@ pub fn attach_power_pins(design: &SchematicDesign, library: &BTreeMap<LibraryId,
         }
     }
 
+    // So do labels.
+    named.extend(design.labels.iter().map(|l| (l.position, l.text.as_str())));
+    named.extend(
+        design
+            .global_labels
+            .iter()
+            .chain(&design.hier_labels)
+            .map(|l| (l.position, l.text.as_str())),
+    );
+
     // Net of each wire network: the net of any real pin that touches one of its wires.
     let mut network_net: BTreeMap<usize, usize> = BTreeMap::new();
     for &(at, n) in &pin_points {
@@ -141,6 +151,16 @@ pub fn attach_power_pins(design: &SchematicDesign, library: &BTreeMap<LibraryId,
     for (n, pin) in additions {
         nets[n].pins.push(pin);
     }
+}
+
+/// Puts one sheet's own power symbols and flags on the nets, in place of those the nets came with.
+/// Their references (`#PWR01`) repeat from sheet to sheet, so in a project's nets a reference may
+/// stand for another sheet's symbol.
+pub fn own_power_pins(design: &SchematicDesign, library: &BTreeMap<LibraryId, LibrarySymbol>, nets: &mut [NetInfo]) {
+    for net in nets.iter_mut() {
+        net.pins.retain(|p| !p.reference.starts_with('#'));
+    }
+    attach_power_pins(design, library, nets);
 }
 
 /// The net a point of the sheet is on: the net of a pin at the point, or of any pin on the wires

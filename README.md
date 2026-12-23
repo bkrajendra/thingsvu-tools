@@ -323,22 +323,24 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `journal_list` | The project's journal (`.thingsvu/journal.jsonl`): every applied plan with its checks, DRC before and after, what the server assumed and skipped, the KiCad version, and the files' hashes; recorded reviews and accepted warnings. Filter by tool, kind, date, or part or net |
 | `sch_repair_plan` / `pcb_repair_plan` | One plan for the findings that have a single right answer (a footprint the library symbol names, overlapping text, repeated references; silkscreen on pads or off the board, footprints that differ from their library, stale intent rules, tracks narrower than their intent, dangling vias), built from the existing plans, applied with `sch_apply_plan` or `pcb_apply_plan`, then reviewed again: each finding is reported fixed, remaining, or new. Everything else is listed with its tool. Never touches locked items |
 | `sch_review` | Look at an existing schematic: overlapping parts, wires through parts, and whether it can be tidied; KiCad's ERC and mains, high-voltage, and battery nets and parts; a readiness verdict. Read-only |
-| `sch_tidy_plan` | Plan a cleaner layout for an existing schematic: parts re-laid out, old wires and labels replaced, nets kept identical. Optional hints: `keep`, `place`, `near`. Changes nothing until applied |
-| `sch_describe_layout` | Where every part and pin is (mm), its rotation and body, and the net of each pin. Read-only |
-| `sch_arrange_plan` | Plan moving, turning, mirroring, or deleting named parts. Their wires stay and break until reconnected |
-| `sch_page_plan` | Page size (A5 to A0, ANSI, US, or custom) and orientation, and the title block: title, date, revision, company, comments 1 to 9. Nothing else on the sheet changes; warns when parts would end up off a smaller page |
+| `sch_tidy_plan` | Plan a cleaner layout for an existing schematic: parts re-laid out, old wires and labels replaced, nets kept identical, no doubled power symbols or labels, the drawing kept on its page (or the page size it needs). Works on any sheet (`sheet`), with its global and hierarchical labels. Optional hints: `keep`, `place`, `near`. Changes nothing until applied |
+| `sch_describe_layout` | Where every part and pin is (mm), its rotation and body, and the net of each pin; the wires, labels of every kind, power symbols, junctions, notes, and drawings with their ids. Read-only |
+| `sch_arrange_plan` | Plan moving, turning, mirroring, or deleting named parts, on any sheet. Their wires stay and break until reconnected |
+| `sch_page_plan` | Page size (A5 to A0, ANSI, US, or custom) and orientation, and the title block: title, date, revision, company, comments 1 to 9. Nothing else on the sheet changes; warns when parts would end up off a smaller page. Each sheet has its own (`sheet`) |
+| `sch_shift_plan` | Move the whole drawing of a sheet by an offset, or to the middle of its page, on the grid: every connection stays. For a page that got smaller or larger |
 | `sch_pin_net_plan` | Move one pin to another net, or swap the nets of two pins, changing only those pins' wire, label, or power symbol (a short stub that names the new net); every net is read back from KiCad |
-| `sch_reconnect_plan` | Plan drawing all connections again with the parts where they are, for the circuit as it was before the moves |
+| `sch_reconnect_plan` | Plan drawing all connections of a sheet again with the parts where they are, for the circuit as it was before the moves |
+| `sch_wire_plan` | Draw the wires you name, by pin (`U1.3`, `U1.VCC`) or coordinates, through given corners or along a path it finds, with junctions where needed, and place power symbols. Refuses to touch or join a net you did not name |
 | `sch_declutter_plan` | Find text (part references and values, labels) that runs into other text, a wire, or a part, and plan moving it to a free place; `PWR_FLAG` text that has no room is hidden. Only text changes |
 | `sch_label_plan` | Add, rename, turn, or delete net labels: local, global, or hierarchical (with a shape), on any sheet; a label in a shared sheet is checked in every instance. Refuses a label that would give a net a second name or join two nets by accident |
-| `sch_draw_plan` | Draw rectangles, circles, lines, text notes, and a titled box around named parts (for example "Power supply") |
-| `sch_edit_items_plan` | Delete wires, labels, junctions, notes, and drawings by id, or move labels, notes, and drawings |
+| `sch_draw_plan` | Draw rectangles, circles, lines, text notes, and a titled box around named parts (for example "Power supply"), with line width, style (dashed, dotted), and colour, on any sheet |
+| `sch_edit_items_plan` | Delete wires, labels of every kind, power symbols, junctions, notes, and drawings by id, or move labels, notes, and drawings |
 | `bom_get` | The bill of materials as KiCad groups it, with every custom field. Read-only |
 | `bom_review` | What an order lacks: footprints, part numbers, supplier numbers, inconsistent values; plus a list of lookups to do. Also each part's rating against its rail (capacitor voltage, fuse and ferrite current, resistor power, with derating) and where each part came from and whether it changed since it was checked. No network |
 | `parts_lookup` | The lookups as calls to make on the pcbparts MCP (search by value and package, or by part number) and the fields to record afterwards. Makes no call itself; read-only |
-| `lib_import_plan` / `lib_apply_plan` | Bring a part KiCad's libraries lack into the project's own library: its symbol and footprint (from the pcbparts MCP's `cse_get_kicad`, the zip you download from a vendor site (`zip_path`), or files, any KiCad format) upgraded, named by part number, given its fields (MPN, manufacturer, LCSC, datasheet), checked (pins against pads, courtyard, fab, silkscreen, pad sizes), with a 3D model (a saved file, a KiCad library model, or a marked placeholder box); placed afterwards as `thingsvu:MPN` |
+| `lib_import_plan` / `lib_apply_plan` | Bring a part KiCad's libraries lack into the project's own library: its symbol and footprint (from the pcbparts MCP's `cse_get_kicad`, the zip you download from a vendor site (`zip_path`), or files, any KiCad format) upgraded, named by part number, given its fields (MPN, manufacturer, LCSC, datasheet) and its pins' electrical types (`pin_types`, for vendor symbols with every pin passive), checked (pins against pads, courtyard, fab, silkscreen, pad sizes), with a 3D model (a saved file, a KiCad library model, or a marked placeholder box); placed afterwards as `thingsvu:MPN` |
 | `lib_check` | The same checks on any part in any library. Read-only |
-| `sch_set_fields_plan` | Set fields on many parts at once: part numbers, manufacturer, datasheet, DNP, exclude from BOM (custom fields are added hidden); `source: pcbparts` records a lookup's answers as where the part came from |
+| `sch_set_fields_plan` | Set fields on many parts at once, on any sheet, all or none: part numbers, manufacturer, datasheet, DNP, exclude from BOM (custom fields are added hidden); `source: pcbparts` records a lookup's answers as where the part came from |
 | `sym_search` / `sym_get` | Search the symbol libraries by name, keyword, or description (default footprint and filters, pins, units) and read one symbol's pins without placing it |
 | `fp_search` / `fp_get` | Search the footprint libraries and read a footprint's pads and courtyard |
 | `sch_footprint_plan` | Check every footprint (missing, not in the libraries, no pad for a pin, wrong package) and assign footprints |
@@ -381,7 +383,7 @@ What each can do in detail: [capability matrix](docs/capability-matrix.md).
 | `sch_save` | Save the schematic |
 | `sch_run_erc` | Electrical rules check |
 | `sch_export_netlist` | Write a KiCad netlist |
-| `sch_render` | A PNG of the schematic, cropped to the drawing by default (or the whole page), sized by width or zoom; renders a locked file from a read-only session |
+| `sch_render` | A PNG of the schematic or one of its sheets (`sheet`), cropped to the drawing by default (or the whole page), sized by width or zoom; renders a locked file from a read-only session |
 | `sch_create_demo_circuit` | A two-resistor demo for a quick end-to-end check |
 
 ## Troubleshooting
@@ -471,6 +473,7 @@ How releases are made: [releasing](docs/releasing.md).
 - **Now (also):** estimates from the routed board: each power rail's DC drop to its loads, the current, heat, and temperature rise of its tracks and vias, and each controlled net's impedance as routed, with review findings when they go over the intent
 - **Now (also):** a readiness verdict for the schematic, the board, and the whole design (ready, candidate, blocked, or needs your input) with the tool for each finding, warnings accepted with a reason, a journal in the project of every change and its checks, safety limits for mains, high-voltage, and battery nets, repair plans built from review findings and checked afterwards, and each part's source, checks, and ratings against its rail
 - **Now (also):** pours changed in place with their thermal spokes counted as DRC counts them, zones refilled on save, 3D models placed from plans, reference names turned or shrunk to fit, copper layer types, and new boards from an empty folder
+- **Now (also):** every sheet of a hierarchical schematic changed from one session: tidied without doubled symbols and kept on its page, wired by pin or coordinates, moved as a whole, with fields set on the whole board in one plan and dashed or coloured boxes
 - **Planned (Phase 23):** tested, reusable circuit blocks (an LDO stage, a USB-C sink, I²C pull-ups, decoupling sets), each with a live-tested fixture
 - **Planned (21b, [plan](docs/design-depth-plan.md)):** fuller estimates: pours as resistor grids, part heat, via arrays, crosstalk, and a hand-off to SPICE or a field solver
 - **Later:** 3D enclosure design driven from your PCB, so the whole embedded product comes together in one workflow
