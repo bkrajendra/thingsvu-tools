@@ -289,3 +289,15 @@ Observed with `11.0.0-rc1-260-g57c10c0b43` on Windows, on copies of a seven-shee
 - A netlist writes a flag as a property with no value: `(property (name "dnp"))`, `(property (name "exclude_from_bom"))`.
 - `kicad-cli pcb export step` exits with 2 when a part has only a VRML model, and writes the file without that part.
 - Net-class patterns that are a net's exact name work for names with brackets, slashes, and `~{}` (`Net-(U10-~{RST})`), also after saving and opening again.
+
+## KiCad 11.0.0 (Phase 26, 23 Dec 2026)
+
+Observed on Windows, headless, on copies.
+
+- `CreateDocument` makes a two-layer board with its `.kicad_pro` and `.kicad_prl`. Beside a project that has a schematic it keeps that project's settings.
+- `RefillZones` marks the board modified; the next save writes the fills.
+- A zone sent back through `UpdateItems` keeps its id. Clearance and outline changes hold, and putting the old values back gives the same file, line for line.
+- **A pour has no spoke angle.** The API takes one on a zone and KiCad ignores it; the angle belongs to the pad (`thermal_bridge_angle`).
+- `min_resolved_spokes` is read and set with the board's design rules and saved in `.kicad_pro`.
+- 3D model offsets are millimetres, turns are degrees, and scales are factors, though the API's field names end in `_nm`.
+- The type of a copper layer (`signal`, `power`, …) is not in the API. Changed in the saved file and read with `RevertDocument`, it stays through the next save, and nothing else in the file changes.

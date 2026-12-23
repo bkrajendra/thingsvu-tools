@@ -20,7 +20,7 @@ The `kicad-ai` MCP server (tools such as `session_status`, `sch_plan_changes`, `
 
 Every change is a plan first. Tools ending in `_plan` change nothing.
 
-1. Make the plan (for example `sch_plan_changes`, `sch_tidy_plan`, `pcb_place_plan`, `pcb_route_plan`, `pcb_zone_plan`, `pcb_autoroute_plan`).
+1. Make the plan (for example `sch_plan_changes`, `sch_tidy_plan`, `pcb_place_plan`, `pcb_route_plan`, `pcb_zone_plan`, `pcb_zone_edit_plan`, `pcb_autoroute_plan`).
 2. Show the user what it would do, in plain words: parts, nets, positions, what moves, the measured before and after, and any warnings the plan returned.
 3. Wait for the user's explicit OK. Do not apply a plan the user has not seen and confirmed, and do not treat silence or an earlier OK for a different plan as consent.
 4. Apply it with `sch_apply_plan` or `pcb_apply_plan`, then report what the read-back and checks said (ERC, DRC before and after, any difference). A failed check rolls the change back; say so plainly.

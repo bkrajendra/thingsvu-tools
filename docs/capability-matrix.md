@@ -59,12 +59,14 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Update from the schematic (`pcb_update_from_schematic_plan`, `pcb_apply_plan`; `swap_footprints` replaces placed footprints the schematic names differently) | ipc (`ImportNetlist`, then the library update); flags the schematic does not give roll it back; the board stays unsaved until `pcb_save` | ipc; live in the editor | not available |
 | Checkpoints (`checkpoint_create`, `checkpoint_list`, `checkpoint_diff`, `checkpoint_restore`) | project files copied; a live session's open documents saved to a copy first | refused to restore while the editor has the files open; create and diff work | project files copied |
 | Reload and freshness (`pcb_reload`, `session_reload`, `file_changed_on_disk`) | `RevertDocument` and the file's time and size | the same; not yet tried in the editor | the file is read each time; `read_only` opens a locked file |
-| Outline, moves, placement, footprint attributes, pad and text edits, footprints from the library, silkscreen, routing, pours (`pcb_outline_plan`, `pcb_move_plan`, `pcb_footprint_attrs_plan`, `pcb_footprint_edit_plan`, `pcb_footprint_update_plan`, `pcb_silk_plan`, `pcb_silk_tidy_plan`, `pcb_stitch_plan`, `pcb_place_plan`, `pcb_route_plan`, `pcb_track_edit_plan`, `pcb_rules_plan`, `pcb_zone_plan`, `pcb_apply_plan`) | ipc, one commit; unsaved until `pcb_save` | ipc, one commit (one undo step); not yet tried live | not available (D3) |
+| Outline, moves, placement, footprint attributes, pad and text edits, footprints from the library, silkscreen, routing, pours (`pcb_outline_plan`, `pcb_move_plan`, `pcb_footprint_attrs_plan`, `pcb_footprint_edit_plan`, `pcb_footprint_update_plan`, `pcb_silk_plan`, `pcb_silk_tidy_plan`, `pcb_stitch_plan`, `pcb_place_plan`, `pcb_route_plan`, `pcb_track_edit_plan`, `pcb_rules_plan`, `pcb_zone_plan`, `pcb_zone_edit_plan`, `pcb_apply_plan`) | ipc, one commit; unsaved until `pcb_save` | ipc, one commit (one undo step); not yet tried live | not available (D3) |
 | Rollback of a board change that fails its checks | ipc (snapshot and restore, one commit) | ipc (one more undo step) | not applicable |
 | Autoroute (`pcb_autoroute_plan`, optional Freerouting; `nets`, `exclude_nets`, `keep_existing`) | kicad_cli export of a snapshot, the DSN edited as text, Freerouting (stops at the time limit and keeps its result; its process tree ended 45 s later), ipc import | same; not yet tried live | not available |
 | Manufacturing outputs (`pcb_export`, `pcb_fab_package`) | kicad_cli on a snapshot; read back with `kicad-cli gerber info` | same; not yet tried live | kicad_cli on the file (read-back of Gerbers needs a KiCad 11 `kicad-cli`; not yet tried on a KiCad 10 board) |
 | Mechanical model (`pcb_mechanical_info`) | project_file (`kicad-sexpr`) on a snapshot | same | project_file |
-| Save (`pcb_save`) | ipc | ipc | not applicable |
+| Save (`pcb_save`; `refill_zones`) | ipc | ipc; the refill not yet tried live | not applicable |
+| New board (`pcb_open` `create: true`) | ipc (`CreateDocument`) | refused | refused |
+| Thermal spokes per pad (`pcb_connectivity` `spokes: true`) | ipc (filled shapes) | same; not yet tried live | not available |
 
 
 ## Board setup and jobs (Phase 19)
@@ -72,6 +74,7 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Capability | Headless | GUI | File |
 |---|---|---|---|
 | Stackup and layer count (`pcb_stackup_plan`) | ipc (`SetBoardEnabledLayers`), then project_file: saved, stackup written, reloaded (`UpdateBoardStackup` is unhandled); no unsaved changes | unavailable: the reload would drop the editor's work | project_file; the layer count cannot change |
+| Layer types (`pcb_rules_plan` `layer_types`) | project_file: the saved board's layer lines, then `RevertDocument`; no unsaved changes | unavailable: the reload would drop the editor's work | project_file |
 | Custom rules (`pcb_rules_plan` `custom_rules`) | ipc (`SetCustomDesignRules`; KiCad checks the condition) | ipc | project_file (`.kicad_dru`, checked by kicad_cli DRC on a copy) |
 | Severities and predefined sizes | ipc (`SetBoardDesignRules`) | ipc | project_file (`.kicad_pro`) |
 | Jobs (`background: true`, `job_status`, `job_wait`, `job_cancel`) | server | server | server |
