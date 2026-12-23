@@ -7,7 +7,7 @@
 //! changes neither a tool's result nor when it comes. Each event carries the whole document, so
 //! one that was lost or merged with another leaves the viewer behind, never wrong.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -37,6 +37,8 @@ const OPERATIONS: usize = 50;
 /// What a tool does to the document of its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Effect {
+    /// Makes a new document and opens it.
+    Creates,
     Edits,
     Saves,
     /// Closes the document or reads its file again.
@@ -44,8 +46,9 @@ enum Effect {
 }
 
 /// The tools that change a design, save it, or let it go.
-fn effect_of(tool: &str) -> Option<Effect> {
+fn effect_of(tool: &str, args: &Map<String, Value>) -> Option<Effect> {
     Some(match tool {
+        "session_open" | "pcb_open" if args.get("create") == Some(&Value::Bool(true)) => Effect::Creates,
         "sch_apply_plan" | "sch_set_field" | "sch_create_demo_circuit" | "pcb_apply_plan" => Effect::Edits,
         "sch_save" | "pcb_save" => Effect::Saves,
         "session_close" | "session_reload" | "pcb_close" | "pcb_reload" | "checkpoint_restore" => Effect::Reverts,
@@ -114,19 +117,26 @@ struct Calls {
     started: AtomicU64,
     /// Changes that found the queue full, and calls that never finished.
     missed: AtomicU64,
-    idle: Notify,
+    ended: Notify,
 }
 
 impl Calls {
+    /// If no such call runs, how many have started. As long as that number stays, none has since.
+    fn idle(&self) -> Option<u64> {
+        // Read first: a call that starts between the two is seen in one of them.
+        let started = self.started.load(Ordering::SeqCst);
+        (self.running.load(Ordering::SeqCst) == 0).then_some(started)
+    }
+
     async fn wait_until_idle(&self) {
         loop {
-            let idle = self.idle.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            if self.running.load(Ordering::SeqCst) == 0 {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.idle().is_some() {
                 return;
             }
-            idle.await;
+            ended.await;
         }
     }
 }
@@ -146,7 +156,7 @@ impl Drop for Running {
             self.calls.missed.fetch_add(1, Ordering::SeqCst);
         }
         if self.calls.running.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.calls.idle.notify_waiters();
+            self.calls.ended.notify_waiters();
         }
     }
 }
@@ -163,7 +173,7 @@ impl Viewer {
             id: format!("{}-{}", std::process::id(), random()),
             viewers: BTreeMap::new(),
             pending: BTreeMap::new(),
-            unsaved: BTreeSet::new(),
+            unsaved: BTreeMap::new(),
         };
         tokio::spawn(publisher.run(messages));
         Self { queue, calls }
@@ -194,7 +204,7 @@ impl KicadAiServer {
     /// Before a tool: nothing for most of them, and for all when the viewer is off.
     pub(super) async fn viewer_before(&self, tool: &str, args: &Map<String, Value>) -> Option<Running> {
         let viewer = self.state.viewer.get()?;
-        let effect = effect_of(tool)?;
+        let effect = effect_of(tool, args)?;
         viewer.calls.running.fetch_add(1, Ordering::SeqCst);
         viewer.calls.started.fetch_add(1, Ordering::SeqCst);
         let mut running = Running {
@@ -221,13 +231,19 @@ impl KicadAiServer {
         let (Some(viewer), Some(envelope)) = (self.state.viewer.get(), result.structured_content.as_ref()) else {
             return;
         };
-        running.settled = true;
+        // A restore can fail after it replaced some files, so every document is looked at again.
+        running.settled = tool != "checkpoint_restore" || envelope["ok"] == Value::Bool(true);
         // This tool only plans unless it is told to apply.
         let planned = tool == "sch_create_demo_circuit" && args.get("apply") != Some(&Value::Bool(true));
         if planned || !changed_something(envelope) {
             return;
         }
         let mut documents: Vec<_> = running.document.iter().cloned().collect();
+        if running.effect == Effect::Creates {
+            if let Some(id) = envelope["result"]["session_id"].as_str() {
+                documents.extend(self.state.opened(id).await);
+            }
+        }
         // A restored checkpoint names the sessions it read again.
         for id in envelope["result"]["sessions_reloaded"].as_array().into_iter().flatten() {
             if let Some(id) = id.as_str().filter(|id| documents.iter().all(|d| d.session != *id)) {
@@ -253,6 +269,7 @@ impl KicadAiServer {
     pub(super) fn start_viewer(&self) {
         match viewers_dir() {
             Some(dir) => {
+                tracing::info!(folder = %dir.display(), "looking for viewers registered here");
                 let viewer = Viewer::start(Arc::downgrade(&self.state), dir);
                 let _ = self.state.viewer.set(viewer);
             }
@@ -264,9 +281,12 @@ impl KicadAiServer {
     pub async fn stop_viewer(&self) {
         let Some(viewer) = self.state.viewer.get() else { return };
         let (done, finished) = oneshot::channel();
-        if viewer.queue.try_send(Message::Stop(done)).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), finished).await;
-        }
+        let stop = async {
+            if viewer.queue.send(Message::Stop(done)).await.is_ok() {
+                let _ = finished.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), stop).await;
     }
 }
 
@@ -369,13 +389,15 @@ struct Publisher {
     viewers: BTreeMap<String, Attached>,
     /// By session.
     pending: BTreeMap<String, Pending>,
-    /// Sessions last reported with unsaved changes. The user may save those in the editor.
-    unsaved: BTreeSet<String>,
+    /// The documents last reported with unsaved changes, by session. The user may save those in the
+    /// editor.
+    unsaved: BTreeMap<String, Opened>,
 }
 
 impl Publisher {
     async fn run(mut self, mut messages: mpsc::Receiver<Message>) {
         let mut beat = tokio::time::interval(BEAT);
+        let calls = self.calls.clone();
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let mut stop = None;
@@ -386,6 +408,8 @@ impl Publisher {
                     Some(Message::Changed(change)) => self.note(change),
                 },
                 _ = beat.tick() => self.beat().await,
+                // Waiting here and not while publishing keeps the beat going through a long call.
+                _ = calls.wait_until_idle(), if !self.pending.is_empty() => {}
             }
             // Calls that ended meanwhile go into the same event.
             while let Ok(message) = messages.try_recv() {
@@ -428,9 +452,25 @@ impl Publisher {
     /// Has every open document looked at again.
     async fn note_everything(&mut self) {
         let Some(server) = self.server.upgrade() else { return };
+        let opened = server.all_opened().await;
+        self.note_closed(&opened);
         self.note(Change {
-            documents: server.all_opened().await,
+            documents: opened,
             effect: Effect::Edits,
+            operation: None,
+        });
+    }
+
+    /// Takes back what was shown unsaved of documents that are no longer open, in case the note of
+    /// their closing was lost.
+    fn note_closed(&mut self, opened: &[Opened]) {
+        let closed = self.unsaved.iter().filter(|(session, _)| {
+            !self.pending.contains_key(*session) && opened.iter().all(|d| d.session != **session)
+        });
+        let documents: Vec<_> = closed.map(|(_, document)| document.clone()).collect();
+        self.note(Change {
+            documents,
+            effect: Effect::Reverts,
             operation: None,
         });
     }
@@ -439,6 +479,7 @@ impl Publisher {
     async fn beat(&mut self) {
         let Some(server) = self.server.upgrade() else { return };
         let opened = server.all_opened().await;
+        self.note_closed(&opened);
         let found = registrations(&self.folder);
         self.viewers.retain(|id, _| found.iter().any(|r| r.instance_id == *id));
         for registration in found {
@@ -477,7 +518,7 @@ impl Publisher {
         }
         let waiting: Vec<_> = opened
             .into_iter()
-            .filter(|d| self.unsaved.contains(&d.session) && !self.pending.contains_key(&d.session))
+            .filter(|d| self.unsaved.contains_key(&d.session) && !self.pending.contains_key(&d.session))
             .collect();
         for document in waiting {
             if unsaved_changes(&server, &document).await == Some(false) {
@@ -501,16 +542,17 @@ impl Publisher {
             // With no viewer there is nothing to prepare. One that comes later gets the state then.
             if shown {
                 let Some(state) = self.state_of(&pending.document, pending.effect).await else {
-                    // Changed again meanwhile. That call leaves its own note, or the next beat
-                    // brings this round again.
+                    // Being changed. It is tried again once that is over.
                     continue;
                 };
                 if state["is"] == "unsaved" || state["is"] == "unavailable" {
-                    self.unsaved.insert(session.clone());
+                    self.unsaved.insert(session.clone(), pending.document.clone());
                 } else {
                     self.unsaved.remove(&session);
                 }
                 self.send(&session, state).await;
+            } else {
+                self.unsaved.remove(&session);
             }
             self.pending.remove(&session);
         }
@@ -546,20 +588,21 @@ impl Publisher {
         }
     }
 
-    /// The document as the viewer is to show it. `None` when it changed while it was copied.
+    /// The document as the viewer is to show it. `None` when a call may be changing it.
     async fn state_of(&self, document: &Opened, effect: Effect) -> Option<Value> {
-        if effect == Effect::Reverts {
+        let before = self.calls.idle()?;
+        let server = self.server.upgrade()?;
+        let at_rest = json!({ "is": if effect == Effect::Reverts { "reverted" } else { "saved" } });
+        if session_of(&server, document).await.is_none() {
             return Some(json!({ "is": "reverted" }));
         }
-        self.calls.wait_until_idle().await;
-        let before = self.calls.started.load(Ordering::SeqCst);
-        let server = self.server.upgrade()?;
         let unsaved = unsaved_changes(&server, document).await;
-        let state = if unsaved == Some(false) || (unsaved.is_none() && effect == Effect::Saves) {
-            json!({ "is": "saved" })
+        // An edit may have followed a save or a reload, so what KiCad says comes first.
+        let state = if unsaved == Some(false) || (unsaved.is_none() && effect != Effect::Edits) {
+            at_rest
         } else {
             match copied(&server, document).await {
-                Ok(Copied::SameAsFile) => json!({ "is": "saved" }),
+                Ok(Copied::SameAsFile) => at_rest,
                 Ok(Copied::Differs(content)) => json!({ "is": "unsaved", "content": content }),
                 Err(message) => json!({ "is": "unavailable", "message": message }),
             }
@@ -680,7 +723,8 @@ fn registrations(folder: &Path) -> Vec<Registration> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .filter_map(|p| serde_json::from_slice::<Registration>(&std::fs::read(p).ok()?).ok())
-        .filter(|r| r.protocol == PROTOCOL)
+        // The credential goes into a header as it is.
+        .filter(|r| r.protocol == PROTOCOL && r.credential.chars().all(|c| c.is_ascii_alphanumeric()))
         .collect()
 }
 
@@ -746,6 +790,28 @@ mod tests {
             (&example["protocol"], &example["document"]),
             (&json!(PROTOCOL), &json!(Kind::Board.name()))
         );
+    }
+
+    #[tokio::test]
+    async fn a_document_closed_unnoticed_is_taken_back() {
+        let server = KicadAiServer::new(Default::default());
+        let document = Opened {
+            session: "s1".into(),
+            kind: Kind::Board,
+            dir: "/p".into(),
+            name: "demo".into(),
+        };
+        let mut publisher = Publisher {
+            server: Arc::downgrade(&server.state),
+            calls: Arc::default(),
+            folder: "/nowhere".into(),
+            id: "test".into(),
+            viewers: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            unsaved: BTreeMap::from([("s1".to_owned(), document)]),
+        };
+        publisher.beat().await;
+        assert_eq!(publisher.pending["s1"].effect, Effect::Reverts);
     }
 
     #[tokio::test]
