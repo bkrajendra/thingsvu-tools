@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = r"usage: kicad-ai-mcp [--kicad-cli <path>]... [--read-only] [--freerouting <path>] [--java <path>]
                     [--log-dir <path>] [--no-log-file] [--no-journal]
+                    [--viewer]
 
 MCP server for KiCad over stdio. Logs go to stderr and to a daily rotating file (the last 7 days
 are kept); set RUST_LOG to change the level.
@@ -23,6 +24,8 @@ are kept); set RUST_LOG to change the level.
   --java <path>        Java for a Freerouting jar (or $THINGSVU_JAVA, $JAVA_HOME, the PATH)
   --no-journal         do not keep each project's journal of applied plans (.thingsvu/journal.jsonl;
                        or THINGSVU_JOURNAL=off, or journal: false in config.json)
+  --viewer             show applied changes, also unsaved ones, in a running Tamra (a separate viewer;
+                       or THINGSVU_VIEWER=on, or viewer: true in config.json); off by default
   --log-dir <path>     folder for log files (default: %LOCALAPPDATA%\thingsvu\kicad-ai\logs on
                        Windows, ~/.local/state/thingsvu/kicad-ai/logs elsewhere, or $THINGSVU_LOG_DIR)
   --no-log-file        log to stderr only
@@ -51,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--log-dir" => log_dir = Some(PathBuf::from(args.next().ok_or("--log-dir needs a path")?)),
             "--no-log-file" => log_dir = None,
             "--no-journal" => options.no_journal = true,
+            "--viewer" => options.viewer = true,
             "--help" | "-h" => {
                 eprintln!("{USAGE}");
                 return Ok(());
@@ -78,6 +82,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "false"))
     {
         options.no_journal = true;
+    }
+    if settings
+        .as_ref()
+        .and_then(|s| s.get("viewer"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        options.viewer = true;
+    }
+    if let Ok(v) = std::env::var("THINGSVU_VIEWER") {
+        options.viewer = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true");
     }
     let mut derating_note = None;
     if let Some(d) = settings.as_ref().and_then(|s| s.get("derating")) {
@@ -138,12 +153,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         version = env!("CARGO_PKG_VERSION"),
         read_only = options.read_only,
         journal = !options.no_journal,
+        viewer = options.viewer,
         freerouting = ?options.freerouting.as_ref().map(|f| f.program.display().to_string()),
         log_dir = ?log_dir,
         "kicad-ai-mcp starting on stdio"
     );
-    let service = KicadAiServer::new(options).serve(rmcp::transport::stdio()).await?;
+    let server = KicadAiServer::new(options);
+    let service = server.clone().serve(rmcp::transport::stdio()).await?;
     let reason = service.waiting().await?;
+    server.stop_viewer().await;
     tracing::info!(?reason, "kicad-ai-mcp stopped");
     Ok(())
 }

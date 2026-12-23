@@ -38,6 +38,8 @@ mod readiness_tools;
 mod repair_tools;
 #[path = "vendor_zip.rs"]
 mod vendor_zip;
+#[path = "viewer.rs"]
+mod viewer;
 
 const INSTRUCTIONS: &str =
     "KiCad schematic and board tools. Asked whether a design is done or ready to order, call \
@@ -112,6 +114,8 @@ pub struct Options {
     pub no_journal: bool,
     /// How far under their ratings parts must work (Y5).
     pub derating: kicad_domain::ratings::Derating,
+    /// Show applied changes in a running Tamra viewer.
+    pub viewer: bool,
 }
 
 /// The circuit as it was before parts of a sheet were moved.
@@ -178,6 +182,8 @@ struct State {
     plan_notes: Mutex<BTreeMap<String, readiness_tools::PlanNote>>,
     /// Repair plans waiting to be applied (Phase 22.4).
     repairs: Mutex<BTreeMap<String, repair_tools::RepairPending>>,
+    /// Shows changes in a running viewer; empty when that is off.
+    viewer: std::sync::OnceLock<viewer::Viewer>,
 }
 
 #[derive(Clone)]
@@ -1307,8 +1313,10 @@ fn from_cli(session: &AnySession) -> Vec<Provenance> {
 }
 
 impl KicadAiServer {
+    /// With `options.viewer`, it must be called within a Tokio runtime.
     pub fn new(options: Options) -> Self {
-        Self {
+        let show = options.viewer;
+        let server = Self {
             state: Arc::new(State {
                 options,
                 installs: OnceCell::new(),
@@ -1322,6 +1330,7 @@ impl KicadAiServer {
                 jobs: jobs::Jobs::default(),
                 plan_notes: Mutex::new(BTreeMap::new()),
                 repairs: Mutex::new(BTreeMap::new()),
+                viewer: std::sync::OnceLock::new(),
             }),
             tool_router: Self::tool_router()
                 + Self::pcb_router()
@@ -1333,7 +1342,11 @@ impl KicadAiServer {
                 + Self::estimate_router()
                 + Self::readiness_router()
                 + Self::repair_router(),
+        };
+        if show {
+            server.start_viewer();
         }
+        server
     }
 
     async fn installs(&self) -> &[KicadInstall] {
@@ -4075,10 +4088,14 @@ impl ServerHandler for KicadAiServer {
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let name = request.name.to_string();
         let args = request.arguments.clone().unwrap_or_default();
+        let running = self.viewer_before(&name, &args).await;
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let response = self.tool_router.call(tcc).await?;
         if let rmcp::model::CallToolResponse::Complete(result) = &response {
             self.after_tool(&name, &args, result).await;
+            if let Some(running) = running {
+                self.viewer_after(running, &name, &args, result).await;
+            }
         }
         Ok(response)
     }

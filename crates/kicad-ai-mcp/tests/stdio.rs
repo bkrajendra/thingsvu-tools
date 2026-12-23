@@ -23,8 +23,13 @@ impl Mcp {
     }
 
     async fn start_with(args: &[&str]) -> Self {
+        Self::start_in(args, &[]).await
+    }
+
+    async fn start_in(args: &[&str], env: &[(&str, &std::path::Path)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_kicad-ai-mcp"))
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -11104,4 +11109,114 @@ async fn live_board_steps_need_no_file_edits() {
     );
     assert_eq!(fab["ok"], true, "{fab}");
     println!("P27 steps copy kept at {}", dir.display());
+}
+
+/// Reads one request, and gives its path and JSON body.
+#[cfg(unix)]
+async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Value) {
+    let mut reader = BufReader::new(stream);
+    let mut path = String::new();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if path.is_empty() {
+            path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+        }
+        if let Some(n) = line.strip_prefix("Content-Length: ") {
+            length = n.trim().parse().unwrap();
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
+        .await
+        .unwrap();
+    (path, serde_json::from_slice(&body).unwrap())
+}
+
+/// A viewer is told of changes, and one that stops answering holds nothing up.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_viewer_is_told_of_changes_and_cannot_delay_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-viewer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("viewers")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    // Enough of a kicad-cli to open a file session.
+    let cli = dir.join("kicad-cli");
+    std::fs::write(&cli, "#!/bin/sh\necho 'Version: 11.0.0, release build'\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let board = dir.join("demo.kicad_pcb");
+    std::fs::write(&board, "(kicad_pcb (version 20260206) (generator \"pcbnew\"))").unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registration = json!({
+        "protocol": "tamra.viewer.bridge/v1", "instanceId": "viewer-1", "credential": "secret",
+        "port": listener.local_addr().unwrap().port(), "project": { "dir": dir, "name": "demo" },
+    });
+    std::fs::write(dir.join("viewers/viewer-1.json"), registration.to_string()).unwrap();
+
+    let mut mcp = Mcp::start_in(
+        &[
+            "--viewer",
+            "--no-log-file",
+            "--no-journal",
+            "--kicad-cli",
+            cli.to_str().unwrap(),
+        ],
+        &[("TAMRA_VIEWERS_DIR", &dir.join("viewers"))],
+    )
+    .await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": board, "provider": "file" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+
+    // The viewer answers until it has the event of the reload, then takes requests and says nothing.
+    let viewer = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (path, body) = read_request(&mut stream).await;
+            let done = body["state"]["is"] == "reverted";
+            seen.push((path, body));
+            if done {
+                return (listener, stream, seen);
+            }
+            let answer = json!({ "instanceId": "viewer-1", "acknowledged": 0 }).to_string();
+            let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}", answer.len());
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    // It looks for viewers every five seconds.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let reloaded = mcp.call("pcb_reload", json!({ "session": id })).await;
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+    let (_listener, _silent, seen) = tokio::time::timeout(Duration::from_secs(10), viewer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen[0].0, "/bridge/v1/attach");
+    // The state on attaching, then the change.
+    let events: Vec<_> = seen.iter().filter(|(p, _)| p == "/bridge/v1/events").collect();
+    let told: Vec<_> = events
+        .iter()
+        .map(|(_, e)| (e["sequence"].as_u64().unwrap(), e["state"]["is"].as_str().unwrap()))
+        .collect();
+    assert_eq!(told, [(1, "saved"), (2, "reverted")]);
+    assert_eq!(events[0].1["document"], "board");
+
+    // The request above is never answered.
+    let started = std::time::Instant::now();
+    for _ in 0..80 {
+        assert_eq!(mcp.call("pcb_reload", json!({ "session": id })).await["ok"], true);
+    }
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(mcp.child.try_wait().unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

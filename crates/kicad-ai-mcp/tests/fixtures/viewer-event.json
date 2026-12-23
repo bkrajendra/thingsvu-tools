@@ -1,0 +1,17 @@
+{
+  "protocol": "tamra.viewer.bridge/v1",
+  "publisherId": "c1d2e3f4",
+  "sequence": 7,
+  "document": "board",
+  "state": { "is": "unsaved", "content": "(kicad_pcb (version 20260206) (generator \"pcbnew\"))" },
+  "operations": [
+    {
+      "tool": "pcb_apply_plan",
+      "summary": "pcb_move_plan: move",
+      "status": "verified",
+      "objects": ["U1", "C4"],
+      "at": "2026-12-23T19:40:00Z"
+    }
+  ],
+  "missed": 0
+}
