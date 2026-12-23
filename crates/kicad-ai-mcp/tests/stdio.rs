@@ -10072,24 +10072,70 @@ async fn live_dense_board_pours_models_names_and_layers() {
         1,
         "{plan}"
     );
+    // More clearance can starve pads; the apply then puts the pour back.
     let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
-    assert_eq!(applied["result"]["verified"], true, "{applied}");
     println!(
-        "P26 spokes after the clearance: {}",
-        applied["result"]["thermal_spokes"]
+        "P26 clearance {clearance}: verified {}, rolled back {}, DRC before {} after {}, too few {}",
+        applied["result"]["verified"],
+        applied["result"]["rolled_back"],
+        applied["result"]["drc"]["by_type_before"],
+        applied["result"]["drc"]["by_type_after"],
+        applied["result"]["thermal_spokes"]["too_few"]
     );
+    println!("P26 new violations {}", applied["result"]["drc"]["new_violations"]);
+    assert_eq!(
+        applied["result"]["thermal_spokes"]["too_few"].as_array().unwrap().len() as u64,
+        applied["result"]["drc"]["by_type_after"]["starved_thermal"]
+            .as_u64()
+            .unwrap_or(0),
+    );
+    fn same_pours(want: &[Value], got: &Value) {
+        let got = got["result"]["pours"].as_array().unwrap();
+        assert_eq!(want.len(), got.len());
+        for (w, a) in want.iter().zip(got) {
+            for (name, value) in w.as_object().unwrap() {
+                let same = match (value.as_f64(), a[name].as_f64()) {
+                    (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+                    _ => value == &a[name],
+                };
+                assert!(same, "{name}: {value} became {}", a[name]);
+            }
+        }
+    }
+    if applied["result"]["rolled_back"] == true {
+        let after = mcp.call("pcb_zone_edit_plan", session.clone()).await;
+        same_pours(&pours, &after);
+        let plan = mcp
+            .call(
+                "pcb_zone_edit_plan",
+                json!({ "session_id": id, "zones": [{ "zone": one["id"], "clearance_mm": clearance }] }),
+            )
+            .await;
+        let kept = mcp
+            .call(
+                "pcb_apply_plan",
+                json!({ "session_id": id, "plan_id": plan["result"]["plan_id"], "confirm": true,
+                    "idempotency_key": key(), "keep_if_unverified": true }),
+            )
+            .await;
+        assert_eq!(kept["result"]["applied"], true, "{kept}");
+    } else {
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+    }
     let after = mcp.call("pcb_zone_edit_plan", session.clone()).await;
     let mut want = pours.clone();
     want[0]["clearance"] = json!(clearance);
-    for (w, a) in want.iter().zip(after["result"]["pours"].as_array().unwrap()) {
-        for (name, value) in w.as_object().unwrap() {
-            let same = match (value.as_f64(), a[name].as_f64()) {
-                (Some(x), Some(y)) => (x - y).abs() < 1e-6,
-                _ => value == &a[name],
-            };
-            assert!(same, "{name}: {value} became {}", a[name]);
-        }
-    }
+    same_pours(&want, &after);
+    let plan = mcp
+        .call(
+            "pcb_zone_edit_plan",
+            json!({ "session_id": id, "zones": [{ "zone": one["id"], "clearance_mm": one["clearance"] }] }),
+        )
+        .await;
+    let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let after = mcp.call("pcb_zone_edit_plan", session.clone()).await;
+    same_pours(&pours, &after);
 
     // P1: a save with a refill needs no refill for DRC.
     let saved = mcp

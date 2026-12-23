@@ -4,7 +4,7 @@
 //! every two places where the filled copper crosses that ring are one spoke. A track of the net
 //! that leaves the pad into the pour counts as one when there are too few.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -85,7 +85,8 @@ fn grown(poly: &[Point], d: f64) -> Vec<Point> {
     out
 }
 
-/// How often the closed line `contour` crosses the closed line `ring`, whose box is `near`.
+/// How often the closed line `contour` crosses the closed line `ring`, whose box is `near`. Two
+/// crossings at one point count once: a fill with holes is one line that runs to each hole and back.
 fn crossings(contour: &[Point], ring: &[Point], near: Rect) -> usize {
     let side = |a: Point, b: Point, p: Point| {
         let v = |q: Point| ((q.x.0 - a.x.0) as i128, (q.y.0 - a.y.0) as i128);
@@ -93,9 +94,11 @@ fn crossings(contour: &[Point], ring: &[Point], near: Rect) -> usize {
         bx * py - by * px > 0
     };
     let n = contour.len();
-    let mut found = 0;
+    let mut found = BTreeSet::new();
     for i in 0..n {
         let (a, b) = (contour[i], contour[(i + 1) % n]);
+        // The same way round for the way to a hole and back, so both give the same point.
+        let (a, b) = if (a.x, a.y) <= (b.x, b.y) { (a, b) } else { (b, a) };
         if a.x.0.max(b.x.0) < near.min.x.0
             || a.x.0.min(b.x.0) > near.max.x.0
             || a.y.0.max(b.y.0) < near.min.y.0
@@ -106,11 +109,15 @@ fn crossings(contour: &[Point], ring: &[Point], near: Rect) -> usize {
         for j in 0..ring.len() {
             let (c, d) = (ring[j], ring[(j + 1) % ring.len()]);
             if side(a, b, c) != side(a, b, d) && side(c, d, a) != side(c, d, b) {
-                found += 1;
+                let f = |p: Point| (p.x.0 as f64, p.y.0 as f64);
+                let ((ax, ay), (bx, by), (cx, cy), (dx, dy)) = (f(a), f(b), f(c), f(d));
+                let (ux, uy, vx, vy) = (bx - ax, by - ay, dx - cx, dy - cy);
+                let t = ((cx - ax) * vy - (cy - ay) * vx) / (ux * vy - uy * vx);
+                found.insert(((ax + t * ux).round() as i64, (ay + t * uy).round() as i64));
             }
         }
     }
-    found
+    found.len()
 }
 
 /// How a pour meets a pad: the pad's own setting, else its footprint's, else the pour's. Returns the
@@ -184,11 +191,12 @@ pub fn count_spokes(
                 if spokes + to_islands == 0 {
                     continue;
                 }
+                // As KiCad counts them: a through-hole pad's tracks on its other layers too.
                 if spokes < fewest_allowed {
                     spokes += board
                         .tracks
                         .iter()
-                        .filter(|t| t.net == fill.net && t.layer == fill.layer)
+                        .filter(|t| t.net == fill.net && pad.outlines.contains_key(&t.layer))
                         .filter(|t| match (contains(&ring, t.start), contains(&ring, t.end)) {
                             (true, _) => fill.covers(t.end),
                             (_, true) => fill.covers(t.start),
@@ -404,6 +412,22 @@ mod tests {
         let one = || fill(true, false, false, false);
         assert_eq!(of_r1(&b, pour(PadConnection::Thermal), one(), 2), Some(2));
         assert_eq!(of_r1(&b, pour(PadConnection::Thermal), one(), 1), Some(1));
+        // A track on another layer counts for a pad that is there too.
+        b.0.tracks[0].layer = "B.Cu".into();
+        assert_eq!(of_r1(&b, pour(PadConnection::Thermal), one(), 2), Some(1));
+        let outline = b.0.footprints[0].pads[0].outlines["F.Cu"].clone();
+        b.0.footprints[0].pads[0].outlines.insert("B.Cu".into(), outline);
+        assert_eq!(of_r1(&b, pour(PadConnection::Thermal), one(), 2), Some(2));
+    }
+
+    #[test]
+    fn the_way_to_a_hole_and_back_is_no_spoke() {
+        let ring = rect(-1.0, -1.0, 1.0, 1.0);
+        let there = [p(-3.0, 0.1), p(3.0, 0.4), p(-3.0, 0.1)];
+        assert_eq!(
+            crossings(&there, &ring, Rect::from_points(ring.iter().copied()).unwrap()),
+            2
+        );
     }
 
     #[test]
