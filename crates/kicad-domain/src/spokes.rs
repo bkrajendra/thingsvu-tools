@@ -127,6 +127,26 @@ fn touches(a: &[Point], b: &[Point]) -> bool {
         || Rect::from_points(b.iter().copied()).is_some_and(|near| crossings(a, b, near) > 0)
 }
 
+/// Is `p` on the copper of `fill` or on its edge? A spoke's fill often ends exactly at a pad's
+/// centre, where a track starts too.
+fn meets(fill: &ZoneFill, p: Point) -> bool {
+    let on_edge = |line: &Vec<Point>| {
+        (0..line.len()).any(|i| {
+            let (a, b) = (line[i], line[(i + 1) % line.len()]);
+            let v = |q: Point| ((q.x.0 - a.x.0) as f64, (q.y.0 - a.y.0) as f64);
+            let ((bx, by), (px, py)) = (v(b), v(p));
+            let l = bx * bx + by * by;
+            let t = if l > 0.0 {
+                ((px * bx + py * by) / l).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (px - t * bx).hypot(py - t * by) <= 1.0
+        })
+    };
+    fill.covers(p) || fill.pieces.iter().chain(fill.holes.iter().flatten()).any(on_edge)
+}
+
 /// How a pour meets a pad: the pad's own setting, else its footprint's, else the pour's. Returns the
 /// thermal gap when it is by spokes.
 fn thermal_gap(pour: &Pour, pad: &BoardPad, own: &crate::board_detail::PadDetail, footprint: &str) -> Option<Nm> {
@@ -214,8 +234,8 @@ pub fn count_spokes(
                         .iter()
                         .filter(|t| t.net == fill.net && pad.outlines.contains_key(&t.layer))
                         .filter(|t| match (contains(&ring, t.start), contains(&ring, t.end)) {
-                            (true, _) => fill.covers(t.end),
-                            (_, true) => fill.covers(t.start),
+                            (true, _) => meets(fill, t.end),
+                            (_, true) => meets(fill, t.start),
                             _ => false,
                         })
                         .count();
@@ -434,6 +454,14 @@ mod tests {
         let outline = b.0.footprints[0].pads[0].outlines["F.Cu"].clone();
         b.0.footprints[0].pads[0].outlines.insert("B.Cu".into(), outline);
         assert_eq!(of_r1(&b, pour(PadConnection::Thermal), one(), 2), Some(2));
+    }
+
+    #[test]
+    fn a_track_that_ends_on_the_edge_of_the_copper_meets_it() {
+        let f = fill(true, true, true, true);
+        assert!(!f.covers(p(10.0, 5.0)) || !f.covers(p(-10.0, 5.0)));
+        assert!(meets(&f, p(10.0, 5.0)) && meets(&f, p(-10.0, 5.0)));
+        assert!(!meets(&f, p(10.1, 5.0)));
     }
 
     #[test]

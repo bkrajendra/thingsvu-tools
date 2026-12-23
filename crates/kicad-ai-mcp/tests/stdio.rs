@@ -10171,11 +10171,15 @@ async fn live_dense_board_pours_models_names_and_layers() {
         "P26 spokes: {} pads, by count {}",
         spokes["summary"]["counted"], spokes["summary"]["by_count"]
     );
-    let counted: std::collections::BTreeSet<String> = spokes["summary"]["too_few"]
+    // Per pad and layer. DRC gives the number unless some spokes go to an isolated piece.
+    let counted: std::collections::BTreeMap<String, u64> = spokes["summary"]["too_few"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| format!("{} {}", s["pad"].as_str().unwrap(), s["spokes"]))
+        .map(|s| {
+            let on = format!("{} {}", s["pad"].as_str().unwrap(), s["layer"].as_str().unwrap());
+            (on, s["spokes"].as_u64().unwrap())
+        })
         .collect();
     let r = mcp
         .call(
@@ -10183,14 +10187,18 @@ async fn live_dense_board_pours_models_names_and_layers() {
             json!({ "session_id": id, "refill_zones": false, "types": ["starved_thermal"], "limit": 1000 }),
         )
         .await;
-    let starved: std::collections::BTreeSet<String> = r["result"]["violations"]
+    let starved: std::collections::BTreeMap<String, Option<u64>> = r["result"]["violations"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| {
-            // "... actual 2)" and "PTH pad 1 [GND] of J1" / "Pad 3 [GND] of C1 on F.Cu".
+            // "(layer F.Cu; ... actual 2)", and "PTH pad 1 [GND] of J1" or "Pad 3 [GND] of C1 on F.Cu".
             let text = v["description"].as_str().unwrap();
-            let actual = text.rsplit("actual ").next().unwrap().trim_end_matches(')');
+            let layer = text.split("(layer ").nth(1).unwrap().split(';').next().unwrap();
+            let actual = text
+                .split("actual ")
+                .nth(1)
+                .map(|t| t.trim_end_matches(')').parse().unwrap());
             let pad = v["items"]
                 .as_array()
                 .unwrap()
@@ -10208,17 +10216,20 @@ async fn live_dense_board_pours_models_names_and_layers() {
                 .unwrap()
                 .to_uppercase();
             let part = pad.split(" of ").nth(1).unwrap().split(' ').next().unwrap();
-            format!("{part}.{number} {actual}")
+            (format!("{part}.{number} {layer}"), actual)
         })
         .collect();
     println!("P26 starved by DRC {}, by the count {}", starved.len(), counted.len());
-    println!("P26 only DRC: {:?}", starved.difference(&counted).collect::<Vec<_>>());
-    println!(
-        "P26 only the count: {:?}",
-        counted.difference(&starved).collect::<Vec<_>>()
-    );
+    for (on, n) in &counted {
+        if starved.get(on).is_none_or(|a| a.is_some_and(|a| a != *n)) {
+            println!("P26 differs {on}: count {n}, DRC {:?}", starved.get(on));
+        }
+    }
+    assert!(starved
+        .iter()
+        .all(|(on, a)| counted.get(on).is_some_and(|n| a.is_none_or(|a| a == *n))));
+    assert_eq!(starved.len(), counted.len());
     assert!(!starved.is_empty());
-    assert_eq!(starved, counted);
     let plan = mcp.call("pcb_rules_plan", least(2)).await;
     apply_board(&mut mcp, &id, &plan, &key()).await;
 
