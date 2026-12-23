@@ -169,6 +169,13 @@ pub fn plan_view(plan_id: &str, plan: &OperationPlan) -> Value {
         "property_changes": plan.property_changes.iter().map(|c| json!({
             "reference": c.reference, "field": c.name, "from": c.from, "to": c.to,
         })).collect::<Vec<_>>(),
+        "sheet_fields": plan.sheet_fields.iter().map(|s| json!({
+            "sheet": s.sheet.path,
+            "property_changes": s.changes.iter().map(|c| json!({
+                "reference": c.reference, "field": c.name, "from": c.from, "to": c.to,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "shift_mm": plan.shift.map(mm),
         "field_changes": plan.field_changes.iter().map(|c| json!({
             "reference": c.reference, "field": c.field, "from_mm": mm(c.from),
             "to_mm": mm(c.position), "hide": c.hide,

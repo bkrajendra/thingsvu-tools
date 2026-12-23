@@ -225,6 +225,23 @@ impl AnySession {
             Self::Ipc(s) => s.apply_plan(plan, expected_fingerprint).await,
             Self::File(s) => s.apply_plan(plan, expected_fingerprint).await,
         }?;
+        // Fields set on several sheets are read back from each of them.
+        for part in &plan.sheet_fields {
+            let one = OperationPlan {
+                property_changes: part.changes.clone(),
+                ..Default::default()
+            };
+            let sheet = (!part.sheet.is_root()).then_some(&part.sheet);
+            let problems = match self.design_on(sheet).await {
+                Ok(design) => placement_problems(&one, &design),
+                Err(e) => vec![format!("{} could not be read back: {}", part.sheet.path, e.message)],
+            };
+            report.placements_checked += part.changes.len();
+            report.verified &= problems.is_empty();
+            report
+                .placement_problems
+                .extend(problems.into_iter().map(|p| format!("{}: {p}", part.sheet.path)));
+        }
         // Every position and turn the plan asked for is read back from the document.
         if !plan.moves.is_empty()
             || !plan.field_changes.is_empty()

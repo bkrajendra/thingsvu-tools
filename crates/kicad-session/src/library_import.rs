@@ -23,6 +23,8 @@ pub struct PartRequest {
     pub symbol_path: Option<PathBuf>,
     /// Which symbol of the library text, when it has several.
     pub symbol_name: Option<String>,
+    /// Electrical types to give pins, by pin number or name.
+    pub pin_types: BTreeMap<String, String>,
     pub footprint_text: Option<String>,
     pub footprint_path: Option<PathBuf>,
     /// The footprint's name in the project library (default: its own name).
@@ -268,9 +270,14 @@ pub async fn plan_import(
         for (n, v) in &req.fields {
             fields.push((n.clone(), v.clone(), true));
         }
-        let (mut symbol_text, symbol_facts) =
-            kicad_sexpr::library::prepare_symbol(&symbol_lib, req.symbol_name.as_deref(), &symbol_name, &fields)
-                .map_err(|e| err(format!("{mpn}: {e}")))?;
+        let (mut symbol_text, symbol_facts) = kicad_sexpr::library::prepare_symbol(
+            &symbol_lib,
+            req.symbol_name.as_deref(),
+            &symbol_name,
+            &fields,
+            &req.pin_types,
+        )
+        .map_err(|e| err(format!("{mpn}: {e}")))?;
         // The 3D model (X2: nothing is downloaded).
         let shapes = format!("${{KIPRJMOD}}/libraries/{LIBRARY}.3dshapes");
         let mut model_file = None;
@@ -381,10 +388,15 @@ pub async fn plan_import(
             );
             fields.retain(|(n, _, _)| !identity.contains_key(n));
             fields.extend(identity.into_iter().map(|(n, v)| (n, v, true)));
-            symbol_text =
-                kicad_sexpr::library::prepare_symbol(&symbol_lib, req.symbol_name.as_deref(), &symbol_name, &fields)
-                    .map_err(|e| err(format!("{mpn}: {e}")))?
-                    .0;
+            symbol_text = kicad_sexpr::library::prepare_symbol(
+                &symbol_lib,
+                req.symbol_name.as_deref(),
+                &symbol_name,
+                &fields,
+                &req.pin_types,
+            )
+            .map_err(|e| err(format!("{mpn}: {e}")))?
+            .0;
         }
         if existing_symbols.contains(&symbol_name) && !replace {
             findings.push(Finding {

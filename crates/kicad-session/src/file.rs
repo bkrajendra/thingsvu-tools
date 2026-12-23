@@ -669,6 +669,50 @@ impl FileSession {
     }
 
     /// Sets references per instance (Phase 17.6) in every file concerned, checked together.
+    /// Fields of parts on several sheets (Phase 27.3): every file is written, or none.
+    async fn apply_sheet_fields_file(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
+        let sheets = self.sheets()?;
+        let mut changes = BTreeMap::new();
+        for part in &plan.sheet_fields {
+            let (path, doc) = sheets.files.get(&part.sheet.file).ok_or_else(|| {
+                ToolError::new(
+                    ErrorCode::StalePlan,
+                    format!(
+                        "{} is no longer a sheet of this project; make a new plan",
+                        part.sheet.file
+                    ),
+                )
+            })?;
+            let one = OperationPlan {
+                property_changes: part.changes.clone(),
+                ..Default::default()
+            };
+            let text = add_plan(doc, &one, &BTreeMap::new(), "").map_err(|e| {
+                ToolError::new(
+                    ErrorCode::KicadError,
+                    format!("cannot set fields in {}: {e}; nothing was changed", part.sheet.file),
+                )
+                .with_mutation_state(MutationState::NotApplied)
+            })?;
+            changes.insert(path.clone(), Some(text));
+        }
+        let (verification, _, backup_path) = self.commit_files(plan, &changes, |_| vec![]).await?;
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: 0,
+            labels_created: 0,
+            undo_steps: 0,
+            verification,
+            verified: true,
+            backup_path,
+            moved: 0,
+            removed: 0,
+            fields_changed: plan.counts().property_changes,
+            placements_checked: 0,
+            placement_problems: vec![],
+        })
+    }
+
     async fn apply_references_file(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
         let sheets = self.sheets()?;
         let stem = self
@@ -1186,6 +1230,9 @@ impl FileSession {
         }
         if !plan.reference_changes.is_empty() {
             return self.apply_references_file(plan).await;
+        }
+        if !plan.sheet_fields.is_empty() {
+            return self.apply_sheet_fields_file(plan).await;
         }
         if let Some(target) = plan.target_sheet.as_ref().filter(|t| !t.is_root()) {
             return self.apply_on_sheet(plan, target).await;

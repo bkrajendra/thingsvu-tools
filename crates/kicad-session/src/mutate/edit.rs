@@ -483,6 +483,101 @@ impl Session {
         })
     }
 
+    /// Sets fields on the parts of several sheets (Phase 27.3), one commit per sheet. When one
+    /// fails, the sheets already done get their old text back.
+    pub(super) async fn apply_sheet_fields(&self, plan: &OperationPlan) -> Result<ApplyReport, ToolError> {
+        let use_commit = self.capabilities().is_available(Capability::Commits);
+        let mut done: Vec<&kicad_domain::plan::SheetFields> = Vec::new();
+        for part in &plan.sheet_fields {
+            let set = self.set_sheet_fields(&part.sheet, part.changes.clone(), use_commit);
+            let Err(err) = set.await else {
+                done.push(part);
+                continue;
+            };
+            let mut stuck = Vec::new();
+            for earlier in done.iter().rev() {
+                let back = earlier.changes.iter().map(|c| kicad_domain::plan::PropertyChange {
+                    from: Some(c.to.clone()),
+                    to: c.from.clone().unwrap_or_default(),
+                    ..c.clone()
+                });
+                if self
+                    .set_sheet_fields(&earlier.sheet, back.collect(), use_commit)
+                    .await
+                    .is_err()
+                {
+                    stuck.push(earlier.sheet.path.as_str());
+                }
+            }
+            let at = format!("setting fields on {}: {}", part.sheet.path, err.message);
+            // Without commits the failing sheet itself may be half done.
+            return Err(if !use_commit {
+                ToolError::new(err.code, format!("{at} (read the schematic back)"))
+                    .with_mutation_state(MutationState::Unknown)
+            } else if stuck.is_empty() {
+                ToolError::new(err.code, format!("{at} (every sheet has its old fields again)"))
+                    .with_mutation_state(MutationState::NotApplied)
+            } else {
+                ToolError::new(
+                    err.code,
+                    format!("{at} (these sheets could not be put back: {})", stuck.join(", ")),
+                )
+                .with_mutation_state(MutationState::Applied)
+            });
+        }
+        let verification = self.verify(plan).await?;
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: 0,
+            labels_created: 0,
+            undo_steps: if use_commit { plan.sheet_fields.len() as u32 } else { 0 },
+            verified: verification.iter().all(|c| c.ok),
+            verification,
+            backup_path: None,
+            moved: 0,
+            removed: 0,
+            fields_changed: plan.counts().property_changes,
+            placements_checked: 0,
+            placement_problems: vec![],
+        })
+    }
+
+    async fn set_sheet_fields(
+        &self,
+        sheet: &kicad_domain::hierarchy::SheetInstance,
+        changes: Vec<kicad_domain::plan::PropertyChange>,
+        use_commit: bool,
+    ) -> Result<(), ToolError> {
+        let document = self.doc_for((!sheet.is_root()).then_some(sheet)).await?;
+        let instances = self.symbol_instances_in(&document).await?;
+        let header = || {
+            Some(ItemHeader {
+                document: Some(document.clone()),
+                ..Default::default()
+            })
+        };
+        let one = OperationPlan {
+            property_changes: changes,
+            ..Default::default()
+        };
+        let mut inner = self.inner.lock().await;
+        let client = &mut inner.client;
+        let commit = begin_commit(client, use_commit, &header).await?;
+        if let Err(err) = remove_and_move(client, &header, &one, &instances).await {
+            let _ = end_commit(client, commit, false, "", &header).await;
+            return Err(err);
+        }
+        end_commit(
+            client,
+            commit,
+            true,
+            &format!("AI: set fields on {}", sheet.path),
+            &header,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// What to tell the caller when a tidy fails after changes were made. A headless session
     /// reloads the saved file; an editor session cannot, so the user must undo.
     async fn after_failed_edit(

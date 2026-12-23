@@ -47,6 +47,13 @@ pub struct LibPartArgs {
     /// The symbol to take when the library has several.
     #[serde(default)]
     pub symbol_name: Option<String>,
+    /// The electrical type to give pins, by pin number or name: `{"1": "power_in", "GND":
+    /// "power_in", "5": "power_out"}`. Vendor symbols often have every pin passive, which leaves
+    /// ERC nothing to check. A name sets every pin of that name; a number wins over a name. Types:
+    /// input, output, bidirectional, tri_state, passive, free, unspecified, power_in, power_out,
+    /// open_collector, open_emitter, no_connect.
+    #[serde(default)]
+    pub pin_types: BTreeMap<String, String>,
     /// A footprint's text (any KiCad format, `(module …)` too: `cse_get_kicad`'s
     /// `kicad_footprint`), or footprint_path to a .kicad_mod file.
     #[serde(default)]
@@ -246,6 +253,7 @@ sizes and drills, pin 1. Nothing is written; returns a plan_id for lib_apply_pla
                     symbol_text: p.symbol_text.clone(),
                     symbol_path: p.symbol_path.as_ref().map(PathBuf::from),
                     symbol_name: p.symbol_name.clone(),
+                    pin_types: p.pin_types.clone(),
                     footprint_text: p.footprint_text.clone(),
                     footprint_path: p.footprint_path.as_ref().map(PathBuf::from),
                     footprint_name: p.footprint_name.clone(),

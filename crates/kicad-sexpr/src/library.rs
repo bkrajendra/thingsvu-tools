@@ -43,6 +43,7 @@ pub fn prepare_symbol(
     pick: Option<&str>,
     new_name: &str,
     fields: &[(String, String, bool)],
+    pin_types: &BTreeMap<String, String>,
 ) -> Result<(String, SymbolFacts), LibError> {
     let names = symbol_names(lib_text)?;
     let old = match pick {
@@ -107,6 +108,7 @@ pub fn prepare_symbol(
             .unwrap_or(parsed.span.end - 1);
         edits.push((at..at, added));
     }
+    edits.extend(pin_type_edits(&parsed, pin_types)?);
     edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
     for (range, t) in edits {
         text.replace_range(range, &t);
@@ -128,6 +130,75 @@ pub fn prepare_symbol(
         units: described.unit_count,
     };
     Ok((text, facts))
+}
+
+/// The electrical types a pin can have, as symbol libraries write them.
+pub const PIN_TYPES: [&str; 12] = [
+    "input",
+    "output",
+    "bidirectional",
+    "tri_state",
+    "passive",
+    "free",
+    "unspecified",
+    "power_in",
+    "power_out",
+    "open_collector",
+    "open_emitter",
+    "no_connect",
+];
+
+/// Sets the electrical type of the pins named by number or, failing that, by name (every pin of
+/// that name). A pin named both ways takes the type given for its number.
+fn pin_type_edits(
+    symbol: &Node,
+    pin_types: &BTreeMap<String, String>,
+) -> Result<Vec<(std::ops::Range<usize>, String)>, LibError> {
+    if pin_types.is_empty() {
+        return Ok(vec![]);
+    }
+    fn pins<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+        out.extend(node.children("pin"));
+        node.children("symbol").for_each(|unit| pins(unit, out));
+    }
+    let mut all = Vec::new();
+    pins(symbol, &mut all);
+    let text_of = |pin: &Node, what: &str| {
+        pin.child(what)
+            .and_then(|n| n.arg_text(0))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut types = BTreeMap::new();
+    for (pin, wanted) in pin_types {
+        let word = wanted.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+        if !PIN_TYPES.contains(&word.as_str()) {
+            return Err(bad(format!(
+                "pin {pin}: '{wanted}' is not a pin type; use one of {}",
+                PIN_TYPES.join(", ")
+            )));
+        }
+        if !all
+            .iter()
+            .any(|p| text_of(p, "number") == *pin || text_of(p, "name") == *pin)
+        {
+            let known: Vec<String> = all
+                .iter()
+                .map(|p| format!("{} ({})", text_of(p, "number"), text_of(p, "name")))
+                .collect();
+            return Err(bad(format!("the symbol has no pin {pin}; it has {}", known.join(", "))));
+        }
+        types.insert(pin.as_str(), word);
+    }
+    Ok(all
+        .into_iter()
+        .filter_map(|p| {
+            let word = types
+                .get(text_of(p, "number").as_str())
+                .or_else(|| types.get(text_of(p, "name").as_str()))?;
+            Some((p.arg(0)?.span.clone(), word.clone()))
+        })
+        .collect())
 }
 
 /// The library file with `symbol_text` added (or put in place of the symbol of the same name
@@ -366,7 +437,7 @@ mod tests {
             ("Footprint".to_owned(), "thingsvu:LDO_SOT".to_owned(), true),
             ("MPN".to_owned(), "LDO-123".to_owned(), true),
         ];
-        let (text, facts) = prepare_symbol(SYM, None, "LDO-123", &fields).unwrap();
+        let (text, facts) = prepare_symbol(SYM, None, "LDO-123", &fields, &BTreeMap::new()).unwrap();
         assert!(text.starts_with("(symbol \"LDO-123\""), "{text}");
         assert!(text.contains("(symbol \"LDO-123_1_1\""), "{text}");
         assert!(!text.contains("VENDOR-LDO_"), "{text}");
@@ -381,9 +452,31 @@ mod tests {
         ));
         let again = upsert_symbol(Some(&lib), &text, "LDO-123", true, "x").unwrap();
         assert_eq!(symbol_names(&again).unwrap(), ["LDO-123"]);
-        let (other, _) = prepare_symbol(SYM, None, "LDO-456", &[]).unwrap();
+        let (other, _) = prepare_symbol(SYM, None, "LDO-456", &[], &BTreeMap::new()).unwrap();
         let two = upsert_symbol(Some(&lib), &other, "LDO-456", false, "x").unwrap();
         assert_eq!(symbol_names(&two).unwrap(), ["LDO-123", "LDO-456"]);
+    }
+
+    #[test]
+    fn pins_are_given_types_by_number_or_name() {
+        let vendor = SYM
+            .replace("pin power_in", "pin passive")
+            .replace("pin power_out", "pin passive");
+        let types = |list: &[(&str, &str)]| -> BTreeMap<String, String> {
+            list.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect()
+        };
+        let set = |list: &[(&str, &str)]| prepare_symbol(&vendor, None, "LDO", &[], &types(list));
+        let (_, facts) = set(&[("VIN", "power_in"), ("2", "Power out")]).unwrap();
+        let got: Vec<_> = facts.pins.iter().map(|p| (p.0.as_str(), p.2.as_str())).collect();
+        assert_eq!(got, [("1", "power_in"), ("2", "power_out")]);
+        // A number wins over a name.
+        let (_, facts) = set(&[("VIN", "input"), ("1", "power_in")]).unwrap();
+        assert_eq!(facts.pins[0].2, "power_in");
+        assert!(set(&[("9", "input")]).unwrap_err().to_string().contains("no pin 9"));
+        assert!(set(&[("1", "supply")])
+            .unwrap_err()
+            .to_string()
+            .contains("not a pin type"));
     }
 
     #[test]

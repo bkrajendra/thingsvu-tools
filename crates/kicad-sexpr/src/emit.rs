@@ -10,7 +10,7 @@ use kicad_domain::schematic::ShapeKind;
 use kicad_domain::text::{HAlign, VAlign};
 use kicad_domain::{Dir, LibraryId, Nm, Orientation, Point};
 
-use crate::node::{mm, quote, Node};
+use crate::node::{mm, quote, Kind, Node};
 use crate::sch::{Document, PlacedSymbol};
 use crate::sym::describe;
 
@@ -24,6 +24,8 @@ pub enum EmitError {
     NoInsertPoint(&'static str),
     #[error("the file has no {0} with id {1}")]
     ItemNotFound(&'static str, String),
+    #[error("a place in the file cannot be moved: {0}")]
+    BadPlace(String),
 }
 
 fn atom(s: impl Into<String>) -> Node {
@@ -854,6 +856,68 @@ pub fn add_plan(
     for edit in edits {
         out.replace_range(edit.range, &edit.text);
     }
+    match plan.shift {
+        Some(by) => shifted(&out, by),
+        None => Ok(out),
+    }
+}
+
+/// Root entries that hold no place on the sheet; every other one is drawn on it.
+const NOT_DRAWN: [&str; 13] = [
+    "version",
+    "generator",
+    "generator_version",
+    "uuid",
+    "paper",
+    "title_block",
+    "lib_symbols",
+    "sheet_instances",
+    "symbol_instances",
+    "embedded_fonts",
+    "embedded_files",
+    "bus_alias",
+    "group",
+];
+
+/// The whole drawing moved by one offset: every place in the file, whatever kind of item holds it.
+fn shifted(text: &str, by: Point) -> Result<String, EmitError> {
+    fn places(node: &Node, by: Point, edits: &mut Vec<Edit>) -> Result<(), EmitError> {
+        let Kind::List(children) = &node.kind else {
+            return Ok(());
+        };
+        if matches!(node.head(), Some("at" | "start" | "mid" | "end" | "center" | "xy")) {
+            for (i, offset) in [(0, by.x), (1, by.y)] {
+                let Some(n) = node.arg(i) else { continue };
+                let Some(mm) = node.arg_text(i).and_then(|t| t.parse::<f64>().ok()) else {
+                    continue;
+                };
+                let now = Nm::from_mm(mm)
+                    .map_err(|_| EmitError::BadPlace(node.arg_text(i).unwrap_or_default().to_owned()))?;
+                edits.push(Edit {
+                    range: n.span.clone(),
+                    text: num(now + offset).render(0),
+                });
+            }
+            return Ok(());
+        }
+        children.iter().try_for_each(|c| places(c, by, edits))
+    }
+    let root = crate::node::parse(text).map_err(|e| EmitError::BadPlace(e.to_string()))?;
+    let Kind::List(items) = &root.kind else {
+        return Ok(text.to_owned());
+    };
+    let mut edits = Vec::new();
+    for item in items
+        .iter()
+        .filter(|i| i.head().is_some_and(|h| !NOT_DRAWN.contains(&h)))
+    {
+        places(item, by, &mut edits)?;
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
+    let mut out = text.to_owned();
+    for edit in edits {
+        out.replace_range(edit.range, &edit.text);
+    }
     Ok(out)
 }
 
@@ -1268,6 +1332,87 @@ mod tests {
 
     fn mm_point(x: f64, y: f64) -> Point {
         Point::from_mm(x, y).unwrap()
+    }
+
+    #[test]
+    fn a_shift_moves_every_place_and_nothing_else() {
+        let doc = Document::parse(empty_schematic(MIN_VERSION, "10.0")).unwrap();
+        let drawn = add_plan(
+            &doc,
+            &plan(vec![
+                place(
+                    "R1",
+                    mm_point(50.8, 63.5),
+                    Orientation {
+                        rotation_deg: 90,
+                        ..Default::default()
+                    },
+                ),
+                Operation::AddWire {
+                    net: "A".into(),
+                    start: mm_point(50.8, 59.69),
+                    end: mm_point(50.8, 53.34),
+                },
+                Operation::AddLabel {
+                    net: "A".into(),
+                    position: mm_point(50.8, 53.34),
+                    direction: Dir::Left,
+                },
+            ]),
+            &defs(),
+            "demo",
+        )
+        .unwrap();
+        let before = Document::parse(drawn.clone()).unwrap();
+        let mut shift = plan(vec![]);
+        shift.shift = Some(mm_point(-12.7, 2.54));
+        let out = add_plan(&before, &shift, &defs(), "demo").unwrap();
+        let after = Document::parse(out).unwrap();
+
+        // The library symbol inside the file keeps its own coordinates.
+        assert_eq!(
+            before.embedded("Device:R").unwrap().render(0),
+            after.embedded("Device:R").unwrap().render(0)
+        );
+        let (was, now) = (before.design(), after.design());
+        let by = mm_point(-12.7, 2.54);
+        assert_eq!(now.symbols[0].position, was.symbols[0].position + by);
+        assert_eq!(now.symbols[0].orientation, was.symbols[0].orientation);
+        for (a, b) in was.symbols[0].fields.iter().zip(&now.symbols[0].fields) {
+            assert_eq!(b.position, a.position + by, "{}", a.name);
+        }
+        assert_eq!(now.wires[0].start, was.wires[0].start + by);
+        assert_eq!(now.wires[0].end, was.wires[0].end + by);
+        assert_eq!(now.labels[0].position, was.labels[0].position + by);
+        assert_eq!(now.labels[0].direction, was.labels[0].direction);
+        // And back again gives the same file.
+        shift.shift = Some(mm_point(12.7, -2.54));
+        assert_eq!(add_plan(&after, &shift, &defs(), "demo").unwrap(), drawn);
+    }
+
+    #[test]
+    fn a_dashed_coloured_box_reads_back_as_it_was_drawn() {
+        use kicad_domain::schematic::{LineStyle, Rgba, Stroke};
+        let doc = Document::parse(empty_schematic(MIN_VERSION, "10.0")).unwrap();
+        let stroke = Stroke {
+            width: Nm(254_000),
+            style: LineStyle::Dash,
+            color: Rgba::parse("#1E88E5"),
+        };
+        let kind = ShapeKind::Rectangle {
+            min: mm_point(25.4, 25.4),
+            max: mm_point(50.8, 38.1),
+        };
+        let shape = Operation::AddShape {
+            kind,
+            stroke,
+            filled: false,
+        };
+        let out = add_plan(&doc, &plan(vec![shape]), &defs(), "demo").unwrap();
+        assert!(out.contains("(type dash)"), "{out}");
+        let read = Document::parse(out).unwrap().design();
+        assert_eq!(read.shapes[0].kind, kind);
+        assert_eq!(read.shapes[0].stroke, stroke);
     }
 
     #[test]

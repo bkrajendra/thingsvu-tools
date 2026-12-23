@@ -489,99 +489,227 @@ pub struct FieldEdit {
     pub fields: Vec<(String, String)>,
 }
 
+/// Every part `reference` names on one sheet: one symbol, or each unit of a part with several.
+fn units_of<'a>(design: &'a SchematicDesign, reference: &'a str) -> impl Iterator<Item = &'a DesignSymbol> {
+    design
+        .symbols
+        .iter()
+        .filter(move |s| is_part(s) && s.reference == reference)
+}
+
+/// What one entry changes on one symbol, and what is wrong with the entry.
+fn field_changes(
+    part: &DesignSymbol,
+    edit: &FieldEdit,
+    findings: &mut Vec<crate::validation::Finding>,
+) -> Vec<crate::plan::PropertyChange> {
+    use crate::plan::{error, PropertyChange, FLAG_FIELDS};
+    let mut changes = Vec::new();
+    let mut names = BTreeSet::new();
+    for (name, value) in &edit.fields {
+        let bad = |why: &str| {
+            error(
+                "FIELDS_BAD_FIELD",
+                format!("{}: field '{name}': {why}", edit.reference),
+                vec![edit.reference.clone()],
+            )
+        };
+        if name.trim().is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control() || c == '"') {
+            findings.push(bad("a name is 1 to 64 characters, with no quote or control character"));
+            continue;
+        }
+        if name == "Reference" {
+            findings.push(bad("the reference is set by annotation, not here"));
+            continue;
+        }
+        if !names.insert(name.as_str()) {
+            findings.push(bad("named twice"));
+            continue;
+        }
+        if value.chars().count() > 256 || value.chars().any(|c| c.is_control()) {
+            findings.push(bad("a value is up to 256 characters with no control character"));
+            continue;
+        }
+        let is_flag = FLAG_FIELDS.contains(&name.as_str());
+        if is_flag && value != "yes" && value != "no" {
+            findings.push(bad("a flag is set to yes or no"));
+            continue;
+        }
+        let now = match name.as_str() {
+            "DNP" => Some(if part.dnp { "yes" } else { "no" }.to_owned()),
+            "Exclude from BOM" => Some(if part.exclude_from_bom { "yes" } else { "no" }.to_owned()),
+            "Exclude from board" => Some(if part.exclude_from_board { "yes" } else { "no" }.to_owned()),
+            "Value" => Some(part.value.clone()),
+            "Footprint" => Some(part.footprint.clone()),
+            other => part.properties.get(other).cloned(),
+        };
+        if now.as_deref() == Some(value.as_str()) {
+            continue;
+        }
+        changes.push(PropertyChange {
+            id: part.id.clone(),
+            reference: part.reference.clone(),
+            name: name.clone(),
+            from: now,
+            to: value.clone(),
+        });
+    }
+    changes
+}
+
+fn field_plan(nets: &[crate::schematic::NetInfo]) -> crate::plan::OperationPlan {
+    crate::plan::OperationPlan {
+        circuit: "fields".into(),
+        expected_nets: crate::edits::expected_from(nets),
+        ..Default::default()
+    }
+}
+
+fn nothing_to_change() -> crate::validation::Finding {
+    crate::validation::Finding {
+        severity: Severity::Warning,
+        code: "NOTHING_TO_CHANGE",
+        message: "every field already has the text asked for".into(),
+        objects: vec![],
+    }
+}
+
+/// The entries that name a part once; a repeated one is an error.
+fn once_each<'a>(edits: &'a [FieldEdit], findings: &mut Vec<crate::validation::Finding>) -> Vec<&'a FieldEdit> {
+    let mut seen = BTreeSet::new();
+    edits
+        .iter()
+        .filter(|edit| {
+            let first = seen.insert(edit.reference.as_str());
+            if !first {
+                findings.push(crate::plan::error(
+                    "FIELDS_TWICE",
+                    format!("{} is named twice; give all its fields in one entry", edit.reference),
+                    vec![edit.reference.clone()],
+                ));
+            }
+            first
+        })
+        .collect()
+}
+
+fn unknown_part(reference: &str) -> crate::validation::Finding {
+    crate::plan::error(
+        "FIELDS_UNKNOWN_PART",
+        format!("there is no part {reference}"),
+        vec![reference.to_owned()],
+    )
+}
+
 /// Plans setting fields on parts: any text field except the reference, and the flags.
 pub fn plan_set_fields(
     design: &SchematicDesign,
     nets: &[crate::schematic::NetInfo],
     edits: &[FieldEdit],
 ) -> crate::plan::OperationPlan {
-    use crate::plan::{error, OperationPlan, PropertyChange, FLAG_FIELDS};
-    let mut plan = OperationPlan {
-        circuit: "fields".into(),
-        ..Default::default()
-    };
+    let mut plan = field_plan(nets);
     let mut findings = Vec::new();
-    let mut seen = BTreeSet::new();
-    for edit in edits {
-        if !seen.insert(edit.reference.as_str()) {
-            findings.push(error(
-                "FIELDS_TWICE",
-                format!("{} is named twice; give all its fields in one entry", edit.reference),
-                vec![edit.reference.clone()],
-            ));
-            continue;
-        }
-        let Some(part) = design
-            .symbols
-            .iter()
-            .find(|s| is_part(s) && s.reference == edit.reference)
-        else {
-            findings.push(error(
-                "FIELDS_UNKNOWN_PART",
-                format!("there is no part {}", edit.reference),
-                vec![edit.reference.clone()],
-            ));
+    for edit in once_each(edits, &mut findings) {
+        let mut units = units_of(design, &edit.reference);
+        let Some(first) = units.next() else {
+            findings.push(unknown_part(&edit.reference));
             continue;
         };
-        let mut names = BTreeSet::new();
-        for (name, value) in &edit.fields {
-            let bad = |why: &str| {
-                error(
-                    "FIELDS_BAD_FIELD",
-                    format!("{}: field '{name}': {why}", edit.reference),
-                    vec![edit.reference.clone()],
-                )
-            };
-            if name.trim().is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control() || c == '"') {
-                findings.push(bad("a name is 1 to 64 characters, with no quote or control character"));
-                continue;
-            }
-            if name == "Reference" {
-                findings.push(bad("the reference is set by annotation, not here"));
-                continue;
-            }
-            if !names.insert(name.as_str()) {
-                findings.push(bad("named twice"));
-                continue;
-            }
-            if value.chars().count() > 256 || value.chars().any(|c| c.is_control()) {
-                findings.push(bad("a value is up to 256 characters with no control character"));
-                continue;
-            }
-            let is_flag = FLAG_FIELDS.contains(&name.as_str());
-            if is_flag && value != "yes" && value != "no" {
-                findings.push(bad("a flag is set to yes or no"));
-                continue;
-            }
-            let now = match name.as_str() {
-                "DNP" => Some(if part.dnp { "yes" } else { "no" }.to_owned()),
-                "Exclude from BOM" => Some(if part.exclude_from_bom { "yes" } else { "no" }.to_owned()),
-                "Exclude from board" => Some(if part.exclude_from_board { "yes" } else { "no" }.to_owned()),
-                "Value" => Some(part.value.clone()),
-                "Footprint" => Some(part.footprint.clone()),
-                other => part.properties.get(other).cloned(),
-            };
-            if now.as_deref() == Some(value.as_str()) {
-                continue;
-            }
-            plan.property_changes.push(PropertyChange {
-                id: part.id.clone(),
-                reference: part.reference.clone(),
-                name: name.clone(),
-                from: now,
-                to: value.clone(),
-            });
+        plan.property_changes.extend(field_changes(first, edit, &mut findings));
+        for unit in units {
+            // The entry was checked on the first unit.
+            plan.property_changes.extend(field_changes(unit, edit, &mut Vec::new()));
         }
     }
     if plan.property_changes.is_empty() && !crate::validation::has_errors(&findings) {
-        findings.push(crate::validation::Finding {
-            severity: Severity::Warning,
-            code: "NOTHING_TO_CHANGE",
-            message: "every field already has the text asked for".into(),
-            objects: vec![],
-        });
+        findings.push(nothing_to_change());
     }
-    plan.expected_nets = crate::edits::expected_from(nets);
+    plan.findings = findings;
+    plan
+}
+
+/// The same for parts on any sheet of the project (Phase 27.3). A part on a sheet used by several
+/// instances is one symbol in one file, so its fields are the same on every instance: two entries
+/// that ask for different text there are refused.
+pub fn plan_set_fields_everywhere(
+    tree: &crate::hierarchy::SheetTree,
+    designs: &BTreeMap<String, SchematicDesign>,
+    nets: &[crate::schematic::NetInfo],
+    edits: &[FieldEdit],
+) -> crate::plan::OperationPlan {
+    let mut plan = field_plan(nets);
+    let mut findings = Vec::new();
+    // Per sheet file: the instance the change is made through, and what is set, by symbol and field.
+    let mut files: Vec<(crate::hierarchy::SheetInstance, Vec<crate::plan::PropertyChange>)> = Vec::new();
+    // What each entry asked for, by file, symbol, and field, for the conflict check.
+    let mut asked: BTreeMap<(String, String, String), (String, String)> = BTreeMap::new();
+    for edit in once_each(edits, &mut findings) {
+        let mut found = false;
+        for instance in tree.instances() {
+            let Some(design) = designs.get(&instance.path) else {
+                continue;
+            };
+            for part in units_of(design, &edit.reference) {
+                let mut wrong = Vec::new();
+                let changes = field_changes(part, edit, &mut wrong);
+                if !found {
+                    findings.append(&mut wrong);
+                }
+                found = true;
+                for (name, value) in &edit.fields {
+                    let key = (instance.file.clone(), part.id.clone(), name.clone());
+                    match asked.get(&key) {
+                        Some((other, v)) if v != value => findings.push(crate::plan::error(
+                            "FIELDS_CONFLICT",
+                            format!(
+                                "{other} and {} are one part of {}, drawn on several sheets, so they cannot have a \
+                                 different '{name}'",
+                                edit.reference, instance.file
+                            ),
+                            vec![other.clone(), edit.reference.clone()],
+                        )),
+                        Some(_) => {}
+                        None => {
+                            asked.insert(key, (edit.reference.clone(), value.clone()));
+                        }
+                    }
+                }
+                let at = match files.iter().position(|(s, _)| s.file == instance.file) {
+                    Some(i) => i,
+                    None => {
+                        let mut sheet = instance.clone();
+                        sheet.children.clear();
+                        files.push((sheet, Vec::new()));
+                        files.len() - 1
+                    }
+                };
+                for c in changes {
+                    if !files[at].1.iter().any(|o| o.id == c.id && o.name == c.name) {
+                        files[at].1.push(c);
+                    }
+                }
+            }
+        }
+        if !found {
+            findings.push(unknown_part(&edit.reference));
+        }
+    }
+    files.retain(|(_, changes)| !changes.is_empty());
+    match files.len() {
+        0 if !crate::validation::has_errors(&findings) => findings.push(nothing_to_change()),
+        0 => {}
+        1 => {
+            let (sheet, changes) = files.remove(0);
+            plan.property_changes = changes;
+            plan.target_sheet = (!sheet.is_root()).then_some(sheet);
+        }
+        _ => {
+            plan.sheet_fields = files
+                .into_iter()
+                .map(|(sheet, changes)| crate::plan::SheetFields { sheet, changes })
+                .collect()
+        }
+    }
     plan.findings = findings;
     plan
 }
@@ -787,5 +915,68 @@ mod tests {
         let codes: Vec<&str> = r.issues.iter().map(|i| i.code).collect();
         assert!(codes.contains(&"STACKED_PARTS"), "{codes:?}");
         assert!(codes.contains(&"DUPLICATE_REFERENCE"), "{codes:?}");
+    }
+
+    #[test]
+    fn fields_of_parts_on_several_sheets_go_in_one_plan() {
+        use crate::hierarchy::{SheetInstance, SheetTree};
+        let mut tree = SheetTree::single("root", "board", "board.kicad_sch");
+        let child = |name: &str, file: &str| SheetInstance {
+            path: format!("/{name}/"),
+            ids: vec!["root".into(), name.into()],
+            name: name.into(),
+            file: file.into(),
+            page: "2".into(),
+            children: vec![],
+        };
+        tree.root.children = vec![
+            child("Power", "power.kicad_sch"),
+            child("CH1", "ch.kicad_sch"),
+            child("CH2", "ch.kicad_sch"),
+        ];
+        // R20 on CH1 and R30 on CH2 are the same symbol.
+        let shared = |reference: &str| DesignSymbol {
+            id: "shared".into(),
+            ..part(reference, "1k", "", &[])
+        };
+        let designs = BTreeMap::from([
+            ("/".to_owned(), design(vec![part("R1", "10k", "", &[])])),
+            ("/Power/".to_owned(), design(vec![part("U1", "LDO", "", &[])])),
+            ("/CH1/".to_owned(), design(vec![shared("R20")])),
+            ("/CH2/".to_owned(), design(vec![shared("R30")])),
+        ]);
+        let set = |reference: &str, lcsc: &str| FieldEdit {
+            reference: reference.into(),
+            fields: vec![("LCSC".into(), lcsc.into())],
+        };
+        let plan = plan_set_fields_everywhere(
+            &tree,
+            &designs,
+            &[],
+            &[set("R1", "C1"), set("U1", "C2"), set("R20", "C3"), set("R30", "C3")],
+        );
+        assert!(plan.findings.is_empty(), "{:?}", plan.findings);
+        let sheets: Vec<_> = plan
+            .sheet_fields
+            .iter()
+            .map(|s| (s.sheet.path.as_str(), s.changes.len()))
+            .collect();
+        assert_eq!(sheets, [("/", 1), ("/Power/", 1), ("/CH1/", 1)]);
+        assert_eq!(plan.counts().property_changes, 3);
+
+        // One sheet only: an ordinary plan for that sheet.
+        let one = plan_set_fields_everywhere(&tree, &designs, &[], &[set("U1", "C2")]);
+        assert!(one.sheet_fields.is_empty());
+        assert_eq!(one.target_sheet.unwrap().path, "/Power/");
+
+        let codes = |edits: &[FieldEdit]| -> Vec<&'static str> {
+            plan_set_fields_everywhere(&tree, &designs, &[], edits)
+                .findings
+                .iter()
+                .map(|f| f.code)
+                .collect()
+        };
+        assert_eq!(codes(&[set("R20", "C3"), set("R30", "C4")]), ["FIELDS_CONFLICT"]);
+        assert_eq!(codes(&[set("R1", "C1"), set("X9", "C4")]), ["FIELDS_UNKNOWN_PART"]);
     }
 }

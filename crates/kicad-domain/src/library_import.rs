@@ -138,7 +138,7 @@ pub fn check_part(symbol: Option<&SymbolFacts>, footprint: Option<&FootprintFact
                 Warning,
                 "SYMBOL_ALL_PASSIVE",
                 format!(
-                    "every pin of {} is passive, as generated libraries often make them; ERC will not catch an undriven supply",
+                    "every pin of {} is passive, as generated libraries often make them; ERC will not catch an undriven supply; set the real types with pin_types",
                     s.name
                 ),
             ));
