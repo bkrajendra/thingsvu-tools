@@ -657,10 +657,10 @@ impl Scratch {
     fn new(number: u64) -> std::io::Result<Self> {
         let name = format!("thingsvu-viewer-{}-{}-{number}", std::process::id(), random());
         let dir = std::env::temp_dir().join(name);
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 }
