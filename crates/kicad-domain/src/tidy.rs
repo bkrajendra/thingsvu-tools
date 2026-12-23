@@ -458,6 +458,31 @@ pub(crate) fn page_for(area: Rect) -> Option<&'static str> {
     })
 }
 
+/// Whether the wires of `net` alone join everything drawn for it.
+fn wires_join(operations: &[Operation], net: &str) -> bool {
+    let mut pieces: Vec<(Point, Point)> = Vec::new();
+    for op in operations {
+        match op {
+            Operation::AddWire { net: n, start, end } if n == net => pieces.push((*start, *end)),
+            Operation::AddLabel { net: n, position, .. } if n == net => pieces.push((*position, *position)),
+            _ => {}
+        }
+    }
+    let touch = |(a, b): (Point, Point), (c, d): (Point, Point)| {
+        [c, d].iter().any(|p| layout::on_segment(*p, a, b)) || [a, b].iter().any(|p| layout::on_segment(*p, c, d))
+    };
+    let Some(first) = pieces.pop() else {
+        return true;
+    };
+    let mut reached = vec![first];
+    while let Some(piece) = reached.pop() {
+        let (near, far): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|p| touch(piece, *p));
+        reached.extend(near);
+        pieces = far;
+    }
+    pieces.is_empty()
+}
+
 fn plan_redraw(
     design: &SchematicDesign,
     nets: &[NetInfo],
@@ -477,6 +502,15 @@ fn plan_redraw(
         }
     };
     let mut findings = validate_circuit(&spec);
+    // A net with one pin on this sheet can have the others on other sheets.
+    findings.retain(|f| {
+        let elsewhere = |name: &String| {
+            nets.iter()
+                .filter(|n| n.name.trim_start_matches('/') == name)
+                .any(|n| n.pins.iter().filter(|p| !p.reference.starts_with('#')).count() > 1)
+        };
+        f.code != "SINGLE_PIN_NET" || !f.objects.iter().any(elsewhere)
+    });
     if !has_errors(&findings) {
         findings.extend(library_findings(&spec, library));
     }
@@ -568,10 +602,16 @@ fn plan_redraw(
     findings.extend(out.findings.clone());
     plan.fallback_nets = out.fallback_nets.clone();
 
-    // KiCad names a net nobody named `Net-(R1-Pad2)`; a label saying so adds nothing to a net that
-    // is drawn with wires.
+    // KiCad names a net nobody named `Net-(R1-Pad2)`; a label saying so adds nothing to a net whose
+    // wires already join it. Where labels join its parts, they stay.
+    let joined_by_labels: BTreeSet<String> = spec
+        .nets
+        .iter()
+        .filter(|n| n.name.starts_with("Net-(") && !wires_join(&out.operations, &n.name))
+        .map(|n| n.name.clone())
+        .collect();
     out.operations.retain(|op| match op {
-        Operation::AddLabel { net, .. } => !net.starts_with("Net-(") || plan.fallback_nets.contains(net),
+        Operation::AddLabel { net, .. } => !net.starts_with("Net-(") || joined_by_labels.contains(net),
         _ => true,
     });
 
@@ -935,9 +975,15 @@ fn plan_redraw(
     // named itself takes the sheet's path once a label says its name.
     if let Some((path, expected)) = &scope.sub_sheet {
         plan.expected_nets = expected.clone();
+        let path = path.trim_start_matches('/');
         for net in &mut plan.expected_nets {
-            if net.name.starts_with("Net-(") && plan.fallback_nets.contains(&net.name) {
-                net.name = format!("{}{}", path.trim_start_matches('/'), net.name);
+            if joined_by_labels.contains(&net.name) {
+                net.name = format!("{path}{}", net.name);
+            } else if let Some(own) = net.name.strip_prefix(path) {
+                // The label that gave it the path is gone.
+                if own.starts_with("Net-(") && !joined_by_labels.contains(own) {
+                    net.name = own.to_owned();
+                }
             }
         }
     }
@@ -2232,6 +2278,48 @@ mod tests {
             there
         );
         assert_nets_hold(&done, &built);
+    }
+
+    /// Seen on a 2x16 header: a ground symbol bent down from pin 4 stood on the name of pin 6.
+    #[test]
+    fn a_power_symbol_stays_in_its_row_when_the_next_one_is_close() {
+        use crate::layout::next_row_taken;
+        let pin = |row: i64| Point::new(Nm(0), Nm(row * 2 * GRID.0));
+        let rows = || (0..4).map(pin);
+        assert!(next_row_taken(pin(0), Dir::Down, rows()));
+        assert!(!next_row_taken(pin(0), Dir::Up, rows()));
+        assert!(!next_row_taken(pin(3), Dir::Down, rows()));
+        assert!(next_row_taken(pin(3), Dir::Up, rows()));
+        // Room for the symbol and its name.
+        assert!(!next_row_taken(pin(0), Dir::Down, [pin(4)].into_iter()));
+    }
+
+    #[test]
+    fn labels_of_an_unnamed_net_go_only_when_its_wires_join_it() {
+        let at = |x: i64, y: i64| Point::new(Nm(x * 1_270_000), Nm(y * 1_270_000));
+        let wire = |a, b| Operation::AddWire {
+            net: "Net-(R1-A)".into(),
+            start: a,
+            end: b,
+        };
+        let label = |p| Operation::AddLabel {
+            net: "Net-(R1-A)".into(),
+            position: p,
+            direction: Dir::Up,
+        };
+        let mut drawn = vec![
+            wire(at(0, 0), at(4, 0)),
+            label(at(4, 0)),
+            wire(at(20, 0), at(24, 0)),
+            label(at(20, 0)),
+        ];
+        assert!(!wires_join(&drawn, "Net-(R1-A)"));
+        drawn.push(wire(at(2, 0), at(2, 5)));
+        assert!(!wires_join(&drawn, "Net-(R1-A)"));
+        drawn.push(wire(at(4, 0), at(20, 0)));
+        assert!(wires_join(&drawn, "Net-(R1-A)"));
+        // Labels right on two pins, with no wire at all.
+        assert!(!wires_join(&[label(at(0, 0)), label(at(9, 9))], "Net-(R1-A)"));
     }
 
     #[test]

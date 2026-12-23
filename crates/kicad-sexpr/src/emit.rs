@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use kicad_domain::plan::{FieldChange, Operation, OperationPlan, PropertyChange, RemovedKind, SymbolMove};
 use kicad_domain::schematic::ShapeKind;
-use kicad_domain::text::{HAlign, VAlign};
+use kicad_domain::text::{level_power_name, HAlign, VAlign};
 use kicad_domain::{Dir, LibraryId, Nm, Orientation, Point};
 
 use crate::node::{mm, quote, Kind, Node};
@@ -176,7 +176,17 @@ fn symbol_node(def: &Node, p: &Placement, sheet: &str, project: &str) -> Result<
                 .map(String::as_str)
                 .unwrap_or_else(|| field.arg_text(1).unwrap_or_default()),
         };
-        items.push(property(field, text, p.position, o)?);
+        let mut node = property(field, text, p.position, o)?;
+        if name == "Value" && p.reference.starts_with("#PWR") {
+            let place = node.child("at").and_then(|a| {
+                let coord = |i| a.arg_f64(i).map(|mm| Nm((mm * 1e6).round() as i64));
+                level_power_name(text, p.position, Point::new(coord(0)?, coord(1)?), o)
+            });
+            if let (Some(place), Kind::List(parts)) = (place, &mut node.kind) {
+                parts[3] = at(place, 90);
+            }
+        }
+        items.push(node);
     }
     // Fields the library symbol has no property for: added hidden, after the standard ones.
     for (name, text) in p.fields.into_iter().flatten() {

@@ -10427,6 +10427,13 @@ fn nets_that_differ(
     a: &std::collections::BTreeMap<String, Vec<String>>,
     b: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Vec<String> {
+    // A net KiCad named itself takes the sheet's path once a label joins it: `/RTC/Net-(JP4-A)`.
+    let own_names = |nets: &std::collections::BTreeMap<String, Vec<String>>| {
+        nets.iter()
+            .map(|(name, pins)| (name[name.find("Net-(").unwrap_or(0)..].to_owned(), pins.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (a, b) = (&own_names(a), &own_names(b));
     let names: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
     names
         .into_iter()
@@ -10660,13 +10667,28 @@ async fn sheets_flow(provider: &str) {
             .unwrap()
             .iter()
             .find(|p| p["pins"].as_array().unwrap().len() == 2)
-            .unwrap()["reference"]
+            .unwrap_or(&before["parts"][0])["reference"]
+            .clone();
+        // To the right of everything else.
+        let layout = layout_of(&mut mcp, &id, sheet).await;
+        let edge = layout["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["body"]["max"]["x"].as_f64())
+            .fold(0.0, f64::max);
+        let now = layout["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["reference"] == loose)
+            .unwrap()["at"]
             .clone();
         applied!(
             "arrange",
             mcp.call(
                 "sch_arrange_plan",
-                with(json!({ "edits": [{ "reference": loose, "dy_mm": 5.08 }] })),
+                with(json!({ "edits": [{ "reference": loose, "x_mm": edge + 12.7, "y_mm": now["y"] }] })),
             )
             .await
         );

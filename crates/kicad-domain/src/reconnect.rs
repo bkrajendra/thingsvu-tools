@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::circuit::CircuitSpec;
 use crate::geometry::{Dir, Nm, Orientation, Point, Rect, GRID};
 use crate::ids::{LibraryId, LogicalId};
-use crate::layout::{drawing_operations, is_ground_name, on_segment, power_symbol, Drawing, LayoutOutput, NetKind};
+use crate::layout::{
+    drawing_operations, is_ground_name, next_row_taken, on_segment, power_symbol, Drawing, LayoutOutput, NetKind,
+};
 use crate::plan::{LibrarySymbol, Operation};
 use crate::validation::{Finding, Severity};
 
@@ -187,11 +189,13 @@ pub fn route(
             }
         };
         let facing_of = |pin: &Pin| {
-            Some(match (kinds[n], pin.out) {
-                (_, dir @ (Dir::Up | Dir::Down)) => dir,
+            let bend = match (kinds[n], pin.out) {
+                (_, dir @ (Dir::Up | Dir::Down)) => return Some(dir),
                 (NetKind::Ground, _) => Dir::Down,
                 _ => Dir::Up,
-            })
+            };
+            let taken = next_row_taken(pin.at, bend, pins.iter().map(|p| p.at));
+            Some(if taken { pin.out } else { bend })
         };
 
         match kinds[n] {

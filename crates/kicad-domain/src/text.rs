@@ -31,6 +31,19 @@ pub enum VAlign {
     Bottom,
 }
 
+/// Where the name of a power symbol turned on its side goes, written level (field angle 90) and
+/// centred, beyond the symbol's tip: with the library's angle it would stand upright across the
+/// rows above and below. `at` is the library's place for it. `None` when the symbol is upright.
+pub fn level_power_name(text: &str, origin: Point, at: Point, o: Orientation) -> Option<Point> {
+    let out = at - origin;
+    if !matches!(o.rotation_deg, 90 | 270) || out.y.0 != 0 || out.x.0 == 0 {
+        return None;
+    }
+    // Half a line stands back towards the tip; then half the text, about 1.1 mm a character.
+    let further = 550_000 * text.chars().count() as i64 - 500_000;
+    Some(at + Point::new(Nm(out.x.0.signum() * further), Nm(0)))
+}
+
 /// The area `text` covers when anchored at `anchor`, turned `angle_deg` counter-clockwise.
 pub fn text_box(text: &str, anchor: Point, size: Nm, angle_deg: u16, h: HAlign, v: VAlign) -> Rect {
     let lines = text.lines().count().max(1) as i64;
@@ -83,6 +96,21 @@ pub fn shrunk_by(r: Rect, by: Nm) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turned power symbol's name is read level, beyond its tip; an upright one keeps the
+    /// library's place.
+    #[test]
+    fn the_name_of_a_power_symbol_on_its_side_is_level() {
+        let turned = |rotation_deg| Orientation {
+            rotation_deg,
+            ..Orientation::default()
+        };
+        let at = |x: i64, y: i64| Point::new(Nm(x), Nm(y));
+        let name = |place, o| level_power_name("GND", at(0, 0), place, turned(o));
+        assert_eq!(name(at(3_810_000, 0), 90), Some(at(4_960_000, 0)));
+        assert_eq!(name(at(-3_810_000, 0), 270), Some(at(-4_960_000, 0)));
+        assert_eq!(name(at(0, 3_810_000), 0), None);
+    }
 
     #[test]
     fn justification_decides_which_side_of_the_anchor_the_text_is_on() {

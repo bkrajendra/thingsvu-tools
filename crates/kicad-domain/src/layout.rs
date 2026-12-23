@@ -590,7 +590,11 @@ fn layout_chain(
         if kinds[n] == NetKind::Ground {
             for &(p, dir, _) in &terminals {
                 // Preferred shapes first; each must stay clear of other nets.
+                let beside = (vec![p, p + dir.step(STUB)], dir);
                 let candidates: Vec<(Vec<Point>, Dir)> = match dir {
+                    Dir::Left | Dir::Right if next_row_taken(p, Dir::Down, pin_points.iter().map(|(_, q)| *q)) => {
+                        vec![beside, (vec![p], dir)]
+                    }
                     Dir::Down => vec![(vec![p], Dir::Down), (vec![p, p + Dir::Down.step(STUB)], Dir::Down)],
                     Dir::Left | Dir::Right => vec![
                         // A longer horizontal run keeps the ground symbol clear of the pin text.
@@ -606,7 +610,7 @@ fn layout_chain(
                             vec![p, p + dir.step(STUB), p + dir.step(STUB) + Dir::Down.step(STUB)],
                             Dir::Down,
                         ),
-                        (vec![p, p + dir.step(STUB)], dir),
+                        beside,
                         (vec![p], dir),
                     ],
                     Dir::Up => vec![(vec![p, p + Dir::Up.step(STUB)], Dir::Up), (vec![p], Dir::Up)],
@@ -729,14 +733,42 @@ fn layout_chain(
                 }
             }
             None => {
+                // Two pins that face each other across a gap are wired, with one name between them;
+                // a name at each would run into the other.
+                let mut wired: Vec<Point> = Vec::new();
+                for &(p, _, _) in terminals.iter().filter(|t| t.1 == Dir::Right) {
+                    let across = terminals
+                        .iter()
+                        .filter(|t| t.1 == Dir::Left && t.0.y == p.y && t.0.x > p.x)
+                        .map(|t| t.0)
+                        .min_by_key(|q| q.x);
+                    let Some(q) = across.filter(|&q| {
+                        kinds[n] == NetKind::Signal
+                            && !crosses_any(p, q)
+                            && !drawing.touches_other_net(&net.name, p, q, &pin_points)
+                    }) else {
+                        continue;
+                    };
+                    drawing.wire(&net.name, p, q);
+                    drawing
+                        .labels
+                        .push((net.name.clone(), p + Dir::Right.step(GRID), Dir::Right));
+                    flag_points.entry(n).or_default().push(p);
+                    wired.extend([p, q]);
+                }
                 // A net with a single pin has nothing to wire to: a stub and a name is the drawing.
-                if terminals.len() > 1 {
+                if terminals.len() > 1 && (terminals.len() > 2 || wired.is_empty()) {
                     fallback_nets.push(net.name.clone());
                 }
                 for &(p, dir, _) in &terminals {
+                    if wired.contains(&p) {
+                        continue;
+                    }
                     let mut len = stub_len.get(&(p.x.0, p.y.0)).copied().unwrap_or(STUB);
                     // A supply on a side pin stands upright at the end of a longer stub.
-                    let upright = kinds[n] == NetKind::Power && dir.is_horizontal();
+                    let upright = kinds[n] == NetKind::Power
+                        && dir.is_horizontal()
+                        && !next_row_taken(p, Dir::Up, pin_points.iter().map(|(_, q)| *q));
                     if upright {
                         len = Nm(2 * STUB.0);
                     }
@@ -1282,6 +1314,16 @@ fn on_segment_inside(r: Rect, a: Point, b: Point) -> bool {
     let seg = Rect::from_points([a, b]).expect("two points");
     seg.min.x < r.max.x && seg.max.x > r.min.x && seg.min.y < r.max.y && seg.max.y > r.min.y
         || (a == b && a.x > r.min.x && a.x < r.max.x && a.y > r.min.y && a.y < r.max.y)
+}
+
+/// Whether a power symbol bent up or down from a side pin at `at` would stand in the row of the next
+/// pin that way: the rows of a connector are closer than a symbol and its text are high.
+pub(crate) fn next_row_taken(at: Point, bend: Dir, mut pins: impl Iterator<Item = Point>) -> bool {
+    pins.any(|p| {
+        let down = p.y.0 - at.y.0;
+        let away = if bend == Dir::Up { -down } else { down };
+        p.x == at.x && away > 0 && away <= 3 * STUB.0
+    })
 }
 
 /// The body of the power symbol for `net` with its pin at `at`, facing `facing`.

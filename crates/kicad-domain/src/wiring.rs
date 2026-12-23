@@ -242,6 +242,12 @@ impl Board<'_> {
             .collect()
     }
 
+    /// Whether a piece is only a name put down where nothing is yet: a wire drawn over it takes the
+    /// name, unless the wire has another one.
+    fn waiting_name(&self, piece: &Piece, names: &BTreeSet<String>) -> bool {
+        piece.nets.is_empty() && piece.pins.is_empty() && piece.names.len() == 1 && names.is_empty()
+    }
+
     /// What a path touches on the way that is not on a net of its ends.
     fn strangers(&self, path: &[Point]) -> Vec<String> {
         let pieces = self.pieces();
@@ -251,7 +257,9 @@ impl Board<'_> {
         between
             .into_iter()
             .map(|p| &pieces.0[p])
-            .filter(|p| p.nets.is_disjoint(&nets) && self.given_names(p).is_disjoint(&names))
+            .filter(|p| {
+                p.nets.is_disjoint(&nets) && self.given_names(p).is_disjoint(&names) && !self.waiting_name(p, &names)
+            })
             .map(|p| {
                 self.given_names(p)
                     .into_iter()
@@ -352,7 +360,10 @@ impl Board<'_> {
             self.crossed(path).is_empty()
                 && self.touched(path, &pieces).1.iter().all(|&p| {
                     let piece = &pieces.0[p];
-                    !piece.nets.is_disjoint(&nets) || !self.given_names(piece).is_disjoint(&names)
+                    !piece.nets.is_disjoint(&nets)
+                        || !self.given_names(piece).is_disjoint(&names)
+                        // Straight from end to end only: a detour is not to pick up a name.
+                        || (path.len() == 2 && self.waiting_name(piece, &names))
                 })
         })
     }
@@ -682,7 +693,15 @@ pub fn plan_wires(
             findings.push(error("WIRE_EMPTY", format!("{what} has no length"), vec![]));
             continue;
         }
-        let path = if wire.via.is_empty() {
+        // Two places in line are a wire between them, whichever way a pin there faces.
+        let line = [a, b];
+        let drawn_line = matches!((&wire.from, &wire.to), (WireEnd::Point(_), WireEnd::Point(_)))
+            && (a.x == b.x || a.y == b.y)
+            && board.crossed(&line).is_empty()
+            && board.strangers(&line).is_empty();
+        let path = if wire.via.is_empty() && drawn_line {
+            line.to_vec()
+        } else if wire.via.is_empty() {
             match board.find_path(a, a_out, b, b_out) {
                 Some(p) => p,
                 None => {
@@ -1100,6 +1119,37 @@ mod tests {
                 .name = format!("/{text}");
         }
         (design, nets)
+    }
+
+    /// Seen on a real sheet whose wires were drawn again: the labels between their ends were still
+    /// there, and each wire went around its own.
+    #[test]
+    fn a_wire_goes_straight_over_a_label_that_waits_for_it() {
+        let (mut design, nets) = row();
+        design.labels.push(DesignLabel {
+            id: "label".into(),
+            text: "VBAT".into(),
+            position: g(25, 17),
+            direction: Dir::Up,
+        });
+        let line = WireAdd {
+            from: WireEnd::Point(g(20, 17)),
+            via: vec![],
+            to: WireEnd::Point(g(30, 17)),
+        };
+        let plan = plan_wires(&design, &nets, &library(), &request(vec![line]));
+        assert!(plan.findings.is_empty(), "{:?}", plan.findings);
+        let wires: Vec<_> = plan
+            .operations
+            .iter()
+            .filter(|op| matches!(op, Operation::AddWire { .. }))
+            .collect();
+        assert!(
+            matches!(wires[..], [Operation::AddWire { start, end, .. }] if start.y == end.y),
+            "{wires:?}"
+        );
+        let e = expected(&plan, "R1.1");
+        assert_eq!((e.name.as_str(), e.pins.len()), ("VBAT", 2));
     }
 
     #[test]

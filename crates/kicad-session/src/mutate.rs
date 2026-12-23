@@ -116,6 +116,8 @@ struct Created {
     pending: Vec<String>,
     /// Created by steps that completed; must be deleted explicitly on a later failure.
     committed: Vec<String>,
+    /// Power symbols on their side, whose names are still to be written level.
+    turned_power: Vec<SchematicSymbolInstance>,
 }
 
 mod edit;
@@ -840,6 +842,9 @@ async fn place_symbols(
                 ),
             ));
         }
+        if component_id.is_none() && reference.starts_with("#PWR") && matches!(orientation.rotation_deg, 90 | 270) {
+            created.turned_power.push(symbol.clone());
+        }
         if let Some(component_id) = component_id {
             placed.push((
                 PlacedComponent {
@@ -876,6 +881,34 @@ fn port_shape(shape: kicad_domain::schematic::LabelShape) -> i32 {
     }) as i32
 }
 
+/// Writes the name of a power symbol that stands on its side level, as the file provider does.
+async fn level_name(
+    client: &mut Client,
+    header: &impl Fn() -> Option<ItemHeader>,
+    mut symbol: SchematicSymbolInstance,
+) -> Result<(), ToolError> {
+    let info = symbol_info(&symbol)?;
+    let origin = Point::new(
+        Nm::from_mm(info.position_mm.x).unwrap_or_default(),
+        Nm::from_mm(info.position_mm.y).unwrap_or_default(),
+    );
+    let Some(text) = symbol.value_field.as_mut().and_then(|f| f.text.as_mut()) else {
+        return Ok(());
+    };
+    let Some(place) = text.position.as_ref().and_then(|at| {
+        let at = Point::new(Nm(at.x_nm), Nm(at.y_nm));
+        kicad_domain::text::level_power_name(&text.text, origin, at, info.orientation)
+    }) else {
+        return Ok(());
+    };
+    text.position = vector(place);
+    let attributes = text.attributes.get_or_insert_with(Default::default);
+    attributes.angle = Some(kicad_ipc::proto::kiapi::common::types::Angle { value_degrees: 90.0 });
+    symbol.definition = None;
+    send_symbol_update(client, header, symbol, vec!["value_field".into()]).await?;
+    Ok(())
+}
+
 /// Step 2: set field values, then add wires, labels, and junctions.
 async fn finish(
     client: &mut Client,
@@ -884,6 +917,9 @@ async fn finish(
     placed: &[(PlacedComponent, SchematicSymbolInstance)],
     created: &mut Created,
 ) -> Result<(usize, usize), ToolError> {
+    for symbol in std::mem::take(&mut created.turned_power) {
+        level_name(client, header, symbol).await?;
+    }
     for op in &plan.operations {
         let Operation::PlaceSymbol {
             component_id,
