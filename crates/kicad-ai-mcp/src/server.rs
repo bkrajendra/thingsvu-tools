@@ -60,14 +60,18 @@ show it to the user, then sch_apply_plan or pcb_apply_plan (confirm: true, a fre
 applies it in one step, reads the result back from KiCad, and reports any mismatch; pcb_apply_plan \
 can take a checkpoint first (checkpoint: label). Do not edit .kicad_* files by hand: there is a tool \
 for each step below. Schematic: sch_plan_changes (circuit as components and nets, with no_connects \
-and power_flags), sch_pin_net_plan (move or swap a pin's net), sch_page_plan (page size and title block), sch_reconnect_plan, sch_label_plan, \
-sch_draw_plan, sch_edit_items_plan, sch_tidy_plan, sch_arrange_plan, sch_declutter_plan; \
-sch_set_fields_plan sets Value, Footprint, MPN and other fields on many parts at once (sch_set_field \
+and power_flags), sch_pin_net_plan (move or swap a pin's net), sch_page_plan (page size and title block), sch_tidy_plan (lays a sheet out \
+again), sch_arrange_plan (moves the parts you name), sch_reconnect_plan (wires a sheet by itself), sch_wire_plan \
+(the wires and power symbols you name, by pin or coordinates), sch_shift_plan (moves the whole drawing, or centres \
+it on the page), sch_label_plan, sch_draw_plan (boxes, lines, notes; line style and colour), sch_edit_items_plan, \
+sch_declutter_plan; \
+sch_set_fields_plan sets Value, Footprint, MPN and other fields on many parts of any sheet at once (sch_set_field \
 for one); sch_footprint_plan assigns footprints; sym_search and sym_get find symbols and their pins, \
 fp_search and fp_get find footprints; sch_run_erc and sch_render check the result. Hierarchical \
 schematics: sch_hierarchy lists the sheets (paths such as /CH1/), their pins and labels; pass a sheet as \
-`sheet` to sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, sch_review, and sch_label_plan \
-(kind: global or hierarchical); sch_sheet_plan adds, syncs, connects, moves, renames, and removes \
+`sheet` to read it (sch_list_symbols, sch_get_symbol_pins, sch_describe_layout, sch_review, sch_render) and to change it with any \
+of the tools above except sch_pin_net_plan (labels take kind: global or hierarchical), all from the one session on \
+the root file; sch_sheet_plan adds, syncs, connects, moves, renames, and removes \
 sub-sheets (each instance of a shared sheet has its own references; sch_annotate_plan makes repeated \
 ones unique). Board: \
 pcb_update_from_schematic_plan brings the schematic in; pcb_outline_plan, pcb_place_plan, \
@@ -1209,6 +1213,9 @@ pub struct ExportArgs {
 pub struct RenderArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to render (see sch_hierarchy). Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Resolution, 72–600 (default 150). With width or zoom, the resolution is worked out.
     #[serde(default)]
     pub dpi: Option<u32>,
@@ -2657,9 +2664,9 @@ afterwards, and findings (errors block applying)."
         name = "sch_review",
         description = "Look at the whole drawing of an existing schematic and say what is untidy: symbols \
 that overlap, wires that run through a part, power nets named by text instead of a power symbol. Also \
-reports whether sch_tidy_plan can redraw it (it handles one sheet of parts joined by wires, local labels, \
-and power symbols, with no-connect flags kept on their pins; buses, global labels, and hierarchical sheets are refused) and how \
-much it would change. `sheet` reviews one sheet of a hierarchical design (default the root); a \
+reports whether sch_tidy_plan can redraw it (it handles parts joined by wires, labels of every kind, \
+and power symbols, with no-connect flags kept on their pins; buses and sheets with sheet symbols are refused) and how \
+much it would change; `next` names the tool for each problem. `sheet` reviews one sheet of a hierarchical design (default the root); a \
 hierarchical design also gets a `hierarchy` block with the checks between sheet pins and labels across \
 every sheet. A `readiness` block gives the schematic's verdict (ready, candidate, blocked, needs_input) from these \
 checks, KiCad's ERC, and hazard detection (mains, high-voltage, and battery nets and parts), each finding with \
@@ -2745,6 +2752,7 @@ the tool that fixes it. record: true keeps it in the project's journal. Read-onl
                 "already_tidy": plan.findings.iter().any(|f| f.code == "NOTHING_TO_CHANGE"),
             },
         });
+        body["next"] = after_review(&plan, &problems).into();
         body["readiness"] = self.sch_readiness(&session, &body).await;
         envelope::ok(&cid, body, live(&session), vec![])
     }
@@ -2758,7 +2766,9 @@ replaced. Optional hints steer it: keep (parts that stay where they are), place 
 y_mm, optionally turned), near (a part next to another, on a side, with a gap). With hints the parts are \
 placed as asked and wired by the router, which may join a net with labels where a wire would cross a part. \
 Returns a plan_id for sch_apply_plan, with the moves, removals, and additions, the drawing's readability \
-before and after, and the nets that must be identical afterwards. Nothing is changed until the plan is \
+before and after, and the nets that must be identical afterwards. `sheet` tidies a sub-sheet from the root \
+session: its global and hierarchical labels are drawn again, and every net of the project must stay the same. \
+The drawing is kept on the page, or the plan says which page size it needs. Nothing is changed until the plan is \
 applied with confirm: true; show it to the user first."
     )]
     pub async fn sch_tidy_plan(&self, Parameters(args): Parameters<TidyArgs>) -> CallToolResult {
@@ -2775,8 +2785,12 @@ applied with confirm: true; show it to the user first."
             Ok((_, plan)) => plan,
             Err(e) => return envelope::error(&cid, &e),
         };
+        let next = after_redraw(&plan);
         match self.store_plan(&session, plan).await {
-            Ok(view) => envelope::ok(&cid, view, live(&session), vec![]),
+            Ok(mut view) => {
+                view["next"] = next.into();
+                envelope::ok(&cid, view, live(&session), vec![])
+            }
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -2785,7 +2799,8 @@ applied with confirm: true; show it to the user first."
         name = "sch_describe_layout",
         description = "Where everything is, for planning moves: each part's reference, value, library id, \
 position (mm, y grows downward), rotation, mirroring, body rectangle, and every pin with its position, \
-the direction it faces, and its net; plus the text notes' areas and counts of wires and power symbols. \
+the direction it faces, and its net; plus the wires, labels of every kind, junctions, power symbols, no-connects, \
+sheet symbols, notes, and drawings (with line width, style, and colour), with the ids sch_edit_items_plan takes. \
 Read-only. Use it before sch_arrange_plan or the hints of sch_tidy_plan."
     )]
     pub async fn sch_describe_layout(&self, Parameters(args): Parameters<SheetArgs>) -> CallToolResult {
@@ -2811,7 +2826,8 @@ Read-only. Use it before sch_arrange_plan or the hints of sch_tidy_plan."
 (rotate_deg, counter-clockwise from now), mirror, or delete. Only the named parts change; wires, labels, \
 and junctions stay where they are, so connections to moved parts BREAK (the plan says how many wires are \
 left behind). Place every part where it belongs first, then call sch_reconnect_plan to draw the \
-connections again: the circuit as it was before the first move is remembered for that. Suited to small \
+connections again: the circuit as it was before the first move is remembered for that, per sheet; or draw \
+the wires you want with sch_wire_plan. `sheet` edits a sub-sheet. Suited to small \
 circuits and the start of a design; for a whole sheet use sch_tidy_plan. Returns a plan_id for \
 sch_apply_plan (confirm: true after the user has seen it)."
     )]
@@ -2854,7 +2870,8 @@ sch_apply_plan (confirm: true after the user has seen it)."
 junctions, and net-naming power symbols are replaced by new ones that join exactly the pins of the circuit \
 as it was before the first sch_arrange_plan (or as KiCad reads it now, with use_current_nets). Wires go \
 around parts and other nets; a net that cannot be wired without crossing is joined by labels instead and \
-reported. No part moves. After sch_apply_plan the nets are verified against KiCad. Returns a plan_id."
+reported. No part moves. `sheet` wires a sub-sheet from the root session; its global and hierarchical labels are \
+drawn again. After sch_apply_plan the nets are verified against KiCad. Returns a plan_id."
     )]
     pub async fn sch_reconnect_plan(&self, Parameters(args): Parameters<ReconnectArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3032,7 +3049,8 @@ headless session parts are moved and the rest is drawn again, and a sheet with i
     #[tool(
         name = "sch_draw_plan",
         description = "Draw on the sheet: rectangles, circles, lines, text notes, and a titled box around \
-named parts (kind box_around, e.g. title \"Power supply\"). Drawings carry no electrical meaning, so \
+named parts (kind box_around, e.g. title \"Power supply\"), with a line width, style (dash, dot, ...), and \
+colour. `sheet` draws on a sub-sheet. Drawings carry no electrical meaning, so \
 every net is checked unchanged after applying. Positions in mm (y grows downward) snap to the 1.27 mm \
 grid. Returns a plan_id."
     )]
@@ -3057,9 +3075,10 @@ grid. Returns a plan_id."
 
     #[tool(
         name = "sch_edit_items_plan",
-        description = "Delete wires, labels, junctions, notes, and drawings by id, or move labels, notes, \
+        description = "Delete wires, labels (local, global, hierarchical), power symbols, junctions, notes, and drawings \
+by id, or move labels, notes, \
 and drawings by an offset (a label may only move along its own wire). Wires and junctions cannot be moved: \
-move parts with sch_arrange_plan and redraw with sch_reconnect_plan. Deleting a wire, label, or junction \
+move parts with sch_arrange_plan and redraw with sch_reconnect_plan or sch_wire_plan. `sheet` edits a sub-sheet. Deleting a wire, label, or junction \
 can split or rename nets, which the plan warns about. Ids come from sch_describe_layout. Returns a plan_id."
     )]
     pub async fn sch_edit_items_plan(&self, Parameters(args): Parameters<EditItemsArgs>) -> CallToolResult {
@@ -3148,9 +3167,9 @@ A `readiness` block gives the parts' verdict. record: true keeps it in the proje
         name = "sch_page_plan",
         description = "Plan the schematic's page and title block: size (A5 to A0, ANSI A to E, US Letter, Legal, \
 Ledger, or a custom width_mm x height_mm), landscape or portrait, and the title block's title, date, revision, \
-company, and comments 1 to 9 (an empty text clears one). Anything left out stays as it is. Nothing else on the \
+company, and comments 1 to 9 (an empty text clears one). `sheet` sets a sub-sheet's own page. Anything left out stays as it is. Nothing else on the \
 sheet changes: a page that gets smaller does not move parts, so the plan warns when a part would end up off the \
-page. Works on every provider; the result is read back from KiCad or the file. Returns a plan_id; apply it with \
+page; sch_shift_plan with centre: true then brings the drawing onto it. Works on every provider; the result is read back from KiCad or the file. Returns a plan_id; apply it with \
 sch_apply_plan, then sch_save (a file session is saved when applied)."
     )]
     pub async fn sch_page_plan(&self, Parameters(args): Parameters<PagePlanArgs>) -> CallToolResult {
@@ -3242,7 +3261,8 @@ sch_apply_plan, then sch_save (a file session is saved when applied)."
 
     #[tool(
         name = "sch_set_fields_plan",
-        description = "Plan setting fields on parts, many at once: Value, Footprint, Datasheet, Description, \
+        description = "Plan setting fields on parts, many at once and on any sheet of the project in one plan (all \
+sheets are changed, or none): Value, Footprint, Datasheet, Description, \
 custom fields such as MPN, Manufacturer, LCSC (added hidden, so the drawing does not change), and the flags \
 DNP, Exclude from BOM, and Exclude from board (yes or no). The reference cannot be set here. Nothing \
 else changes and every net is checked unchanged after applying; each field is read back. Use it for the BOM's missing data after bom_review (MPN, Manufacturer, LCSC), for footprints on many parts (sch_footprint_plan suggests them), and for DNP flags; sch_set_field is for a single field. Returns a plan_id."
@@ -3857,7 +3877,8 @@ output_path, which must be inside the schematic's folder. Returns the net and co
         description = "Render the schematic as it is now to a PNG image and return it, so the layout can be \
 checked visually. By default the image is cropped to the drawing (parts, wires, labels, text) with margin_mm \
 around it (10), without the page frame; crop: false renders the whole page. width (pixels) or zoom sets the \
-size, else dpi (150). A snapshot of the open document is rendered, so unsaved changes show, and a file the \
+size, else dpi (150). `sheet` renders a sub-sheet, from its file (save first in an editor or headless session). A \
+snapshot of the open document is rendered, so unsaved changes on the root sheet show, and a file the \
 editor has locked can be rendered from a read-only file session (session_open with read_only: true)."
     )]
     pub async fn sch_render(&self, Parameters(args): Parameters<RenderArgs>) -> CallToolResult {
@@ -3890,9 +3911,13 @@ editor has locked can be rendered from a read-only file session (session_open wi
         if !(72..=600).contains(&base) {
             return bad("dpi must be 72–600");
         }
+        let sheet = match self.sheet_of(&session, args.sheet.as_deref()).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
         // What part of the sheet goes in the image, mm: the drawing and its margin, or the page.
         let area = if crop {
-            match session.design().await {
+            match session.design_on(sheet.as_ref()).await {
                 Ok(d) => d
                     .drawing_extent()
                     .map(|r| r.inflate(kicad_domain::Nm((margin * 1e6) as i64))),
@@ -3905,7 +3930,7 @@ editor has locked can be rendered from a read-only file session (session_open wi
             (Some(w), Some(a)) => ((w as f64 / (a.width().to_mm() / 25.4)).round() as u32).clamp(20, 1200),
             // The whole page: its width decides.
             (Some(w), None) => match session
-                .sheet()
+                .sheet_on(sheet.as_ref())
                 .await
                 .ok()
                 .and_then(|s| kicad_domain::sheet::size_mm(&s.page))
@@ -3936,7 +3961,10 @@ editor has locked can be rendered from a read-only file session (session_open wi
             for d in [&snapshot, &images] {
                 std::fs::create_dir_all(d).map_err(|e| ToolError::new(ErrorCode::KicadError, e.to_string()))?;
             }
-            let copy = session.save_copy(&snapshot).await?;
+            let mut copy = session.save_copy(&snapshot).await?;
+            if let Some(s) = &sheet {
+                copy = snapshot.join(&s.file);
+            }
             let pngs = kicad_cli_runner::export::export_png_with(
                 &cli,
                 &copy,
@@ -4235,6 +4263,51 @@ fn label_edits(args: &LabelPlanArgs) -> Result<kicad_domain::LabelEdits, ToolErr
     edits.turn = args.turn.iter().map(|t| (t.id.clone(), t.direction.into())).collect();
     edits.remove = args.remove.clone();
     Ok(edits)
+}
+
+/// The findings' own tools, each once, with the finding that names it.
+fn fixes_named(findings: &[kicad_domain::Finding]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    findings
+        .iter()
+        .filter_map(|f| Some((f.code, kicad_domain::findings::entry(f.code)?.fix)))
+        .filter(|(_, fix)| *fix != "sch_tidy_plan" && *fix != "sch_reconnect_plan" && seen.insert(*fix))
+        .map(|(code, fix)| format!("{code}: {fix}"))
+        .collect()
+}
+
+/// What to do once a sheet was planned to be drawn again.
+fn after_redraw(plan: &OperationPlan) -> Vec<String> {
+    let mut next = fixes_named(&plan.findings);
+    if !kicad_domain::validation::has_errors(&plan.findings) {
+        next.push(
+            "sch_apply_plan once the user agrees; then sch_declutter_plan for text that runs into other text, \
+             sch_render to look at it, and sch_run_erc"
+                .into(),
+        );
+        next.push("to change single parts or wires afterwards: sch_arrange_plan, sch_wire_plan, sch_label_plan".into());
+    }
+    next
+}
+
+/// The tools that deal with what a review found.
+fn after_review(plan: &OperationPlan, problems: &[String]) -> Vec<String> {
+    let blocked = kicad_domain::validation::has_errors(&plan.findings);
+    let mut next = fixes_named(&plan.findings);
+    if problems.iter().any(|p| p.starts_with("the text of")) {
+        next.push("text that runs into other text: sch_declutter_plan".into());
+    }
+    if problems.iter().any(|p| !p.starts_with("the text of")) {
+        next.push(if blocked {
+            "parts that overlap and wires through parts: sch_arrange_plan, then sch_wire_plan".into()
+        } else {
+            "parts that overlap and wires through parts: sch_tidy_plan lays the whole sheet out again; sch_arrange_plan \
+             and sch_reconnect_plan keep your placement"
+                .into()
+        });
+    }
+    next.push("connections and pin types: sch_run_erc; parts and part numbers: bom_review".into());
+    next
 }
 
 fn wire_request(args: &WirePlanArgs) -> Result<kicad_domain::wiring::WireRequest, ToolError> {

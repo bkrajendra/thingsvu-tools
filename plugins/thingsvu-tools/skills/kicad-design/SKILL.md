@@ -27,6 +27,30 @@ Every change is a plan first. Tools ending in `_plan` change nothing.
 
 If an apply returns `STALE_PLAN`, the document changed since the plan was made: make a new plan and show it again. Never retry an apply in a loop.
 
+## Which tool for which job
+
+Change design files with these tools only. They keep ids, check every net against KiCad, and can be undone. Everything below works on a sub-sheet from the session on the root file: pass its path as `sheet` (`sch_hierarchy` lists them).
+
+| Job | Tool |
+|---|---|
+| Lay out an untidy sheet again | `sch_tidy_plan`, then `sch_declutter_plan` |
+| Move, turn, or delete parts you name, then wire them | `sch_arrange_plan`, then `sch_reconnect_plan` (wires the sheet by itself) or `sch_wire_plan` (the wires you name, by pin or coordinates) |
+| Add one wire, junction, or power symbol; remove a duplicate one | `sch_wire_plan`; `sch_edit_items_plan` with ids from `sch_describe_layout` |
+| Name nets, between sheets too | `sch_label_plan` (local, global, hierarchical) |
+| Boxes around circuit blocks, dashed or coloured, with titles | `sch_draw_plan` (`style`, `color`) |
+| Change the page size and keep the drawing on it | `sch_page_plan`, then `sch_shift_plan` with `centre: true` |
+| Part numbers, values, footprints, and flags for the whole board | `sch_set_fields_plan` (parts of every sheet in one plan) |
+| An imported symbol whose pins are all passive | `lib_import_plan` with `pin_types` |
+| Exchange a placed footprint for another, or refresh it from the library | `pcb_footprint_update_plan` |
+| A 3D model, a pad's hole or connection, one text on a footprint | `pcb_footprint_edit_plan` |
+| Change a pour that is there; a pad's connection to it | `pcb_zone_edit_plan`; `pcb_zone_plan` |
+| References that lie on pads or other parts | `pcb_silk_tidy_plan` |
+| Layer types, net classes, minimums | `pcb_rules_plan` |
+
+If an answer has a `next` field, it names the tool to go on with.
+
+Edit a `.kicad_*` file with a script or by hand only when no tool can do the job. Then tell the user so first, make a `checkpoint_create`, keep the file closed in KiCad, run `session_reload` or `pcb_reload` and the checks afterwards, and say in your report which step had no tool, so that the gap can be fixed.
+
 ## Checking work
 
 - Schematics: `sch_review`, `sch_run_erc`, `sch_get_netlist`, `sch_render` (a picture to show the user).

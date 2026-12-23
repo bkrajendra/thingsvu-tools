@@ -1687,6 +1687,21 @@ fn unexpected_import_flags(
     })
 }
 
+/// The tools that come after an update from the schematic.
+fn after_update(new_footprints: usize, differ: bool) -> Vec<&'static str> {
+    let mut next = Vec::new();
+    if new_footprints > 0 {
+        next.push("place the new footprints: pcb_place_plan (by itself) or pcb_move_plan (where you say)");
+        next.push("route their nets: pcb_route_plan or pcb_autoroute_plan");
+        next.push("references that lie on pads or other parts: pcb_silk_tidy_plan");
+    }
+    if differ {
+        next.push("footprints that are not the ones the schematic names: pcb_footprint_update_plan");
+    }
+    next.push("check with pcb_run_drc, then save with pcb_save (refill_zones: true when there are pours)");
+    next
+}
+
 /// Courtyards from the footprint libraries for footprints whose own shapes are not known.
 fn fill_courtyards(board: &mut Board, libs: &kicad_session::footprints::FootprintLibraries) {
     let mut cache: BTreeMap<String, Option<Rect>> = BTreeMap::new();
@@ -4845,7 +4860,7 @@ layer count. The stackup is read back and compared."
                         "swap": swap_report,
                         "do_not_populate_taken_back": marked,
                         "problems": problems,
-                        "next": "Place the footprints, then save with pcb_save.",
+                        "next": after_update(report.new_footprints as usize, !differ.is_empty()),
                     }),
                     board_provenance(&board),
                     left.clone().into_iter().collect(),

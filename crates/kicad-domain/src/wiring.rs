@@ -663,7 +663,9 @@ pub fn plan_wires(
     }
 
     // Ends given in this request count as connected to each other whatever their order.
-    let ends: Vec<Option<((Point, Option<Dir>), (Point, Option<Dir>))>> = request
+    /// A place on the sheet, and the way a pin there faces.
+    type Place = (Point, Option<Dir>);
+    let ends: Vec<Option<(Place, Place)>> = request
         .wires
         .iter()
         .map(|w| {

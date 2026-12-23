@@ -224,7 +224,8 @@ impl KicadAiServer {
 thingsvu.pretty, thingsvu.3dshapes, registered in the project's library tables) so that circuit plans can \
 place them as thingsvu:MPN. Per part: the symbol and footprint as text or files in any KiCad format (what \
 the pcbparts MCP's cse_get_kicad returns: kicad_symbol and kicad_footprint), or use_footprint for a \
-library footprint; the fields to set (Value, MPN, Manufacturer, LCSC, Datasheet, Description); and a 3D \
+library footprint; the fields to set (Value, MPN, Manufacturer, LCSC, Datasheet, Description); pin_types, the electrical type of \
+pins by number or name (vendor symbols are often all passive, which leaves ERC nothing to check); and a 3D \
 model: a saved STEP/WRL file, a KiCad library footprint's model, or a placeholder box from the courtyard \
 and the height. Or zip_path: the part's zip as the user downloaded it from a vendor site (SnapMagic/SnapEDA, \
 Ultra Librarian, Component Search Engine), whose KiCad symbol, footprint, and 3D model are taken (the server \

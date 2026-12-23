@@ -198,7 +198,9 @@ async fn lists_tools_and_returns_envelopes() {
             "sch_set_field",
             "sch_set_fields_plan",
             "sch_sheet_plan",
+            "sch_shift_plan",
             "sch_tidy_plan",
+            "sch_wire_plan",
             "session_close",
             "session_list_documents",
             "session_open",
@@ -10381,5 +10383,420 @@ async fn live_dense_board_pours_models_names_and_layers() {
         assert_eq!(changed.len(), if kind == other { 2 } else { 0 }, "{changed:?}");
     }
     mcp.call("pcb_close", session).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name();
+        let lock = name.to_string_lossy().ends_with(".lck");
+        if e.file_type().unwrap().is_dir() {
+            copy_folder(&e.path(), &to.join(name));
+        } else if !lock {
+            std::fs::copy(e.path(), to.join(name)).unwrap();
+        }
+    }
+}
+
+/// Every net of the project: its name and its pins.
+async fn nets_by_name(mcp: &mut Mcp, id: &Value) -> std::collections::BTreeMap<String, Vec<String>> {
+    let nets = mcp.call("sch_get_netlist", json!({ "session_id": id })).await;
+    assert_eq!(nets["ok"], true, "{nets}");
+    nets["result"]["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let mut pins: Vec<String> = n["pins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| format!("{}.{}", p["reference"].as_str().unwrap(), p["pin"].as_str().unwrap()))
+                .filter(|p| !p.starts_with('#'))
+                .collect();
+            pins.sort();
+            (n["name"].as_str().unwrap().to_owned(), pins)
+        })
+        .collect()
+}
+
+/// The nets that differ between two reads, for a message.
+fn nets_that_differ(
+    a: &std::collections::BTreeMap<String, Vec<String>>,
+    b: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let names: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
+    names
+        .into_iter()
+        .filter(|n| a.get(*n) != b.get(*n))
+        .map(|n| format!("{n}: {:?} -> {:?}", a.get(n), b.get(n)))
+        .collect()
+}
+
+async fn layout_of(mcp: &mut Mcp, id: &Value, sheet: &str) -> Value {
+    let layout = mcp
+        .call("sch_describe_layout", json!({ "session_id": id, "sheet": sheet }))
+        .await;
+    assert_eq!(layout["ok"], true, "{layout}");
+    layout["result"].clone()
+}
+
+/// Labels and power symbols that say the same net at the same place.
+fn doubled_names(layout: &Value) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut doubled = Vec::new();
+    for (list, text) in [
+        ("labels", "text"),
+        ("global_labels", "text"),
+        ("hierarchical_labels", "text"),
+        ("power_symbol_items", "net"),
+    ] {
+        for item in layout[list].as_array().unwrap() {
+            let on = format!("{} at {}", item[text], item["at"]);
+            if !seen.insert(on.clone()) {
+                doubled.push(on);
+            }
+        }
+    }
+    doubled
+}
+
+fn global_names(layout: &Value) -> std::collections::BTreeSet<String> {
+    layout["global_labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Phase 27: the sheets of a hierarchical project are changed from the session on its root file,
+/// with tools only. Set THINGSVU_LIVE_SCHEMATIC to the root `.kicad_sch`; its folder is copied and
+/// only the copy changes. THINGSVU_LIVE_SHEETS names the sheets (default RS485, RTC, Expansion).
+#[tokio::test]
+async fn live_sheets_are_changed_from_the_root_through_the_file_provider() {
+    sheets_flow("file").await;
+}
+
+#[tokio::test]
+async fn live_sheets_are_changed_from_the_root_through_the_api() {
+    sheets_flow("headless").await;
+}
+
+async fn sheets_flow(provider: &str) {
+    let source = std::env::var_os("THINGSVU_LIVE_SCHEMATIC").map(std::path::PathBuf::from);
+    let (Ok("1"), Some(source)) = (std::env::var("KICAD_LIVE").as_deref(), source) else {
+        eprintln!("skipped: set KICAD_LIVE=1 and THINGSVU_LIVE_SCHEMATIC");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("thingsvu-p27-{provider}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_folder(source.parent().unwrap(), &dir);
+    let root = dir.join(source.file_name().unwrap());
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call("session_open", json!({ "schematic_path": root, "provider": provider }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let mut n = 0;
+    let mut key = || {
+        n += 1;
+        format!("p27-{provider}-{n:03}-{}", std::process::id())
+    };
+    macro_rules! applied {
+        ($what:expr, $plan:expr) => {{
+            let plan = $plan;
+            assert_eq!(plan["ok"], true, "{}: {plan}", $what);
+            assert_eq!(plan["result"]["can_apply"], true, "{}: {}", $what, plan["result"]["findings"]);
+            let r = apply_sch_plan(&mut mcp, &id, &plan, &key()).await;
+            assert_eq!(r["result"]["verified"], true, "{}: {r}", $what);
+            if provider == "headless" {
+                let saved = mcp.call("sch_save", json!({ "session_id": id })).await;
+                assert_eq!(saved["ok"], true, "{saved}");
+            }
+            (plan, r)
+        }};
+    }
+    let hierarchy = mcp.call("sch_hierarchy", json!({ "session_id": id })).await;
+    let wanted = std::env::var("THINGSVU_LIVE_SHEETS").unwrap_or_else(|_| "RS485,RTC,Expansion".into());
+    let all: Vec<String> = hierarchy["result"]["sheets"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{hierarchy}"))
+        .iter()
+        .map(|s| s["path"].as_str().unwrap().to_owned())
+        .collect();
+    println!("P27 {provider} sheets {all:?}");
+    let sheets: Vec<String> = wanted
+        .split(',')
+        .map(|w| {
+            all.iter()
+                .find(|p| p.to_lowercase().contains(&w.trim().to_lowercase()))
+                .unwrap_or_else(|| panic!("no sheet {w} in {all:?}"))
+                .clone()
+        })
+        .collect();
+    let original = nets_by_name(&mut mcp, &id).await;
+
+    // S3: a field on one part of every sheet, in one plan.
+    let mut edits = Vec::new();
+    for sheet in &all {
+        let layout = layout_of(&mut mcp, &id, sheet).await;
+        if let Some(part) = layout["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| !p["reference"].as_str().unwrap().starts_with('#'))
+        {
+            edits.push(json!({ "reference": part["reference"], "fields": { "LCSC": "C27000", "P27": "yes" } }));
+        }
+    }
+    let (plan, _) = applied!(
+        "fields",
+        mcp.call("sch_set_fields_plan", json!({ "session_id": id, "edits": edits }))
+            .await
+    );
+    println!(
+        "P27 {provider} fields on {} sheets",
+        plan["result"]["sheet_fields"].as_array().unwrap().len()
+    );
+    assert!(plan["result"]["sheet_fields"].as_array().unwrap().len() > 1, "{plan}");
+    let bom = mcp.call("bom_get", json!({ "session_id": id })).await.to_string();
+    assert!(bom.contains("C27000"), "{bom}");
+    let nets = nets_by_name(&mut mcp, &id).await;
+    assert_eq!(nets_that_differ(&original, &nets), Vec::<String>::new());
+
+    for sheet in &sheets {
+        let at = json!({ "session_id": id, "sheet": sheet });
+        let with = |more: Value| {
+            let mut args = at.clone();
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        let before = layout_of(&mut mcp, &id, sheet).await;
+        println!("P27 {provider} {sheet} doubled before: {:?}", doubled_names(&before));
+
+        // S1: every wire and junction is taken away and drawn again from their coordinates.
+        let ids: Vec<Value> = ["wires", "junctions"]
+            .iter()
+            .flat_map(|k| before[*k].as_array().unwrap())
+            .map(|i| i["id"].clone())
+            .collect();
+        applied!(
+            "remove wires",
+            mcp.call("sch_edit_items_plan", with(json!({ "remove": ids }))).await
+        );
+        let end = |p: &Value| json!({ "x_mm": p["x"], "y_mm": p["y"] });
+        let wires: Vec<Value> = before["wires"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| json!({ "from": end(&w["from"]), "to": end(&w["to"]) }))
+            .collect();
+        let (plan, _) = applied!(
+            "wires",
+            mcp.call("sch_wire_plan", with(json!({ "wires": wires }))).await
+        );
+        println!(
+            "P27 {provider} {sheet} wired again: {} wires, counts {}, findings {}",
+            wires.len(),
+            plan["result"]["counts"],
+            plan["result"]["findings"]
+        );
+        let nets = nets_by_name(&mut mcp, &id).await;
+        assert_eq!(
+            nets_that_differ(&original, &nets),
+            Vec::<String>::new(),
+            "{sheet} wired"
+        );
+
+        // S4: a dashed, coloured box.
+        let part = before["parts"].as_array().unwrap()[0]["reference"].clone();
+        applied!(
+            "box",
+            mcp.call(
+                "sch_draw_plan",
+                with(json!({ "items": [{ "kind": "box_around", "parts": [part], "title": "P27", "style": "dash", "color": "#1E88E5" }] })),
+            )
+            .await
+        );
+        let layout = layout_of(&mut mcp, &id, sheet).await;
+        let boxed = layout["drawings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["stroke"]["color"].is_object() || d["stroke"]["color"].is_string())
+            .unwrap_or_else(|| panic!("no coloured box in {}", layout["drawings"]));
+        assert_eq!(boxed["stroke"]["style"], "dash", "{boxed}");
+
+        // S5: the page changes twice, with the drawing moved to its middle each time.
+        for size in ["A3", "A4"] {
+            let plan = mcp.call("sch_page_plan", with(json!({ "size": size }))).await;
+            if plan["result"]["findings"].to_string().contains("NOTHING_TO_CHANGE") {
+                continue;
+            }
+            applied!("page", plan);
+            let (plan, _) = applied!(
+                "shift",
+                mcp.call("sch_shift_plan", with(json!({ "centre": true }))).await
+            );
+            println!(
+                "P27 {provider} {sheet} on {size}: shift {} findings {}",
+                plan["result"]["shift_mm"], plan["result"]["findings"]
+            );
+            let nets = nets_by_name(&mut mcp, &id).await;
+            assert_eq!(
+                nets_that_differ(&original, &nets),
+                Vec::<String>::new(),
+                "{sheet} {size}"
+            );
+        }
+
+        // S2: a part is moved and the sheet wired again by itself.
+        let loose = before["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pins"].as_array().unwrap().len() == 2)
+            .unwrap()["reference"]
+            .clone();
+        applied!(
+            "arrange",
+            mcp.call(
+                "sch_arrange_plan",
+                with(json!({ "edits": [{ "reference": loose, "dy_mm": 5.08 }] })),
+            )
+            .await
+        );
+        let plan = mcp.call("sch_reconnect_plan", at.clone()).await;
+        println!("P27 {provider} {sheet} reconnect {}", plan["result"]["findings"]);
+        applied!("reconnect", plan);
+        let nets = nets_by_name(&mut mcp, &id).await;
+        assert_eq!(
+            nets_that_differ(&original, &nets),
+            Vec::<String>::new(),
+            "{sheet} reconnected"
+        );
+
+        // B8: laid out again; no doubled names, no new global names, on the page.
+        let review = mcp.call("sch_review", at.clone()).await;
+        assert_eq!(
+            review["result"]["tidy"]["possible"], true,
+            "{}",
+            review["result"]["tidy"]
+        );
+        println!("P27 {provider} {sheet} next {}", review["result"]["next"]);
+        for round in 1..=2 {
+            let plan = mcp.call("sch_tidy_plan", at.clone()).await;
+            println!(
+                "P27 {provider} {sheet} tidy {round}: counts {} findings {} fallback {}",
+                plan["result"]["counts"], plan["result"]["findings"], plan["result"]["fallback_nets"]
+            );
+            applied!("tidy", plan);
+            let after = layout_of(&mut mcp, &id, sheet).await;
+            assert_eq!(doubled_names(&after), Vec::<String>::new(), "{sheet}");
+            assert_eq!(global_names(&after), global_names(&before), "{sheet}");
+            let nets = nets_by_name(&mut mcp, &id).await;
+            assert_eq!(
+                nets_that_differ(&original, &nets),
+                Vec::<String>::new(),
+                "{sheet} tidied"
+            );
+        }
+        let plan = mcp.call("sch_declutter_plan", at.clone()).await;
+        applied!("declutter", plan);
+        let picture = mcp.call("sch_render", with(json!({ "width": 1600 }))).await;
+        println!(
+            "P27 {provider} {sheet} render {}",
+            picture["result"].to_string().chars().take(300).collect::<String>()
+        );
+    }
+    let erc = mcp.call("sch_run_erc", json!({ "session_id": id })).await;
+    println!(
+        "P27 {provider} ERC {}",
+        erc["result"].to_string().chars().take(1500).collect::<String>()
+    );
+    println!("P27 {provider} copy kept at {}", dir.display());
+    mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
+/// Phase 27.6: a vendor symbol with every pin passive is imported with its pin types, placed, and
+/// passes ERC with no edits by hand.
+#[tokio::test]
+async fn live_imported_regulator_passes_erc() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-p27-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sch = dir.join("reg.kicad_sch");
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": sch, "create": true, "provider": "headless" }),
+        )
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    mcp.call("sch_save", json!({ "session_id": id })).await;
+    let mut passive = part_fixture("tv-ldo33.kicad_sym");
+    for kind in ["power_in", "input", "no_connect", "power_out"] {
+        passive = passive.replace(&format!("(pin {kind} line"), "(pin passive line");
+    }
+    let import = |types: Value| {
+        json!({ "session_id": id, "parts": [{ "mpn": "TV-LDO33", "symbol_text": passive,
+            "footprint_text": part_fixture("tv-ldo33.kicad_mod"), "pin_types": types }] })
+    };
+    let plain = mcp.call("lib_import_plan", import(json!({}))).await;
+    assert!(plain.to_string().contains("SYMBOL_ALL_PASSIVE"), "{plain}");
+    let wrong = mcp.call("lib_import_plan", import(json!({ "OUT": "power_out" }))).await;
+    assert_eq!(wrong["ok"], false, "{wrong}");
+    assert!(wrong.to_string().contains("no pin OUT"), "{wrong}");
+    let types = json!({ "VIN": "power_in", "GND": "power_in", "EN": "input", "NC": "no_connect", "5": "power_out" });
+    let plan = mcp.call("lib_import_plan", import(types)).await;
+    assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+    assert!(!plan.to_string().contains("SYMBOL_ALL_PASSIVE"), "{plan}");
+    let applied = mcp
+        .call(
+            "lib_apply_plan",
+            json!({ "plan_id": plan["result"]["plan_id"], "confirm": true, "idempotency_key": format!("p27-lib-{}", std::process::id()) }),
+        )
+        .await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let pin = |c: &str, p: &str| json!({ "component_id": c, "pin_number": p });
+    let circuit = json!({ "schema_version": 1, "name": "reg",
+        "components": [
+            { "id": "u1", "library_id": "thingsvu:TV-LDO33", "value": "TV-LDO33" },
+            { "id": "c1", "library_id": "Device:C", "value": "1uF" },
+            { "id": "c2", "library_id": "Device:C", "value": "1uF" } ],
+        "nets": [
+            { "name": "+5V", "pins": [pin("u1", "1"), pin("u1", "3"), pin("c1", "1")] },
+            { "name": "GND", "pins": [pin("u1", "2"), pin("c1", "2"), pin("c2", "2")] },
+            { "name": "+3V3", "pins": [pin("u1", "5"), pin("c2", "1")] } ],
+        "no_connects": [pin("u1", "4")], "power_flags": ["+5V", "GND"] });
+    let plan = mcp
+        .call("sch_plan_changes", json!({ "session_id": id, "circuit": circuit }))
+        .await;
+    assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+    let applied = apply_sch_plan(&mut mcp, &id, &plan, &format!("p27-reg-{}", std::process::id())).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    mcp.call("sch_save", json!({ "session_id": id })).await;
+    let erc = mcp.call("sch_run_erc", json!({ "session_id": id })).await;
+    println!("P27 regulator ERC {}", erc["result"]);
+    let errors: Vec<_> = erc["result"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["severity"] == "error")
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
     let _ = std::fs::remove_dir_all(&dir);
 }
