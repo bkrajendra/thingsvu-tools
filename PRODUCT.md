@@ -43,7 +43,7 @@ Name: thingsvu-tools (lowercase). Voice of the README: plain, specific, honest a
 
 ## Evidence on Hand
 
-- README examples ("Try it") and the docs in `docs/`.
+- README examples ("Try it"), `docs/usage.md`, and the other docs in `docs/`.
 - Live-tested flows on the regulator board fixture (`tests/fixtures/v11/regulator-board`): outline, placement, autoroute, repair, readiness.
 - No testimonials, users, benchmarks, or press exist; none may be invented. No screenshots are committed yet.
 

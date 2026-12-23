@@ -1,12 +1,25 @@
 # Documentation
 
-How thingsvu-tools is built, what it can do, and how it is released. For installing and using it, start with the [README](../README.md).
+For a quick start, see the main [README](../README.md).
+
+## Using it
+
+| Document | What it is |
+|---|---|
+| [installation.md](installation.md) | Installing, connecting an assistant, the autorouter, settings, updating and removing, supported KiCad versions |
+| [usage.md](usage.md) | The three ways to work, and examples from a first circuit to fabrication files |
+| [tools.md](tools.md) | Every tool and what it does |
+| [troubleshooting.md](troubleshooting.md) | Common problems, error codes, and logs |
+| [roadmap.md](roadmap.md) | What works now and what is planned |
+
+## How it is built
 
 | Document | What it is |
 |---|---|
 | [architecture.md](architecture.md) | **Start here.** The current component and crate diagrams, the editor registration flow, how plans are made and applied, the release pipeline, and what changed from the original plan |
 | [capability-matrix.md](capability-matrix.md) | What each kind of session (`headless`, `gui`, `file`) can do, and which backend serves it |
 | [kicad-api-compatibility.md](kicad-api-compatibility.md) | Pinned KiCad builds, the proto commit, `kicad-cli` differences, and everything observed while probing KiCad 10 and 11 |
+| [building.md](building.md) | Building, testing, and packaging from source; the components |
 | [releasing.md](releasing.md) | How a release is made (the Cargo version drives the tag) and what is published |
 | [pcb-and-bom-plan.md](pcb-and-bom-plan.md) | The plan for parts, footprints, BOM, and PCB tools (Phases 10 to 13): goals, what KiCad allows, decisions for review, and risks |
 | [workflow-gaps-plan.md](workflow-gaps-plan.md) | The plan for Phases 13b to 16 (fixes carried over from earlier phases first, then Phases 14 to 16): the gaps an assistant hit building a whole board, what already covers some of them, every candidate tool prioritised, and decisions for review |

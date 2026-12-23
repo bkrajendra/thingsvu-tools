@@ -344,7 +344,7 @@ Known limits (Phase 9): drawings are free items, not tied to the parts they surr
 
 ## Phases 10 to 13 — Parts, BOM, and PCB (done)
 
-The reasoning, the KiCad facts, the decisions D1 to D7, and the risks are in [pcb-and-bom-plan.md](pcb-and-bom-plan.md). Each phase below ends with the usual steps: tests (offline, then `KICAD_LIVE=1`), docs and architecture diagram, README tools table and examples, version bump (which publishes the release), and a push with CI checked.
+The reasoning, the KiCad facts, the decisions D1 to D7, and the risks are in [pcb-and-bom-plan.md](pcb-and-bom-plan.md). Each phase below ends with the usual steps: tests (offline, then `KICAD_LIVE=1`), docs and architecture diagram, the tools table ([tools.md](tools.md)) and examples ([usage.md](usage.md)), the [roadmap](roadmap.md), version bump (which publishes the release), and a push with CI checked.
 
 **Please review before Phase 10 starts:** decisions D1 to D7 in the plan, in particular D2 (part data comes from the assistant's own lookup tool, never from the server), D3 (KiCad 10 gets read, DRC, and export for boards, not editing), and D4 (autorouting only through an optional external router).
 
