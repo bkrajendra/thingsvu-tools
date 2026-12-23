@@ -8,21 +8,18 @@
 //! protect))` in `(wiring …)`, and each net as `(net NAME (pins A-1 B-2 …))` in `(network …)`. A
 //! protected wire is kept as it is by the router, and written again in its session.
 
-/// Units per millimetre for the file's `(resolution <unit> <n>)`.
+/// Units per millimetre for the file's coordinates. They are in the unit that `(unit …)` names, or
+/// else `(resolution <unit> <n>)`; its `n` is only how finely they may be divided, and is not a scale
+/// as it is in a session (KiCad writes `(resolution um 10)` and `102937.163` for 102.937163 mm).
 pub fn units_per_mm(text: &str) -> f64 {
-    let Some(at) = text.find("(resolution") else {
-        return 10_000.0;
-    };
-    let rest = &text[at + "(resolution".len()..];
-    let end = rest.find(')').unwrap_or(rest.len());
-    let mut parts = rest[..end].split_whitespace();
-    let unit = parts.next().unwrap_or("um");
-    let n: f64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-    match unit {
-        "mm" => n,
-        "mil" => n / 0.0254,
-        "inch" => n / 25.4,
-        _ => 1000.0 * n,
+    let unit = ["(unit ", "(resolution "]
+        .iter()
+        .find_map(|key| text.find(key).map(|at| token(&text[at + key.len()..]).0));
+    match unit.as_deref() {
+        Some("mm") => 1.0,
+        Some("mil") => 1.0 / 0.0254,
+        Some("inch") => 1.0 / 25.4,
+        _ => 1000.0,
     }
 }
 
@@ -34,9 +31,9 @@ pub struct WiringItem {
     pub is_via: bool,
     pub net: String,
     pub layer: String,
-    pub width: i64,
+    pub width: f64,
     /// The path's points, or the via's place, in the file's units, y up.
-    pub points: Vec<(i64, i64)>,
+    pub points: Vec<(f64, f64)>,
 }
 
 /// The index just past the `)` that closes the `(` at `open`, skipping quoted strings.
@@ -93,7 +90,7 @@ pub fn wiring_items(text: &str) -> Vec<WiringItem> {
         let open = at + next;
         let close = close_of(text, open);
         let item = &text[open..close];
-        let numbers = |s: &str| -> Vec<i64> { s.split_whitespace().filter_map(|n| n.parse().ok()).collect() };
+        let numbers = |s: &str| -> Vec<f64> { s.split_whitespace().filter_map(|n| n.parse().ok()).collect() };
         if item.starts_with("(wire") {
             // `(path LAYER WIDTH x y x y …)`
             if let Some(p) = item.find("(path ") {
@@ -122,7 +119,7 @@ pub fn wiring_items(text: &str) -> Vec<WiringItem> {
                     is_via: true,
                     net: field(item, "net").unwrap_or_default(),
                     layer: String::new(),
-                    width: 0,
+                    width: 0.0,
                     points: vec![(x, y)],
                 });
             }
@@ -152,6 +149,50 @@ pub fn without_wiring(text: &str, keep: impl Fn(&WiringItem) -> bool) -> (String
     }
     out.push_str(&text[cursor..]);
     (out, removed)
+}
+
+/// The text with everything outside `area` (`x0, y0, x1, y1` in the file's units) closed to the
+/// router (Phase 28): four `(keepout …)` in the `(structure …)`, between the area and the box of the
+/// board's boundary. Tracks already there stay. None when the file has no boundary to read.
+pub fn with_only_area(text: &str, area: (f64, f64, f64, f64)) -> Option<String> {
+    let structure = text.find("(structure")?;
+    let open = structure + text[structure..close_of(text, structure)].find("(boundary")?;
+    let close = close_of(text, open);
+    // `(boundary (path pcb 0 x y x y …))`: the layer, the width, then the points.
+    let inner = &text[open..close];
+    let start = inner["(boundary".len()..].find('(')? + "(boundary".len();
+    let numbers: Vec<f64> = inner[start..]
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let coords = if inner[start..].starts_with("(rect") {
+        &numbers[..]
+    } else {
+        numbers.get(1..)?
+    };
+    let points = coords.as_chunks::<2>().0;
+    let fold = |k: usize, f: fn(f64, f64) -> f64| points.iter().map(|c| c[k]).reduce(f);
+    let (bx0, by0) = (fold(0, f64::min)?, fold(1, f64::min)?);
+    let (bx1, by1) = (fold(0, f64::max)?, fold(1, f64::max)?);
+    let (x0, y0, x1, y1) = (area.0.max(bx0), area.1.max(by0), area.2.min(bx1), area.3.min(by1));
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let mut out = text[..close].to_owned();
+    for (l, b, r, t) in [
+        (bx0, by0, x0, by1),
+        (x1, by0, bx1, by1),
+        (x0, by0, x1, y0),
+        (x0, y1, x1, by1),
+    ] {
+        if r > l && t > b {
+            out.push_str(&format!(
+                "\n    (keepout \"\" (polygon signal 0  {l} {b}  {r} {b}  {r} {t}  {l} {t}  {l} {b}))"
+            ));
+        }
+    }
+    out.push_str(&text[close..]);
+    Some(out)
 }
 
 /// The names of the nets in `(network …)`.
@@ -296,6 +337,30 @@ mod tests {
 )"#;
 
     #[test]
+    fn the_router_is_kept_in_an_area() {
+        let text = "(pcb x (structure (layer F.Cu (type signal)) (boundary (path pcb 0  0 0  1000 0  1000 -800  0 -800  0 0)) (rule (width 200))) (network))";
+        let out = with_only_area(text, (100.0, -300.0, 400.0, 50.0)).unwrap();
+        assert_eq!(out.matches("(keepout").count(), 3, "nothing is above the area: {out}");
+        assert!(
+            out.contains("(polygon signal 0  0 -800  100 -800  100 0  0 0  0 -800)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("(polygon signal 0  100 -800  400 -800  400 -300  100 -300  100 -800)"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("(rule (width 200))) (network))"),
+            "the rest is kept: {out}"
+        );
+        assert!(
+            with_only_area(text, (2000.0, -300.0, 2400.0, 50.0)).is_none(),
+            "off the board"
+        );
+        assert!(with_only_area(DSN, (0.0, 0.0, 1.0, 1.0)).is_none(), "no boundary");
+    }
+
+    #[test]
     fn existing_tracks_and_vias_are_read() {
         let items = wiring_items(DSN);
         assert_eq!(items.len(), 4);
@@ -306,13 +371,13 @@ mod tests {
                 items[0].width,
                 items[0].points.clone()
             ),
-            ("/VBUS", "F.Cu", 200, vec![(102600, -96000), (102000, -92000)])
+            ("/VBUS", "F.Cu", 200.0, vec![(102600.0, -96000.0), (102000.0, -92000.0)])
         );
         assert_eq!(items[2].net, "Net-(D2-A)", "a quoted name is read without its quotes");
         assert!(items[3].is_via);
         assert_eq!(
             (items[3].net.as_str(), items[3].points.clone()),
-            ("GND", vec![(132030, -86970)])
+            ("GND", vec![(132030.0, -86970.0)])
         );
         assert_eq!(network_nets(DSN), ["/VBUS", "GND", "Net-(D2-A)"]);
         assert!(wiring_items("(pcb)").is_empty());
@@ -320,9 +385,19 @@ mod tests {
 
     #[test]
     fn the_units_are_read() {
-        assert_eq!(units_per_mm(DSN), 10_000.0);
-        assert_eq!(units_per_mm("(pcb (resolution mm 1000))"), 1000.0);
-        assert_eq!(units_per_mm("(pcb)"), 10_000.0);
+        // As KiCad writes it: micrometres, with the resolution saying how finely they are divided.
+        assert_eq!(units_per_mm(DSN), 1000.0);
+        assert_eq!(units_per_mm("(pcb (resolution um 10) (unit um))"), 1000.0);
+        assert_eq!(units_per_mm("(pcb (resolution mm 1000))"), 1.0);
+        assert_eq!(units_per_mm("(pcb)"), 1000.0);
+    }
+
+    #[test]
+    fn a_fraction_of_a_micrometre_is_read() {
+        let items = wiring_items(
+            "(pcb (wiring (wire (path F.Cu 200  102937.163 -96000.5  102000 -92000)(net A)(type protect))))",
+        );
+        assert_eq!(items[0].points, [(102937.163, -96000.5), (102000.0, -92000.0)]);
     }
 
     #[test]

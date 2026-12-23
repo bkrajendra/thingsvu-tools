@@ -11,8 +11,10 @@
 use serde::Serialize;
 
 use crate::board::Board;
+use crate::board_edit::BoardOp;
 use crate::geometry::{Nm, Point};
 use crate::result::{ErrorCode, ToolError};
+use crate::routing::{plan_routes, BoardRules, RouteEnd, RoutePoint, RouteRequest};
 
 fn bad(message: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::InvalidArgument, message)
@@ -237,6 +239,15 @@ fn mid(a: Point, b: Point) -> Point {
     Point::new(Nm((a.x.0 + b.x.0) / 2), Nm((a.y.0 + b.y.0) / 2))
 }
 
+/// The point `by` nm from `a` toward `b`.
+fn toward(a: Point, b: Point, by: f64) -> Point {
+    let l = len(a, b);
+    Point::new(
+        Nm(a.x.0 + ((b.x.0 - a.x.0) as f64 * by / l).round() as i64),
+        Nm(a.y.0 + ((b.y.0 - a.y.0) as f64 * by / l).round() as i64),
+    )
+}
+
 /// The polyline `line` offset by `d` nm to its left (screen coordinates: left of the direction of
 /// travel, y down), corners mitred.
 fn offset(line: &[Point], d: f64) -> Vec<Point> {
@@ -262,6 +273,9 @@ fn offset(line: &[Point], d: f64) -> Vec<Point> {
     out
 }
 
+/// The two sides' paths, P then N.
+pub type PairPaths = (Vec<Point>, Vec<Point>);
+
 /// A pair to route: its two nets' start and end pads (centres), the centre line's points between
 /// them, the track width, and the gap.
 #[derive(Debug, Clone, PartialEq)]
@@ -273,18 +287,16 @@ pub struct PairRoute {
     pub waypoints: Vec<Point>,
     pub width: Nm,
     pub gap: Nm,
+    /// Start and end the coupled run a little way off pads that lie further apart than the pair, so
+    /// the two tracks come in at a slant and not square to it across the space between the pads.
+    pub slant: bool,
 }
 
-/// The two tracks' paths: from each start pad to its side of the centre line, along it at
-/// (width + gap) from the other, and into each end pad.
-pub fn pair_paths(r: &PairRoute) -> Result<(Vec<Point>, Vec<Point>), ToolError> {
-    if r.gap.0 <= 0 || r.width.0 <= 0 {
+/// Refuses a centre line that cannot carry a pair.
+fn check_centre(centre: &[Point], width: Nm, gap: Nm) -> Result<(), ToolError> {
+    if gap.0 <= 0 || width.0 <= 0 {
         return Err(bad("the pair's width and gap must be above zero"));
     }
-    let mut centre = vec![mid(r.p_start, r.n_start)];
-    centre.extend(r.waypoints.iter().copied());
-    centre.push(mid(r.p_end, r.n_end));
-    centre.dedup();
     if centre.len() < 2 {
         return Err(bad("the pair starts and ends at the same place"));
     }
@@ -299,7 +311,30 @@ pub fn pair_paths(r: &PairRoute) -> Result<(Vec<Point>, Vec<Point>), ToolError> 
             "the centre line turns back on itself (a turn sharper than 90°); add waypoints so each turn is 90° or less",
         ));
     }
+    Ok(())
+}
+
+/// The two tracks' paths: from each start pad to its side of the centre line, along it at
+/// (width + gap) from the other, and into each end pad.
+pub fn pair_paths(r: &PairRoute) -> Result<PairPaths, ToolError> {
+    let mut centre = vec![mid(r.p_start, r.n_start)];
+    centre.extend(r.waypoints.iter().copied());
+    centre.push(mid(r.p_end, r.n_end));
+    centre.dedup();
+    check_centre(&centre, r.width, r.gap)?;
     let d = (r.width.0 + r.gap.0) as f64 / 2.0;
+    if r.slant {
+        let set_back = |apart: f64, leg: f64| ((apart / 2.0 - d).max(0.0)).min(0.4 * leg);
+        let last = centre.len() - 1;
+        let start = set_back(len(r.p_start, r.n_start), len(centre[0], centre[1]));
+        let end = set_back(len(r.p_end, r.n_end), len(centre[last - 1], centre[last]));
+        let (first, final_) = (
+            toward(centre[0], centre[1], start),
+            toward(centre[last], centre[last - 1], end),
+        );
+        centre[0] = first;
+        centre[last] = final_;
+    }
     let left = offset(&centre, d);
     let right = offset(&centre, -d);
     let near = |a: Point, b: Point| len(a, b);
@@ -373,6 +408,334 @@ pub fn meander(
     pts.push(b);
     pts.dedup();
     Some((pts, amplitude))
+}
+
+// ---------------------------------------------------------------- a pair through series parts
+
+/// A pad by name, with its net and centre.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadRef {
+    pub reference: String,
+    pub number: String,
+    pub net: String,
+    pub at: Point,
+}
+
+/// `REF.PAD` on the board.
+pub fn pad_ref(board: &Board, spec: &str) -> Result<PadRef, ToolError> {
+    let (reference, number) = spec
+        .split_once('.')
+        .ok_or_else(|| bad(format!("'{spec}' is REF.PAD, like J1.2")))?;
+    let f = board
+        .footprints
+        .iter()
+        .find(|f| f.reference == reference)
+        .ok_or_else(|| bad(format!("no footprint {reference}")))?;
+    let p = f
+        .pads
+        .iter()
+        .find(|p| p.number == number)
+        .ok_or_else(|| bad(format!("{reference} has no pad {number}")))?;
+    Ok(PadRef {
+        reference: reference.to_owned(),
+        number: number.to_owned(),
+        net: p.net.clone(),
+        at: p.at,
+    })
+}
+
+/// As [`pad_ref`], and the pad must be on `net`.
+pub fn pad_on(board: &Board, spec: &str, net: &str) -> Result<PadRef, ToolError> {
+    let p = pad_ref(board, spec)?;
+    if p.net != net {
+        return Err(bad(format!(
+            "{spec} is on {}, not {net}",
+            if p.net.is_empty() { "no net" } else { &p.net }
+        )));
+    }
+    Ok(p)
+}
+
+/// A series part in each side of a pair: `R1` for a part with two pads, or `L1.1.4` for the way
+/// through a part with more (in at pad 1, out at pad 4). The waypoints are for the section after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Through {
+    pub p: String,
+    pub n: String,
+    pub waypoints: Vec<Point>,
+}
+
+/// One section of a pair: from its start pads to its end pads, each side on one net.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub p: (PadRef, PadRef),
+    pub n: (PadRef, PadRef),
+    pub waypoints: Vec<Point>,
+}
+
+/// The pads where a side goes into and comes out of a series part, coming in on `net`.
+fn way_through(board: &Board, spec: &str, net: &str) -> Result<(PadRef, PadRef), ToolError> {
+    let parts: Vec<&str> = spec.split('.').collect();
+    let (into, out) = match parts[..] {
+        [reference, a, b] => (
+            pad_on(board, &format!("{reference}.{a}"), net)?,
+            pad_ref(board, &format!("{reference}.{b}"))?,
+        ),
+        [reference] => {
+            let f = board
+                .footprints
+                .iter()
+                .find(|f| f.reference == reference)
+                .ok_or_else(|| bad(format!("no footprint {reference}")))?;
+            let [a, b] = &f.pads[..] else {
+                return Err(bad(format!(
+                    "{reference} has {} pads; say which way the signal takes, like {reference}.1.4",
+                    f.pads.len()
+                )));
+            };
+            let (a, b) = if a.net == net { (a, b) } else { (b, a) };
+            (
+                pad_on(board, &format!("{reference}.{}", a.number), net)?,
+                pad_ref(board, &format!("{reference}.{}", b.number))?,
+            )
+        }
+        _ => {
+            return Err(bad(format!(
+                "'{spec}' is a part like R1, or the way through one like L1.1.4"
+            )))
+        }
+    };
+    if out.net.is_empty() || out.net == net {
+        return Err(bad(format!(
+            "{}.{} is on {}, so {spec} does not carry {net} on",
+            out.reference,
+            out.number,
+            if out.net.is_empty() { "no net" } else { "the same net" }
+        )));
+    }
+    Ok((into, out))
+}
+
+/// The sections of `pair` from its `start` pads through the series parts to its `end` pads. The
+/// nets after the first section are the ones the parts lead to.
+pub fn sections(
+    board: &Board,
+    pair: &Pair,
+    start: (&str, &str),
+    end: (&str, &str),
+    waypoints: Vec<Point>,
+    through: &[Through],
+) -> Result<Vec<Section>, ToolError> {
+    let (mut p, mut n) = (pad_on(board, start.0, &pair.p)?, pad_on(board, start.1, &pair.n)?);
+    let mut waypoints = waypoints;
+    let mut out = Vec::new();
+    for t in through {
+        let (p_in, p_out) = way_through(board, &t.p, &p.net)?;
+        let (n_in, n_out) = way_through(board, &t.n, &n.net)?;
+        if p_out.net == n_out.net {
+            return Err(bad(format!(
+                "{} and {} both lead to {}, so there is no pair after them",
+                t.p, t.n, p_out.net
+            )));
+        }
+        out.push(Section {
+            p: (p, p_in),
+            n: (n, n_in),
+            waypoints: std::mem::replace(&mut waypoints, t.waypoints.clone()),
+        });
+        (p, n) = (p_out, n_out);
+    }
+    let (p_end, n_end) = (pad_on(board, end.0, &p.net)?, pad_on(board, end.1, &n.net)?);
+    out.push(Section {
+        p: (p, p_end),
+        n: (n, n_end),
+        waypoints,
+    });
+    Ok(out)
+}
+
+/// The two sides' paths for one section of a pair through series parts.
+///
+/// With fewer than two waypoints it is [`pair_paths`] at a slant. With more, the tracks run together
+/// exactly from the first waypoint to the last, and each pad gets its own short lead to its end of the
+/// run: the shortest of a straight line, a dogleg, and an L that keeps its clearance. Leads are what
+/// lets one side pass between the pads of the other side's part when the parts are not side by side.
+pub fn section_paths(
+    board: &Board,
+    rules: &BoardRules,
+    s: &Section,
+    width: Nm,
+    gap: Nm,
+    layer: &str,
+) -> Result<PairPaths, ToolError> {
+    let route = PairRoute {
+        p_start: s.p.0.at,
+        n_start: s.n.0.at,
+        p_end: s.p.1.at,
+        n_end: s.n.1.at,
+        waypoints: s.waypoints.clone(),
+        width,
+        gap,
+        slant: true,
+    };
+    let mut centre = s.waypoints.clone();
+    centre.dedup();
+    if centre.len() < 2 {
+        return pair_paths(&route);
+    }
+    check_centre(&centre, width, gap)?;
+    let d = (width.0 + gap.0) as f64 / 2.0;
+    let (left, right) = (offset(&centre, d), offset(&centre, -d));
+    // The sides that keep the leads out of the start pads from crossing.
+    let as_is = len(s.p.0.at, left[0]) + len(s.n.0.at, right[0]);
+    let turned = len(s.p.0.at, right[0]) + len(s.n.0.at, left[0]);
+    let (p_run, n_run) = if as_is <= turned { (left, right) } else { (right, left) };
+    let request = |net: &str, points: Vec<RouteEnd>| RouteRequest {
+        net: Some(net.to_owned()),
+        points: points
+            .into_iter()
+            .map(|at| RoutePoint {
+                at,
+                layer: None,
+                plane: None,
+            })
+            .collect(),
+        layer: Some(layer.to_owned()),
+        width: Some(width),
+        ..Default::default()
+    };
+    let at = |run: &[Point]| run.iter().map(|p| RouteEnd::At(*p)).collect::<Vec<_>>();
+    let (runs, _) = plan_routes(
+        board,
+        rules,
+        &[request(&s.p.0.net, at(&p_run)), request(&s.n.0.net, at(&n_run))],
+    )?;
+    let mut now = runs.expected;
+    // A lead that finds no way is drawn straight, and the check of the whole plan says what is there.
+    let mut lead = |pad: &PadRef, to: Point| -> Vec<Point> {
+        let end = RouteEnd::Pad {
+            reference: pad.reference.clone(),
+            number: pad.number.clone(),
+        };
+        let Ok((plan, _)) = plan_routes(&now, rules, &[request(&pad.net, vec![end, RouteEnd::At(to)])]) else {
+            return vec![pad.at, to];
+        };
+        let mut path = vec![pad.at];
+        path.extend(plan.operations.iter().filter_map(|o| match o {
+            BoardOp::AddTrack { end, .. } => Some(*end),
+            _ => None,
+        }));
+        now = plan.expected;
+        path
+    };
+    let mut whole = |side: &(PadRef, PadRef), run: Vec<Point>| {
+        let mut path = lead(&side.0, run[0]);
+        let mut back = lead(&side.1, run[run.len() - 1]);
+        back.reverse();
+        path.extend(run);
+        path.extend(back);
+        path.dedup_by(|a, b| len(*a, *b) < 1_000.0);
+        path
+    };
+    let p = whole(&s.p, p_run);
+    let n = whole(&s.n, n_run);
+    Ok((p, n))
+}
+
+/// The length of a path, mm.
+pub fn path_mm(path: &[Point]) -> f64 {
+    path.windows(2).map(|w| len(w[0], w[1])).sum::<f64>() / 1e6
+}
+
+/// Each side's whole length, mm: its tracks, and the way across each series part from pad to pad.
+pub fn whole_length_mm(sections: &[Section], paths: &[PairPaths]) -> (f64, f64) {
+    let tracks = |side: fn(&PairPaths) -> &Vec<Point>| -> f64 { paths.iter().map(|p| path_mm(side(p))).sum::<f64>() };
+    let across = |side: fn(&Section) -> &(PadRef, PadRef)| {
+        sections
+            .windows(2)
+            .map(|w| len(side(&w[0]).1.at, side(&w[1]).0.at))
+            .sum::<f64>()
+            / 1e6
+    };
+    (tracks(|p| &p.0) + across(|s| &s.p), tracks(|p| &p.1) + across(|s| &s.n))
+}
+
+/// How many straight runs a meander is tried on, longest first.
+const MEANDER_RUNS: usize = 8;
+
+/// The ways to lengthen the shorter side by `extra` nm with one meander: the paths with the meander in
+/// them. The longest straight run comes first, on it the middle and then places further out, and
+/// everywhere the tallest bumps before lower ones. The bumps go away from the other side.
+pub fn lengthened(
+    paths: &[PairPaths],
+    p_is_short: bool,
+    extra: f64,
+    max_amplitude: f64,
+    pitch: f64,
+) -> Vec<Vec<PairPaths>> {
+    let mut runs: Vec<(usize, usize, f64)> = Vec::new();
+    for (s, pair) in paths.iter().enumerate() {
+        let side = if p_is_short { &pair.0 } else { &pair.1 };
+        runs.extend(side.windows(2).enumerate().map(|(k, w)| (s, k, len(w[0], w[1]))));
+    }
+    runs.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut out = Vec::new();
+    for (s, k, l) in runs.into_iter().take(MEANDER_RUNS) {
+        let (short, other) = if p_is_short {
+            (&paths[s].0, &paths[s].1)
+        } else {
+            (&paths[s].1, &paths[s].0)
+        };
+        let (a, b) = (short[k], short[k + 1]);
+        let m = mid(a, b);
+        // Left of travel with y down is (dy, -dx).
+        let (dx, dy) = ((b.x.0 - a.x.0) as f64, (b.y.0 - a.y.0) as f64);
+        let toward_other = other
+            .windows(2)
+            .map(|w| nearest_on(m, w[0], w[1]))
+            .min_by(|x, y| len(*x, m).total_cmp(&len(*y, m)))
+            .map_or(0.0, |q| (q.x.0 - m.x.0) as f64 * dy - (q.y.0 - m.y.0) as f64 * dx);
+        let side = if toward_other > 0.0 { -1.0 } else { 1.0 };
+        const MARGIN: f64 = 1_000_000.0;
+        for tallest in [1.0, 0.6, 0.35].map(|f| f * max_amplitude) {
+            let half = (extra / (2.0 * tallest)).ceil().max(1.0) * pitch + MARGIN;
+            let free = l / 2.0 - half;
+            if free < 0.0 {
+                continue;
+            }
+            // The middle of the bumps: the run's middle, then a pitch further out each way.
+            let steps = (free / pitch) as i64;
+            for off in (0..=steps).flat_map(|i| if i == 0 { vec![0] } else { vec![i, -i] }) {
+                let middle = l / 2.0 + off as f64 * pitch;
+                let (from, to) = (toward(a, b, middle - half), toward(a, b, middle + half));
+                let Some((bumps, _)) = meander(from, to, extra, tallest, pitch, MARGIN, side) else {
+                    continue;
+                };
+                let mut path = short[..=k].to_vec();
+                path.extend_from_slice(&bumps[1..bumps.len() - 1]);
+                path.extend_from_slice(&short[k + 1..]);
+                path.dedup();
+                let mut all = paths.to_vec();
+                if p_is_short {
+                    all[s].0 = path;
+                } else {
+                    all[s].1 = path;
+                }
+                out.push(all);
+            }
+        }
+    }
+    out
+}
+
+/// The point of the segment `a`→`b` nearest to `p`.
+fn nearest_on(p: Point, a: Point, b: Point) -> Point {
+    let l = len(a, b);
+    if l == 0.0 {
+        return a;
+    }
+    let along = ((p.x.0 - a.x.0) as f64 * (b.x.0 - a.x.0) as f64 + (p.y.0 - a.y.0) as f64 * (b.y.0 - a.y.0) as f64) / l;
+    toward(a, b, along.clamp(0.0, l))
 }
 
 #[cfg(test)]
@@ -480,6 +843,7 @@ mod tests {
             waypoints: vec![p(20.0, 0.0)],
             width: n(0.2),
             gap: n(0.15),
+            slant: false,
         };
         let (pp, np) = pair_paths(&route).unwrap();
         // Along the first leg the two are 0.35 mm apart, P above (y smaller).
@@ -516,5 +880,170 @@ mod tests {
         // Too much for the room: none.
         assert!(meander(a, b, 60.0e6, 1.0e6, 0.6e6, 1.0e6, 1.0).is_none());
         assert!(meander(a, p(1.5, 0.0), 0.5e6, 1.0e6, 0.6e6, 1.0e6, 1.0).is_none());
+    }
+
+    /// A pair T through resistors R1 (P) and R2 (N) to the pair U, then to J1.
+    fn through_board() -> Board {
+        use crate::board::{BoardFootprint, BoardPad};
+        let fp = |reference: &str, pads: &[(&str, &str, Point)]| BoardFootprint {
+            reference: reference.into(),
+            pads: pads
+                .iter()
+                .map(|(number, net, at)| BoardPad {
+                    number: (*number).into(),
+                    net: (*net).into(),
+                    at: *at,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        Board {
+            nets: ["TP", "TN", "U_A", "U_B"].map(String::from).to_vec(),
+            footprints: vec![
+                fp("U1", &[("1", "TP", p(0.0, 0.0)), ("2", "TN", p(0.0, 0.5))]),
+                fp("R1", &[("1", "U_A", p(12.0, -1.0)), ("2", "TP", p(10.0, -1.0))]),
+                fp("R2", &[("1", "TN", p(10.0, 1.0)), ("2", "U_B", p(12.0, 1.0))]),
+                fp("J1", &[("1", "U_A", p(30.0, 5.0)), ("2", "U_B", p(28.0, 7.0))]),
+                fp(
+                    "L1",
+                    &[
+                        ("1", "TP", p(10.0, 0.0)),
+                        ("2", "U_A", p(12.0, 0.0)),
+                        ("3", "TN", p(10.0, 1.0)),
+                        ("4", "U_B", p(12.0, 1.0)),
+                    ],
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn through(p: &str, n: &str) -> Vec<Through> {
+        vec![Through {
+            p: p.into(),
+            n: n.into(),
+            waypoints: vec![],
+        }]
+    }
+
+    #[test]
+    fn a_pair_is_followed_through_its_series_parts() {
+        let b = through_board();
+        let pair = pair_named(&b.nets, "T").unwrap();
+        let go = |t: &[Through]| sections(&b, &pair, ("U1.1", "U1.2"), ("J1.1", "J1.2"), vec![], t);
+        let s = go(&through("R1", "R2")).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].p.1.number.as_str(), s[0].n.1.number.as_str()), ("2", "1"));
+        assert_eq!(
+            (s[1].p.0.net.as_str(), s[1].n.0.net.as_str()),
+            ("U_A", "U_B"),
+            "the nets the parts lead to"
+        );
+        // A part with more pads needs the way through it.
+        assert!(go(&through("L1", "L1")).unwrap_err().message.contains("L1.1.4"));
+        assert_eq!(go(&through("L1.1.2", "L1.3.4")).unwrap()[1].n.0.number, "4");
+        // The wrong way round, and without the parts.
+        assert!(go(&through("R2", "R1")).unwrap_err().message.contains("not TP"));
+        assert!(go(&[]).unwrap_err().message.contains("J1.1 is on U_A, not TP"));
+    }
+
+    #[test]
+    fn the_whole_path_is_matched_with_one_meander() {
+        let b = through_board();
+        let pair = pair_named(&b.nets, "T").unwrap();
+        let s = sections(
+            &b,
+            &pair,
+            ("U1.1", "U1.2"),
+            ("J1.1", "J1.2"),
+            vec![],
+            &through("R1", "R2"),
+        )
+        .unwrap();
+        let paths: Vec<_> = s
+            .iter()
+            .map(|s| {
+                pair_paths(&PairRoute {
+                    p_start: s.p.0.at,
+                    n_start: s.n.0.at,
+                    p_end: s.p.1.at,
+                    n_end: s.n.1.at,
+                    waypoints: vec![],
+                    width: n(0.2),
+                    gap: n(0.2),
+                    slant: true,
+                })
+                .unwrap()
+            })
+            .collect();
+        let (lp, ln) = whole_length_mm(&s, &paths);
+        assert!((lp - ln).abs() > 0.05, "{lp} {ln}");
+        let ways = lengthened(&paths, lp < ln, (lp - ln).abs() * 1e6, 1e6, 600_000.0);
+        assert!(ways.len() > 5, "at several places: {}", ways.len());
+        for way in &ways {
+            let (lp, ln) = whole_length_mm(&s, way);
+            assert!((lp - ln).abs() < 0.001, "{lp} {ln}");
+        }
+    }
+
+    #[test]
+    fn a_side_can_pass_through_the_other_sides_part() {
+        // R1 (P) lies across the way of N to R2, as on a real board; N's lead goes between R1's pads.
+        let mut b = through_board();
+        b.copper_layers = vec!["F.Cu".into(), "B.Cu".into()];
+        for f in &mut b.footprints {
+            for pad in &mut f.pads {
+                pad.layers = vec!["F.Cu".into()];
+                pad.kind = "smd".into();
+                pad.size = Some((n(0.6), n(0.6)));
+            }
+        }
+        b.footprints.retain(|f| f.reference != "L1");
+        for (name, at) in [
+            ("U1.1", p(0.0, 0.5)),
+            ("U1.2", p(0.0, 0.0)),
+            ("R1.2", p(9.0, 1.5)),
+            ("R1.1", p(11.0, 1.5)),
+            ("R2.1", p(10.0, 3.0)),
+            ("R2.2", p(10.0, 5.0)),
+        ] {
+            let (reference, number) = name.split_once('.').unwrap();
+            let f = b.footprints.iter_mut().find(|f| f.reference == reference).unwrap();
+            f.pads.iter_mut().find(|x| x.number == number).unwrap().at = at;
+        }
+        let pair = pair_named(&b.nets, "T").unwrap();
+        let s = &sections(
+            &b,
+            &pair,
+            ("U1.1", "U1.2"),
+            ("J1.1", "J1.2"),
+            vec![p(1.0, 0.25), p(8.5, 0.25)],
+            &through("R1", "R2"),
+        )
+        .unwrap()[0];
+        let rules = BoardRules::default();
+        let (pp, np) = section_paths(&b, &rules, s, n(0.2), n(0.2), "F.Cu").unwrap();
+        assert_eq!((pp[0], *pp.last().unwrap()), (p(0.0, 0.5), p(9.0, 1.5)));
+        assert_eq!((np[0], *np.last().unwrap()), (p(0.0, 0.0), p(10.0, 3.0)));
+        assert!(np.contains(&p(8.5, 0.05)), "together to the last waypoint: {np:?}");
+        assert!(np.contains(&p(10.0, 0.05)), "then between R1's pads: {np:?}");
+    }
+
+    #[test]
+    fn wide_pads_are_left_at_a_slant() {
+        let route = |slant: bool| PairRoute {
+            p_start: p(0.0, -1.0),
+            n_start: p(0.0, 1.0),
+            p_end: p(20.0, -0.2),
+            n_end: p(20.0, 0.2),
+            waypoints: vec![],
+            width: n(0.2),
+            gap: n(0.2),
+            slant,
+        };
+        assert_eq!(pair_paths(&route(false)).unwrap().0[1], p(0.0, -0.2));
+        let (a, b) = pair_paths(&route(true)).unwrap();
+        assert_eq!((a[1], b[1]), (p(0.8, -0.2), p(0.8, 0.2)));
     }
 }

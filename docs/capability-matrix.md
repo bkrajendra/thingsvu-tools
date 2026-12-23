@@ -52,7 +52,7 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 |---|---|---|---|
 | Needs | KiCad 11 (or the 10.99 nightly) `kicad-cli` | KiCad 11 PCB editor with the plugin button pressed | any `kicad-cli` (KiCad 10 or 11) |
 | Read the board (`pcb_info`, `pcb_list_*` including `pcb_list_drawings` and `detail: full` footprints, `pcb_get_footprint`, `pcb_rules`) | ipc | ipc | project_file (`kicad-sexpr`) |
-| Differential pairs (`pcb_diff_pairs`; `pcb_diff_pair_plan`, `pcb_length_match_plan`) | ipc | ipc | project_file (measuring only) |
+| Differential pairs (`pcb_diff_pairs`; `pcb_diff_pair_plan`, also `through` series parts; `pcb_length_match_plan`) | ipc | ipc | project_file (measuring only) |
 | Impedance (`pcb_impedance`) | ipc (stackup from KiCad) | ipc | project_file (stackup from the file; KiCad's default when it has none) |
 | Copper pockets (`pcb_connectivity`) | ipc, pours counted | ipc, pours counted | project_file, pads, tracks, and vias only |
 | DRC (`pcb_run_drc`) | kicad_cli on a snapshot | kicad_cli on a snapshot | kicad_cli on the file |
@@ -64,7 +64,7 @@ Board sessions (`pcb_open`) are separate from schematic sessions. They have no p
 | Reload and freshness (`pcb_reload`, `session_reload`, `file_changed_on_disk`) | `RevertDocument` and the file's time and size | the same; not yet tried in the editor | the file is read each time; `read_only` opens a locked file |
 | Outline, moves, placement, footprint attributes, pad and text edits, footprints from the library, silkscreen, routing, pours (`pcb_outline_plan`, `pcb_move_plan`, `pcb_footprint_attrs_plan`, `pcb_footprint_edit_plan`, `pcb_footprint_update_plan`, `pcb_silk_plan`, `pcb_silk_tidy_plan`, `pcb_stitch_plan`, `pcb_place_plan`, `pcb_route_plan`, `pcb_track_edit_plan`, `pcb_rules_plan`, `pcb_zone_plan`, `pcb_zone_edit_plan`, `pcb_apply_plan`) | ipc, one commit; unsaved until `pcb_save` | ipc, one commit (one undo step); not yet tried live | not available (D3) |
 | Rollback of a board change that fails its checks | ipc (snapshot and restore, one commit) | ipc (one more undo step) | not applicable |
-| Autoroute (`pcb_autoroute_plan`, optional Freerouting; `nets`, `exclude_nets`, `keep_existing`) | kicad_cli export of a snapshot, the DSN edited as text, Freerouting (stops at the time limit and keeps its result; its process tree ended 45 s later), ipc import | same; not yet tried live | not available |
+| Autoroute (`pcb_autoroute_plan`, optional Freerouting; `nets`, `exclude_nets`, `keep_existing`, `area`) | kicad_cli export of a snapshot, the DSN edited as text, Freerouting (stops at the time limit and keeps its result; its process tree ended 45 s later), ipc import (with `area`: an ipc edit of the tracks inside it) | same; not yet tried live | not available |
 | Manufacturing outputs (`pcb_export`, `pcb_fab_package`) | kicad_cli on a snapshot; read back with `kicad-cli gerber info` | same; not yet tried live | kicad_cli on the file (read-back of Gerbers needs a KiCad 11 `kicad-cli`; not yet tried on a KiCad 10 board) |
 | Mechanical model (`pcb_mechanical_info`) | project_file (`kicad-sexpr`) on a snapshot | same | project_file |
 | Save (`pcb_save`; `refill_zones`) | ipc | ipc; the refill not yet tried live | not applicable |

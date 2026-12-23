@@ -795,3 +795,15 @@ Exit criteria: tidied copies of three sheets of the multi-sheet board have no do
 - [x] **27.8 Guidance**: a job-to-tool table in the skill; results name the next tool (`next`).
 - [x] **27.9 Final check**: `live_board_steps_need_no_file_edits` adds a sheet with a circuit to a copy of the ThingsVU Node project and takes it to fabrication files with tools only.
   - **Review:** Passes on Windows: ERC and DRC without errors, one connection left open by the test. The first run stopped at the board update, because KiCad was still loading footprint libraries and gave no reply in 30 s; the import now has 180 s. File sessions use the oldest KiCad that reads the project, so on that PC they ran with 10.99; the same sheets were tested by file with `11.0.0-rc1` on Linux.
+
+### Phase 28: The last connections (v0.23.0)
+
+Exit criteria: open connections on a copy of the ThingsVU Node board are reduced with nothing outside the area changed; its Ethernet pairs route through their series parts within the skew limit.
+
+- [x] **28.1 Rerouting an area** (R3): `area` on `pcb_autoroute_plan` (`kicad_domain::area_route`, `dsn::with_only_area`). Freerouting does it, so there is no second router.
+  - **Review:** On an early copy with 166 connections open, an area of 35 x 40 mm brought DRC's count to 149 with no errors, and the 266 tracks and vias outside it are the same in the saved file, ids included. On a copy of the finished board with four connections open, taking the tracks out first left six open, so the tracks are kept in a first run and taken out only in a second. That closed three of the four. What stays open can leave short stubs (`track_dangling` warnings).
+- [x] **28.2 Pairs through series parts** (R6): `through` and `max_skew_mm` on `pcb_diff_pair_plan`.
+  - **Review:** On a copy of the finished board both Ethernet pairs were removed and routed again: transmit through R29/R30, receive through R34/R35 and C39/C40. The lengths agree to 0.001 mm in the saved file, and DRC has no errors. The parts are not side by side there, so a section between the pads' midpoints ran into them; the leads per pad came from that. The waypoints were chosen by hand from the board. Pull-up resistors on the way are not part of the pair and are connected afterwards.
+- [x] **28.3 Locked tracks in the router's file**: see the compatibility notes for the unit that was read wrongly.
+- [x] **28.4 Live tests**: `live_pair_through_series_parts`, and an area in `live_board_autoroute_is_controlled`.
+  - **Review:** Run on Linux with the `11.0.0-rc1` image and Freerouting 2.5.0, headless. `area` in the PCB editor (gui) is not tested.

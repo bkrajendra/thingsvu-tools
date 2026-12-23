@@ -53,7 +53,7 @@ impl BoardPad {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Serialize)]
 pub struct BoardFootprint {
     pub id: String,
     pub reference: String,

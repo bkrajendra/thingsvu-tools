@@ -4544,6 +4544,48 @@ async fn live_board_autoroute_is_controlled() {
     );
     let applied = apply_board(&mut mcp, &id, &plan, &key("gnd")).await;
     assert_eq!(applied["result"]["verified"], true, "{applied}");
+
+    // 5. One rectangle (Phase 28): nothing to do while all is connected; then +3V3 loses its tracks
+    // in half of the board and is routed there again, with everything outside the very same item.
+    let area = json!({ "min": { "x_mm": 100, "y_mm": 80 }, "max": { "x_mm": 136, "y_mm": 108 } });
+    for (bad, says) in [
+        (json!({ "session_id": id, "area": area }), "connected already"),
+        (
+            json!({ "session_id": id, "area": area, "keep_existing": false }),
+            "keep_existing",
+        ),
+    ] {
+        let r = mcp.call("pcb_autoroute_plan", bad).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(says), "{r}");
+    }
+    let cut = mcp
+        .call(
+            "pcb_track_edit_plan",
+            json!({ "session_id": id, "action": "delete", "select": { "nets": ["+3V3"] } }),
+        )
+        .await;
+    let cut = apply_board(&mut mcp, &id, &cut, &key("cut")).await;
+    assert_eq!(cut["ok"], true, "{cut}");
+    let was = tracks_of(&mcp.call("pcb_list_tracks", json!({ "session_id": id })).await);
+    let plan = mcp
+        .call(
+            "pcb_autoroute_plan",
+            json!({ "session_id": id, "area": area, "exclude_nets": ["GND"], "time_limit_s": 60 }),
+        )
+        .await;
+    println!("AREA {}", plan["result"]["area"]);
+    assert_eq!(plan["ok"], true, "{plan}");
+    let open = &plan["result"]["area"]["open_connections"];
+    assert!(open["after"].as_u64() < open["before"].as_u64(), "{open}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key("area")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["kind"], "autoroute_area");
+    let now = tracks_of(&mcp.call("pcb_list_tracks", json!({ "session_id": id })).await);
+    assert!(nets_with_tracks(&now).contains("+3V3"));
+    for t in was.iter().filter(|t| t["net"] == "GND" || t["locked"] == true) {
+        assert!(now.contains(t), "the same item as before: {t}");
+    }
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
 }
@@ -6350,6 +6392,95 @@ fn pair_fixture(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(source.join("pair.kicad_pcb"), dir.join("pair.kicad_pcb")).unwrap();
     dir.join("pair.kicad_pcb")
+}
+
+/// The pair fixture with a resistor in each side, on the way from J1 to J2.
+fn through_fixture(name: &str) -> std::path::PathBuf {
+    let pcb = pair_fixture(name);
+    let board = std::fs::read_to_string(&pcb).unwrap().replace("\r\n", "\n");
+    // J2 is on the nets after the resistors.
+    let j2 = board.rfind("\t(footprint ").unwrap();
+    let (before, after) = board.split_at(j2);
+    let after = after
+        .replace("\"/D+\"", "\"/AFTER_A\"")
+        .replace("\"/D-\"", "\"/AFTER_B\"");
+    let resistor = |reference: &str, y: f64, a: &str, b: &str| {
+        let pad = |n: u8, x: f64, net: &str| {
+            format!("\t\t(pad \"{n}\" smd rect (at {x} 0) (size 0.8 0.9) (layers \"F.Cu\" \"F.Mask\" \"F.Paste\") (net \"{net}\"))\n")
+        };
+        format!(
+            "\t(footprint \"Resistor_SMD:R_0603_1608Metric\"\n\t\t(layer \"F.Cu\")\n\t\t(at 115 {y})\n\t\t(property \"Reference\" \"{reference}\" (at 0 -1.4 0) (layer \"F.SilkS\") (effects (font (size 0.8 0.8) (thickness 0.12))))\n\t\t(attr smd)\n{}{}\t)\n",
+            pad(1, -0.8, a),
+            pad(2, 0.8, b)
+        )
+    };
+    let text = format!(
+        "{before}{}{}{after}",
+        resistor("R1", 111.0, "/D+", "/AFTER_A"),
+        resistor("R2", 113.0, "/D-", "/AFTER_B")
+    );
+    std::fs::write(&pcb, text).unwrap();
+    pcb
+}
+
+/// Phase 28: a pair routed through a series resistor in each side, with the lengths matched over the
+/// whole path.
+#[tokio::test]
+async fn live_pair_through_series_parts() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = through_fixture("through");
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let ask = |through: Value| json!({ "session_id": id, "pair": "/D", "start": ["J1.1", "J1.2"], "end": ["J2.1", "J2.2"], "through": through, "max_skew_mm": 0.02 });
+    // Without the parts, and with them the wrong way round.
+    for bad in [
+        json!([]),
+        json!([{ "p": "R2", "n": "R1" }]),
+        json!([{ "p": "J9", "n": "R2" }]),
+    ] {
+        let r = mcp.call("pcb_diff_pair_plan", ask(bad)).await;
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    let plan = mcp
+        .call(
+            "pcb_diff_pair_plan",
+            ask(json!([{ "p": "R1", "n": "R2", "waypoints": [{ "x_mm": 122, "y_mm": 115 }] }])),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    println!(
+        "THROUGH matched {} sections {}",
+        plan["result"]["matched"], plan["result"]["sections"]
+    );
+    assert_eq!(plan["result"]["within_max_skew"], true, "{plan}");
+    let key = format!("pcb-through-{}", std::process::id());
+    let applied = apply_board(&mut mcp, &id, &plan, &key).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    assert_eq!(applied["result"]["drc"]["unrouted_after"], 0, "{applied}");
+    // From the board itself: both resistors are alike, so the tracks alone must match.
+    let list = mcp.call("pcb_list_tracks", json!({ "session_id": id })).await;
+    let length = |nets: [&str; 2]| -> f64 {
+        let along = |t: &Value, axis: &str| t["to"][axis].as_f64().unwrap() - t["from"][axis].as_f64().unwrap();
+        list["result"]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| nets.iter().any(|n| t["net"] == *n))
+            .map(|t| along(t, "x").hypot(along(t, "y")))
+            .sum()
+    };
+    let (p, n) = (length(["/D+", "/AFTER_A"]), length(["/D-", "/AFTER_B"]));
+    println!("THROUGH lengths {p:.3} {n:.3}");
+    assert!(p > 15.0 && (p - n).abs() <= 0.021, "{p} {n}");
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
 }
 
 /// Phase 16.1: a pair routed together, measured, and its mismatch removed with a meander; and the

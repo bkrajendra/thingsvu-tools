@@ -298,6 +298,7 @@ An editor, another program, or a version control checkout can change the files w
 - **Checkpoints.** `checkpoint_create` copies the project's `.kicad_pcb`, `.kicad_sch`, and `.kicad_pro` (a live session's open documents are saved to a copy first) into `.thingsvu/checkpoints/<time>/` with a manifest of hashes. `checkpoint_diff` compares two of them, or one with the project now, in terms of parts, nets, tracks, zones, and rules (`kicad-domain::changes`), and `checkpoint_restore` writes them back through temporary files, after taking a checkpoint of the present, and reloads the sessions on the project. `pcb_apply_plan` can take one itself (`checkpoint`).
 - **Track and rule edits.** `pcb_track_edit_plan` (`kicad-domain::track_edit`) selects copper by net, layer, area, or id and deletes it, widens it, or locks it; locked copper is skipped and listed. `pcb_rules_plan` (`kicad-domain::rules`) changes net classes, assignments, and minimums through the API in a live session and through the `.kicad_pro` JSON, checked with `kicad-cli` DRC, in a file session. Both go through `pcb_apply_plan`, so they are read back and rolled back like any board change (the rollback also puts back tracks that were changed in place).
 - **Autorouting under control.** `pcb_autoroute_plan` edits the Specctra file as text (`kicad-sexpr::dsn`): a net given no pins is left alone, and with `keep_existing: false` the unlocked tracks of the routed nets are taken out of the wiring. Freerouting is given the time limit (`router.job_timeout`), stops there, and writes what it has; the plan is then `partial` and lists the connections left, worked out from the session (`kicad_domain::pockets`). A router that has not ended 45 s later is killed with every process it started (`kicad-cli-runner`).
+- **Rerouting an area (Phase 28).** With `area` the router gets the whole board with the space outside the rectangle closed by keepouts (`dsn::with_only_area`), and only the nets that reach into it have pins. It runs first with the tracks there kept, and again with the unlocked ones inside taken out if something stays open; the run that leaves fewer connections open is planned, and none if neither beats the board as it is. The session is not imported: `kicad_domain::area_route` takes what is new in it and makes it an edit of the tracks and vias inside, so everything outside keeps its id. The apply compares the outside with the board before, and the open connections DRC counts must go down.
 
 ```mermaid
 flowchart LR
@@ -360,6 +361,8 @@ flowchart LR
     DP --> PLAN["pcb_diff_pair_plan<br/>pcb_length_match_plan"]
     PLAN -->|"routing::plan_routes<br/>clearance"| APPLY["pcb_apply_plan<br/>DRC before and after"]
 ```
+
+**Through series parts (Phase 28).** `diff_pairs::sections` follows both sides through the parts named in `through`, so the nets after them come from the pads and not from names. Between its first and last waypoint a section runs coupled, and each pad gets its own lead to the end of that run (straight, dogleg, or L, whichever keeps its clearance), which may pass between the pads of the other side's part. Lengths are summed over all sections and the way across each part; one meander on the shorter side makes up the difference (`lengthened` tries the longest runs at several places and heights).
 
 ### Hierarchical schematics (Phase 17)
 

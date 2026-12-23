@@ -5,6 +5,7 @@
 //! these types and KiCad's own representations.
 
 pub mod annotate;
+pub mod area_route;
 pub mod arrange;
 pub mod board;
 pub mod board_detail;

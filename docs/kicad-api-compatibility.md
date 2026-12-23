@@ -312,4 +312,5 @@ Observed on Windows and on Linux (the `11.0.0-rc1` image), headless, on copies.
 - A net KiCad named itself (`Net-(JP4-A)`) takes the sheet's path (`/RTC/Net-(JP4-A)`) once a label with that name is on it. The pins stay the same; the board takes the new name with the next update.
 - The angle of a field is stored relative to its symbol, over the API as in the file: 90 on a symbol turned by 90 or 270 degrees reads level.
 - `ImportNetlist` waits for the footprint libraries that `LoadAllLibraries` started loading. On a PC that had not read them yet the reply took over 30 s once, and less the next time (the cause is inferred, not measured); the import now has 180 s.
-- A board saved by 11.0.0 (format 20261217) does not open in `11.0.0-rc1`.
+- A board saved by 11.0.0 (format 20261217) does not open in `11.0.0-rc1`. The ThingsVU Node board does once the format number in a copy is changed to 20261031, with the same DRC result; used for tests only.
+- Coordinates in the Specctra design file are in its unit (micrometres, with decimals); `(resolution um 10)` does not scale them, as it does in the session file. Up to 0.22.0 they were read a factor of ten off, so `keep_existing: false` did not see which tracks were locked and gave the router those to draw again too. Fixed in 0.23.0.
