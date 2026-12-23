@@ -311,4 +311,5 @@ Observed on Windows and on Linux (the `11.0.0-rc1` image), headless, on copies.
 - `#PWR` references are unique only on their sheet in files drawn with tools, so a pin of the netlist cannot be matched to a power symbol by its reference alone.
 - A net KiCad named itself (`Net-(JP4-A)`) takes the sheet's path (`/RTC/Net-(JP4-A)`) once a label with that name is on it. The pins stay the same; the board takes the new name with the next update.
 - The angle of a field is stored relative to its symbol, over the API as in the file: 90 on a symbol turned by 90 or 270 degrees reads level.
+- `ImportNetlist` waits for the footprint libraries that `LoadAllLibraries` started loading. On a PC that had not read them yet the reply took over 30 s once, and a few seconds after that; the import now has 180 s.
 - A board saved by 11.0.0 (format 20261217) does not open in `11.0.0-rc1`.

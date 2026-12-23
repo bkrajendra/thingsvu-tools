@@ -10826,7 +10826,8 @@ async fn live_imported_regulator_passes_erc() {
 /// Phase 27's last check: the main steps of a board on a copy, with tools only and no file edited
 /// by hand: a new sheet, a circuit on it, moved and wired again, a box, a page, part numbers, ERC,
 /// the board brought up to date, parts placed and routed, DRC, and the fabrication files. Set
-/// THINGSVU_LIVE_SCHEMATIC to the root `.kicad_sch` of a project with a board.
+/// THINGSVU_LIVE_SCHEMATIC to the root `.kicad_sch` of the ThingsVU Node board: the parts go to
+/// places that are free on it.
 #[tokio::test]
 async fn live_board_steps_need_no_file_edits() {
     let source = std::env::var_os("THINGSVU_LIVE_SCHEMATIC").map(std::path::PathBuf::from);
@@ -10922,9 +10923,9 @@ async fn live_board_steps_need_no_file_edits() {
         (
             "pcb_place_plan",
             json!({ "only": ["R90", "D90", "R91"], "place": [
-                { "reference": "R90", "x_mm": 205, "y_mm": 120 },
-                { "reference": "D90", "x_mm": 205, "y_mm": 125 },
-                { "reference": "R91", "x_mm": 205, "y_mm": 130 },
+                { "reference": "R90", "x_mm": 171.5, "y_mm": 130.5, "rotation_deg": 0 },
+                { "reference": "D90", "x_mm": 176, "y_mm": 130.5, "rotation_deg": 180 },
+                { "reference": "R91", "x_mm": 185, "y_mm": 126, "rotation_deg": 0 },
             ] }),
         ),
         (
@@ -10958,7 +10959,7 @@ async fn live_board_steps_need_no_file_edits() {
         .await;
     assert_eq!(drc["ok"], true, "{drc}");
     println!("P27 steps DRC {}", drc["result"]);
-    // The new parts stand outside the board on purpose, so the package has problems to accept.
+    // Most of the new parts' pins are not routed, so the package has problems to accept.
     let fab = mcp
         .call(
             "pcb_fab_package",

@@ -103,6 +103,11 @@ impl Client {
         self.token = token.into();
     }
 
+    /// Changes how long a reply may take, and gives back the time allowed until now.
+    pub fn set_timeout(&mut self, timeout: Duration) -> Duration {
+        std::mem::replace(&mut self.timeout, timeout)
+    }
+
     /// Sends `request` and decodes the reply as `Resp`.
     pub async fn call<Req: Name, Resp: Name + Default>(&mut self, request: &Req) -> Result<Resp, Error> {
         let name = Req::full_name();

@@ -7,6 +7,7 @@
 //! netlist, and (later) editing; KiCad 10 serves reading the file, DRC, and exports.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kicad_cli_runner::KicadInstall;
 use kicad_domain::{ErrorCode, ToolError};
@@ -122,6 +123,9 @@ fn check_new_board_path(path: &Path) -> Result<PathBuf, ToolError> {
     }
     Ok(path)
 }
+
+/// How long a netlist import may take, with the loading of every footprint library before it.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(180);
 
 impl BoardSession {
     /// Opens the board in a private headless KiCad 11 server.
@@ -597,6 +601,9 @@ impl BoardSession {
         // A headless server loads libraries on request, and keeps loading them in the background
         // while it answers; only an import needs the footprint libraries, so they are asked for
         // here and not when the board is opened (reads and DRC would otherwise queue behind the load).
+        // The import then waits for them: seconds when the disk has them cached, over half a minute
+        // the first time.
+        let usual = ipc.client.set_timeout(IMPORT_TIMEOUT);
         if self.provider == Provider::Headless {
             let _ = ipc
                 .client
@@ -606,7 +613,7 @@ impl BoardSession {
                 .await;
         }
         let board = ipc.document.clone();
-        let response: ImportNetlistResponse = ipc
+        let response: Result<ImportNetlistResponse, _> = ipc
             .client
             .call(&ImportNetlist {
                 board: Some(board),
@@ -618,8 +625,9 @@ impl BoardSession {
                 transfer_groups: false,
                 override_locks: false,
             })
-            .await
-            .map_err(|e| from_ipc_error(&e, !dry_run))?;
+            .await;
+        ipc.client.set_timeout(usual);
+        let response = response.map_err(|e| from_ipc_error(&e, !dry_run))?;
         Ok(ImportReport {
             errors: response.error_count,
             warnings: response.warning_count,
