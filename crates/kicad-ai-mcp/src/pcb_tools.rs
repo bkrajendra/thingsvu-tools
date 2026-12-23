@@ -6845,9 +6845,52 @@ struct BadRun {
     because: String,
 }
 
+/// How far from a pad's copper a track can still be what keeps the pour's spokes off it.
+const SPOKE_REACH_NM: f64 = 1_500_000.0;
+
+/// The nearest track or via of another net that the import added beside the pad a `starved_thermal`
+/// error names, on the layer it names, and its net.
+fn nearest_to_starved_pad(
+    after: &Board,
+    v: &kicad_cli_runner::pcb::DrcViolation,
+    added: &impl Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    let pad = after
+        .footprints
+        .iter()
+        .flat_map(|f| &f.pads)
+        .find(|p| !p.id.is_empty() && v.items.iter().any(|i| i.uuid == p.id))?;
+    let layer = v
+        .description
+        .split("(layer ")
+        .nth(1)
+        .and_then(|t| t.split(';').next())
+        .filter(|l| after.copper_layers.iter().any(|c| c == l));
+    let half = pad.size.map_or(0.0, |(w, h)| w.0.max(h.0) as f64 / 2.0);
+    let tracks = after
+        .tracks
+        .iter()
+        .filter(|t| t.net != pad.net && layer.is_none_or(|l| t.layer == l))
+        .map(|t| {
+            let d = kicad_domain::routing::point_seg(pad.at, t.start, t.end);
+            (d - t.width.0 as f64 / 2.0, &t.id)
+        });
+    let vias = after.vias.iter().filter(|o| o.net != pad.net).map(|o| {
+        let d = kicad_domain::routing::point_seg(pad.at, o.at, o.at);
+        (d - o.diameter.0 as f64 / 2.0, &o.id)
+    });
+    tracks
+        .chain(vias)
+        .filter(|(d, _)| d - half <= SPOKE_REACH_NM)
+        .filter_map(|(d, id)| Some((d, id.clone(), added(id)?)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, id, net)| (id, net))
+}
+
 /// The runs an import added that DRC has errors about, for the kinds of error it has more of than
-/// before. Of the tracks and vias an error names, the last that was not there before goes; an error
-/// that names none is left for the caller to judge.
+/// before. Of the tracks and vias an error names, the last that was not there before goes. A starved
+/// thermal names the pad only, so the nearest one beside the pad goes. Any other error that names
+/// none is left for the caller to judge.
 fn runs_that_break_rules(
     before: &Board,
     after: &Board,
@@ -6883,8 +6926,21 @@ fn runs_that_break_rules(
         {
             continue;
         }
-        if let Some((id, net)) = v.items.iter().rev().find_map(|i| Some((&i.uuid, added(&i.uuid)?))) {
-            let mut ids = kicad_domain::net_tracks::run_of(after, id);
+        let named = v
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| Some((i.uuid.clone(), added(&i.uuid)?)));
+        let beside = || {
+            (v.kind == "starved_thermal")
+                .then(|| nearest_to_starved_pad(after, v, &added))
+                .flatten()
+        };
+        if let Some((id, net)) = named.or_else(beside) {
+            if out.iter().any(|r| r.ids.contains(&id)) {
+                continue;
+            }
+            let mut ids = kicad_domain::net_tracks::run_of(after, &id);
             ids.retain(|id| added(id).is_some());
             out.push(BadRun {
                 net,
@@ -7114,6 +7170,59 @@ mod tests {
         );
         // Nothing is touched for errors that were there before.
         assert!(runs_that_break_rules(&before, &after, &now, &now).is_empty());
+    }
+
+    #[test]
+    fn a_starved_pad_loses_the_new_track_beside_it() {
+        use kicad_cli_runner::pcb::DrcReport;
+        let track = |id: &str, net: &str, y: f64, layer: &str| kicad_domain::board::BoardTrack {
+            id: id.into(),
+            start: Point::from_mm(-5.0, y).unwrap(),
+            end: Point::from_mm(5.0, y).unwrap(),
+            width: kicad_domain::Nm(200_000),
+            layer: layer.into(),
+            net: net.into(),
+            locked: false,
+        };
+        let mut part = footprint("J8", "L:F");
+        part.pads.push(kicad_domain::board::BoardPad {
+            id: "pad".into(),
+            number: "31".into(),
+            net: "GND".into(),
+            size: Some((kicad_domain::Nm(1_700_000), kicad_domain::Nm(1_700_000))),
+            ..Default::default()
+        });
+        let board = |tracks| Board {
+            footprints: vec![part.clone()],
+            copper_layers: vec!["F.Cu".into(), "B.Cu".into()],
+            tracks,
+            ..Default::default()
+        };
+        let old = || track("old", "A", 1.2, "F.Cu");
+        let before = board(vec![old()]);
+        let after = board(vec![
+            old(),
+            track("g", "GND", 1.0, "F.Cu"),
+            track("b", "B", 1.1, "B.Cu"),
+            track("near", "C", -1.3, "F.Cu"),
+            track("next", "D", -1.8, "F.Cu"),
+        ]);
+        let report = |violations: serde_json::Value| {
+            DrcReport::parse(&serde_json::json!({ "kicad_version": "11", "violations": violations }).to_string())
+                .unwrap()
+        };
+        let now = report(serde_json::json!([{ "type": "starved_thermal", "severity": "error",
+            "description": "Thermal relief connection to zone incomplete (layer F.Cu; min spoke count 2; actual 1)",
+            "items": [{ "description": "Zone", "uuid": "z" }, { "description": "PTH pad 31", "uuid": "pad" }] }]));
+        let clean = report(serde_json::json!([]));
+        let bad = runs_that_break_rules(&before, &after, &clean, &now);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(
+            (bad[0].net.as_str(), bad[0].ids.as_slice()),
+            ("C", ["near".to_owned()].as_slice())
+        );
+        // With nothing new near the pad the error stays for the caller.
+        assert!(runs_that_break_rules(&before, &before, &clean, &now).is_empty());
     }
 
     #[test]

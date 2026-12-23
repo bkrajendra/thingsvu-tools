@@ -776,3 +776,4 @@ Exit criteria: on a copy of the multi-sheet board, a saved file needs no refill 
 - [x] **26.6 Layer types** (P7): `layer_types` in `pcb_rules_plan`, written into the saved file and reloaded; refused in the editor and over unsaved changes.
   - **Review:** Two layers changed gave two changed lines in the file, and changing them back gave the same file.
 - [x] **26.7 New boards** (P8): `create: true` on `pcb_open` (headless).
+- [x] **26.8 A starved pad after autorouting**: the router's nearest new track beside the pad is taken out like any other run that breaks a rule, so one pad with too few spokes no longer rolls the whole session back. Found on v0.20.0 as well: 7 of 7 runs on the ThingsVU Node board, all at one pad.

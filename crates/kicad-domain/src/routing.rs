@@ -160,7 +160,7 @@ fn sub(a: Point, b: Point) -> (f64, f64) {
     ((a.x.0 - b.x.0) as f64, (a.y.0 - b.y.0) as f64)
 }
 
-fn point_seg(p: Point, a: Point, b: Point) -> f64 {
+pub fn point_seg(p: Point, a: Point, b: Point) -> f64 {
     let (dx, dy) = sub(b, a);
     let (px, py) = sub(p, a);
     let len2 = dx * dx + dy * dy;
