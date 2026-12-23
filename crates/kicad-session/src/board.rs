@@ -12,9 +12,9 @@ use kicad_cli_runner::KicadInstall;
 use kicad_domain::{ErrorCode, ToolError};
 use kicad_ipc::proto::kiapi::board::commands::{ImportNetlist, ImportNetlistResponse, NetlistMatchMode};
 use kicad_ipc::proto::kiapi::common::commands::{
-    CloseDocument, DocumentModifiedState, GetDocumentModifiedState, GetDocumentModifiedStateResponse, GetOpenDocuments,
-    GetOpenDocumentsResponse, LoadAllLibraries, OpenDocument, OpenDocumentResponse, Ping, SaveCopyOfDocument,
-    SaveDocument,
+    CloseDocument, CreateDocument, DocumentModifiedState, GetDocumentModifiedState, GetDocumentModifiedStateResponse,
+    GetOpenDocuments, GetOpenDocumentsResponse, LoadAllLibraries, OpenDocument, OpenDocumentResponse, Ping,
+    SaveCopyOfDocument, SaveDocument,
 };
 use kicad_ipc::proto::kiapi::common::types::{DocumentSpecifier, DocumentType, LibraryType};
 use kicad_ipc::Client;
@@ -104,6 +104,24 @@ fn check_board_path(path: &Path) -> Result<PathBuf, ToolError> {
     Ok(path)
 }
 
+fn check_new_board_path(path: &Path) -> Result<PathBuf, ToolError> {
+    let bad = |m: String| ToolError::new(ErrorCode::InvalidArgument, m);
+    let path = std::path::absolute(path).map_err(|e| bad(e.to_string()))?;
+    if path.extension().and_then(|e| e.to_str()) != Some("kicad_pcb") {
+        return Err(bad(format!("{} is not a .kicad_pcb file", path.display())));
+    }
+    if path.exists() {
+        return Err(bad(format!(
+            "{} already exists; open it without create",
+            path.display()
+        )));
+    }
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err(bad(format!("the folder of {} does not exist", path.display())));
+    }
+    Ok(path)
+}
+
 impl BoardSession {
     /// Opens the board in a private headless KiCad 11 server.
     pub async fn open_headless(
@@ -111,7 +129,30 @@ impl BoardSession {
         installs: &[KicadInstall],
         path: &Path,
     ) -> Result<Self, ToolError> {
-        let path = check_board_path(path)?;
+        Self::start_headless(config, installs, check_board_path(path)?, false).await
+    }
+
+    /// Creates an empty board, with a project of the same name when there is none, and opens it in
+    /// a private headless KiCad 11 server. Refuses a path where a board already is; the folder must
+    /// exist.
+    pub async fn create_headless(
+        config: &SessionConfig,
+        installs: &[KicadInstall],
+        path: &Path,
+    ) -> Result<Self, ToolError> {
+        let path = check_new_board_path(path)?;
+        let board = Self::start_headless(config, installs, path, true).await?;
+        // Written at once, so that the project has the board also when the session ends here.
+        board.save().await?;
+        Ok(board)
+    }
+
+    async fn start_headless(
+        config: &SessionConfig,
+        installs: &[KicadInstall],
+        path: PathBuf,
+        create: bool,
+    ) -> Result<Self, ToolError> {
         if crate::session::lock_file(&path).is_some_and(|l| l.exists()) {
             return Err(ToolError::new(
                 ErrorCode::DocumentOpenElsewhere,
@@ -148,13 +189,23 @@ impl BoardSession {
             config.request_timeout,
         )
         .await?;
-        let opened: OpenDocumentResponse = client
-            .call(&OpenDocument {
-                r#type: DocumentType::DoctypePcb as i32,
-                path: path.display().to_string(),
-            })
-            .await
-            .map_err(|e| from_ipc_error(&e, false))?;
+        let (kind, target) = (DocumentType::DoctypePcb as i32, path.display().to_string());
+        let opened: OpenDocumentResponse = if create {
+            client
+                .call(&CreateDocument {
+                    r#type: kind,
+                    path: target,
+                })
+                .await
+        } else {
+            client
+                .call(&OpenDocument {
+                    r#type: kind,
+                    path: target,
+                })
+                .await
+        }
+        .map_err(|e| from_ipc_error(&e, create))?;
         let document = opened.document.ok_or_else(|| {
             ToolError::new(
                 ErrorCode::KicadError,
