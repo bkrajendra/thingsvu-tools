@@ -426,8 +426,16 @@ impl Publisher {
             if self.calls.missed.swap(0, Ordering::SeqCst) > 0 {
                 self.note_everything().await;
             }
+            // The first change of a session need not wait for the next beat.
+            if self.pending.values().any(|p| !self.is_shown(&p.document)) {
+                self.beat().await;
+            }
             self.publish().await;
         }
+    }
+
+    fn is_shown(&self, document: &Opened) -> bool {
+        self.viewers.values().any(|v| v.registration.shows(document))
     }
 
     fn note(&mut self, change: Change) {
@@ -538,9 +546,8 @@ impl Publisher {
             let Some(pending) = self.pending.get(&session) else {
                 continue;
             };
-            let shown = self.viewers.values().any(|v| v.registration.shows(&pending.document));
             // With no viewer there is nothing to prepare. One that comes later gets the state then.
-            if shown {
+            if self.is_shown(&pending.document) {
                 let Some(state) = self.state_of(&pending.document, pending.effect).await else {
                     // Being changed. It is tried again once that is over.
                     continue;
