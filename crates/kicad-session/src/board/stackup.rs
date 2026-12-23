@@ -37,6 +37,58 @@ fn kerr(m: impl Into<String>) -> ToolError {
 }
 
 impl BoardSession {
+    /// Refuses while the live board has unsaved changes; `what` says what goes through the file.
+    pub(super) async fn refuse_unsaved(&self, what: &str) -> Result<(), ToolError> {
+        let Some(ipc) = &self.ipc else { return Ok(()) };
+        let mut ipc = ipc.lock().await;
+        let document = ipc.document.clone();
+        let state: GetDocumentModifiedStateResponse = ipc
+            .client
+            .call(&GetDocumentModifiedState {
+                document: Some(document),
+            })
+            .await
+            .map_err(|e| from_ipc_error(&e, false))?;
+        if state.state != DocumentModifiedState::DmsUnmodified as i32 {
+            return Err(ToolError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "the board has unsaved changes; save it first (pcb_save): {what} written into the file and the board reloaded"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Changes the board file's text: a headless board is saved first and reloaded after; a file
+    /// session keeps the earlier file, whose path is returned. Not for the editor's board, whose
+    /// unsaved work the reload would drop.
+    pub(super) async fn edit_file(
+        &self,
+        edit: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<Option<String>, ToolError> {
+        let live = self.ipc.is_some();
+        if live {
+            self.save().await?;
+        }
+        let failed = |e: std::io::Error| kerr(e.to_string());
+        let text = std::fs::read_to_string(&self.document_path).map_err(failed)?;
+        let new = edit(&text).map_err(kerr)?;
+        let backup = self.document_path.with_extension("kicad_pcb.thingsvu-bak");
+        if !live {
+            std::fs::write(&backup, &text).map_err(failed)?;
+        }
+        let tmp = self.document_path.with_extension("kicad_pcb.thingsvu-new");
+        std::fs::write(&tmp, &new).map_err(failed)?;
+        std::fs::rename(&tmp, &self.document_path).map_err(failed)?;
+        if live {
+            self.reload(true).await?;
+            return Ok(None);
+        }
+        self.freshness.reset(&self.document_path);
+        Ok(Some(backup.display().to_string()))
+    }
+
     /// The copper finish the board names (`ENIG`, `HAL SnPb`, …), if any.
     pub async fn finish(&self) -> Result<Option<String>, ToolError> {
         use kicad_ipc::proto::kiapi::board::commands::{BoardStackupResponse, GetBoardStackup};
@@ -108,15 +160,11 @@ impl BoardSession {
                         "changing the number of copper layers needs a live session (headless); a file session can change the stackup's values only",
                     ));
                 }
-                let text = std::fs::read_to_string(&self.document_path).map_err(|e| kerr(e.to_string()))?;
-                let new = kicad_sexpr::stackup::write_stackup(&text, &target.stackup, target.finish.as_deref())
-                    .map_err(kerr)?;
-                let backup = self.document_path.with_extension("kicad_pcb.thingsvu-bak");
-                std::fs::write(&backup, &text).map_err(|e| kerr(e.to_string()))?;
-                let tmp = self.document_path.with_extension("kicad_pcb.thingsvu-new");
-                std::fs::write(&tmp, &new).map_err(|e| kerr(e.to_string()))?;
-                std::fs::rename(&tmp, &self.document_path).map_err(|e| kerr(e.to_string()))?;
-                self.freshness.reset(&self.document_path);
+                let backup = self
+                    .edit_file(|text| {
+                        kicad_sexpr::stackup::write_stackup(text, &target.stackup, target.finish.as_deref())
+                    })
+                    .await?;
                 let read_back = self.stackup().await?;
                 Ok(StackupReport {
                     copper_layers_before: before,
@@ -124,26 +172,14 @@ impl BoardSession {
                     problems: verify_stackup(&target.stackup, &read_back),
                     read_back,
                     saved: true,
-                    backup_path: Some(backup.display().to_string()),
+                    backup_path: backup,
                 })
             }
             Some(ipc) => {
                 {
+                    self.refuse_unsaved("the stackup is").await?;
                     let mut ipc = ipc.lock().await;
                     let document = ipc.document.clone();
-                    let state: GetDocumentModifiedStateResponse = ipc
-                        .client
-                        .call(&GetDocumentModifiedState {
-                            document: Some(document.clone()),
-                        })
-                        .await
-                        .map_err(|e| from_ipc_error(&e, false))?;
-                    if state.state != DocumentModifiedState::DmsUnmodified as i32 {
-                        return Err(ToolError::new(
-                            ErrorCode::InvalidArgument,
-                            "the board has unsaved changes; save it first (pcb_save): the stackup is written into the file and the board reloaded",
-                        ));
-                    }
                     if after != before {
                         let layers: BoardEnabledLayersResponse = ipc
                             .client
@@ -170,20 +206,11 @@ impl BoardSession {
                         }
                     }
                 }
-                self.save()
-                    .await
-                    .map_err(|e| e.with_mutation_state(MutationState::Applied))?;
-                let text = std::fs::read_to_string(&self.document_path).map_err(|e| kerr(e.to_string()))?;
-                let new = kicad_sexpr::stackup::write_stackup(&text, &target.stackup, target.finish.as_deref())
-                    .map_err(|m| kerr(m).with_mutation_state(MutationState::Applied))?;
-                let tmp = self.document_path.with_extension("kicad_pcb.thingsvu-new");
-                std::fs::write(&tmp, &new)
-                    .map_err(|e| kerr(e.to_string()).with_mutation_state(MutationState::Applied))?;
-                std::fs::rename(&tmp, &self.document_path)
-                    .map_err(|e| kerr(e.to_string()).with_mutation_state(MutationState::Applied))?;
-                self.reload(true)
-                    .await
-                    .map_err(|e| e.with_mutation_state(MutationState::Applied))?;
+                self.edit_file(|text| {
+                    kicad_sexpr::stackup::write_stackup(text, &target.stackup, target.finish.as_deref())
+                })
+                .await
+                .map_err(|e| e.with_mutation_state(MutationState::Applied))?;
                 let read_back = self.stackup().await?;
                 Ok(StackupReport {
                     copper_layers_before: before,

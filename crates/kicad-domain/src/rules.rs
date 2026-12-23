@@ -79,7 +79,14 @@ pub struct RulesState {
     pub track_sizes: Vec<Nm>,
     /// Predefined vias: (diameter, drill).
     pub via_sizes: Vec<(Nm, Nm)>,
+    /// Fewest thermal spokes a pad of a pour must get (DRC: `starved_thermal`).
+    pub min_spokes: Option<u32>,
+    /// Copper layer → signal, power, mixed, or jumper (Phase 26, P7), as the board file has it.
+    pub layer_types: BTreeMap<String, String>,
 }
+
+/// The types a copper layer can have. Routers keep signals off a power layer.
+pub const LAYER_TYPES: [&str; 4] = ["signal", "power", "mixed", "jumper"];
 
 /// What a custom rule constrains, as KiCad's rule language names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
@@ -252,6 +259,13 @@ pub enum RuleOp {
         diameter: Nm,
         drill: Nm,
     },
+    MinSpokesSet {
+        count: u32,
+    },
+    LayerTypeSet {
+        layer: String,
+        kind: String,
+    },
 }
 
 /// A change and the value it replaces, for the person reading the plan.
@@ -293,6 +307,8 @@ pub struct RulesRequest {
     pub severities: BTreeMap<String, String>,
     pub track_sizes: Vec<Nm>,
     pub via_sizes: Vec<(Nm, Nm)>,
+    pub min_spokes: Option<u32>,
+    pub layer_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -433,6 +449,10 @@ pub fn apply_op(state: &mut RulesState, op: &RuleOp) {
                 state.via_sizes.push((*diameter, *drill));
             }
         }
+        RuleOp::MinSpokesSet { count } => state.min_spokes = Some(*count),
+        RuleOp::LayerTypeSet { layer, kind } => {
+            state.layer_types.insert(layer.clone(), kind.clone());
+        }
     }
 }
 
@@ -498,11 +518,13 @@ pub fn plan_rules(current: &RulesState, nets: &[String], request: &RulesRequest)
         && request.remove_custom_rules.is_empty()
         && request.severities.is_empty()
         && request.track_sizes.is_empty()
-        && request.via_sizes.is_empty();
+        && request.via_sizes.is_empty()
+        && request.min_spokes.is_none()
+        && request.layer_types.is_empty();
     if nothing {
         return Err(bad(
             "name a change: net_classes, remove_net_classes, assign, unassign, minimums, mask_paste, custom_rules, \
-             remove_custom_rules, severities, track_sizes, or via_sizes (pcb_rules shows the current rules)",
+             remove_custom_rules, severities, track_sizes, via_sizes, or layer_types (pcb_rules shows the current rules)",
         ));
     }
     let mut state = current.clone();
@@ -827,6 +849,45 @@ pub fn plan_rules(current: &RulesState, nets: &[String], request: &RulesRequest)
             );
         }
     }
+    if let Some(count) = request.min_spokes {
+        if count > 4 {
+            return Err(bad("thermal_spokes is 0 to 4 (a pad gets four spokes at most)"));
+        }
+        if state.min_spokes != Some(count) {
+            let was = state.min_spokes.map(|n| n.to_string());
+            push(&mut state, RuleOp::MinSpokesSet { count }, was);
+        }
+    }
+    for (layer, kind) in &request.layer_types {
+        if !LAYER_TYPES.contains(&kind.as_str()) {
+            return Err(bad(format!(
+                "{layer}: a layer type is {}, not {kind}",
+                LAYER_TYPES.join(", ")
+            )));
+        }
+        let Some(was) = state.layer_types.get(layer).cloned() else {
+            return Err(bad(format!(
+                "{layer} is not a copper layer of this board (it has {})",
+                state.layer_types.keys().cloned().collect::<Vec<_>>().join(", ")
+            )));
+        };
+        if &was != kind {
+            push(
+                &mut state,
+                RuleOp::LayerTypeSet {
+                    layer: layer.clone(),
+                    kind: kind.clone(),
+                },
+                Some(was),
+            );
+        }
+    }
+    if !state.layer_types.is_empty()
+        && !request.layer_types.is_empty()
+        && state.layer_types.values().all(|k| k == "power")
+    {
+        warnings.push("every copper layer would be a power layer; a router then has no layer for signals".into());
+    }
     if changes.is_empty() {
         return Err(bad("the rules are already as asked; nothing to change"));
     }
@@ -1014,6 +1075,22 @@ pub fn verify_rules(plan: &RulesPlan, after: &RulesState) -> Vec<String> {
                         "the via {} / {} is not among the sizes",
                         mm_text(*diameter),
                         mm_text(*drill)
+                    ));
+                }
+            }
+            RuleOp::MinSpokesSet { count } => {
+                if after.min_spokes != Some(*count) {
+                    problems.push(format!(
+                        "the fewest thermal spokes read back as {:?}, not {count}",
+                        after.min_spokes
+                    ));
+                }
+            }
+            RuleOp::LayerTypeSet { layer, kind } => {
+                if after.layer_types.get(layer) != Some(kind) {
+                    problems.push(format!(
+                        "{layer} reads back as {:?}, not {kind}",
+                        after.layer_types.get(layer)
                     ));
                 }
             }
@@ -1339,5 +1416,43 @@ mod tests {
             ..Default::default()
         };
         assert!(r(none).unwrap().warnings.iter().any(|w| w.contains("matches no net")));
+    }
+
+    #[test]
+    fn spokes_and_layer_types_are_planned_and_read_back() {
+        let mut now = state();
+        now.min_spokes = Some(2);
+        now.layer_types = ["F.Cu", "In1.Cu", "B.Cu"]
+            .map(|l| (l.to_owned(), "signal".to_owned()))
+            .into();
+        let ask = |spokes: Option<u32>, layers: &[(&str, &str)]| RulesRequest {
+            min_spokes: spokes,
+            layer_types: layers.iter().map(|(l, k)| (l.to_string(), k.to_string())).collect(),
+            ..Default::default()
+        };
+        let plan = plan_rules(&now, &[], &ask(Some(1), &[("In1.Cu", "power"), ("F.Cu", "signal")])).unwrap();
+        assert_eq!(plan.changes.len(), 2, "{:?}", plan.changes);
+        assert_eq!(plan.changes[1].from.as_deref(), Some("signal"));
+        assert_eq!(verify_rules(&plan, &now).len(), 2);
+        let mut after = now.clone();
+        for c in &plan.changes {
+            apply_op(&mut after, &c.op);
+        }
+        assert!(verify_rules(&plan, &after).is_empty());
+        for wrong in [
+            ask(Some(5), &[]),
+            ask(None, &[("In2.Cu", "power")]),
+            ask(None, &[("In1.Cu", "plane")]),
+            ask(Some(2), &[("In1.Cu", "signal")]),
+        ] {
+            assert!(plan_rules(&now, &[], &wrong).is_err(), "{wrong:?}");
+        }
+        let all = plan_rules(
+            &now,
+            &[],
+            &ask(None, &[("F.Cu", "power"), ("In1.Cu", "power"), ("B.Cu", "power")]),
+        )
+        .unwrap();
+        assert!(all.warnings.iter().any(|w| w.contains("every copper layer")));
     }
 }

@@ -195,6 +195,15 @@ pub enum BoardOp {
     AddZone(Box<crate::zones::ZoneSpec>),
     /// A zone being replaced.
     RemoveZone { id: String, name: String },
+    /// Changes a pour's settings or outline; its id and everything else stay (Phase 26).
+    EditZone(Box<crate::zone_edit::ZoneChange>),
+    /// Sets a footprint's 3D models (Phase 26).
+    EditModels {
+        reference: String,
+        id: String,
+        from: Vec<crate::board_detail::ModelDetail>,
+        to: Vec<crate::board_detail::ModelDetail>,
+    },
     /// A footprint's attributes changed (nothing moves).
     SetAttributes {
         reference: String,
@@ -1124,7 +1133,7 @@ pub fn verify_edit(plan: &BoardEditPlan, after: &Board) -> Vec<String> {
                 }
             }
             // Pads and text are compared on the board's full geometry (`footprint_edit::verify`).
-            BoardOp::EditPad { .. } | BoardOp::EditText { .. } => {}
+            BoardOp::EditPad { .. } | BoardOp::EditText { .. } | BoardOp::EditZone(_) | BoardOp::EditModels { .. } => {}
             // Compared by `footprint_update::verify`, which knows the old board.
             BoardOp::UpdateFootprint { .. } => {}
             // Read back on the board's full geometry (`silkscreen::verify_text`).

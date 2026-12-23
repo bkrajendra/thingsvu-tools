@@ -36,6 +36,8 @@ pub enum PadConnection {
     Solid,
     /// Pads are not connected by the pour.
     None,
+    /// Spokes for through-hole pads, surface-mount pads flooded.
+    PthThermal,
 }
 
 impl PadConnection {
@@ -44,7 +46,17 @@ impl PadConnection {
             "thermal" => Some(PadConnection::Thermal),
             "solid" => Some(PadConnection::Solid),
             "none" => Some(PadConnection::None),
+            "pth_thermal" => Some(PadConnection::PthThermal),
             _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PadConnection::Thermal => "thermal",
+            PadConnection::Solid => "solid",
+            PadConnection::None => "none",
+            PadConnection::PthThermal => "pth_thermal",
         }
     }
 }
@@ -110,7 +122,7 @@ fn bad(message: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::InvalidArgument, message)
 }
 
-fn polygon_area_mm2(pts: &[Point]) -> f64 {
+pub(crate) fn polygon_area_mm2(pts: &[Point]) -> f64 {
     let n = pts.len();
     let twice: f64 = (0..n)
         .map(|i| {
@@ -122,7 +134,7 @@ fn polygon_area_mm2(pts: &[Point]) -> f64 {
 }
 
 /// Is `p` inside the polygon (even-odd rule)?
-fn contains(poly: &[Point], p: Point) -> bool {
+pub(crate) fn contains(poly: &[Point], p: Point) -> bool {
     let mut inside = false;
     let n = poly.len();
     let (px, py) = (p.x.0 as f64, p.y.0 as f64);
@@ -134,6 +146,37 @@ fn contains(poly: &[Point], p: Point) -> bool {
         }
     }
     inside
+}
+
+/// The corners of an area on the board, checked: three or more, 1 mm² or more, on the board.
+pub(crate) fn area_outline(board: &Board, area: &ZoneArea, label: &str) -> Result<Vec<Point>, ToolError> {
+    let outline: Vec<Point> = match area {
+        ZoneArea::Board => {
+            let o = board.outline.ok_or_else(|| {
+                bad(format!(
+                    "{label}: the board has no outline to pour over; give it one (pcb_outline_plan) or give an area"
+                ))
+            })?;
+            vec![o.min, Point::new(o.max.x, o.min.y), o.max, Point::new(o.min.x, o.max.y)]
+        }
+        ZoneArea::Rect(r) => vec![r.min, Point::new(r.max.x, r.min.y), r.max, Point::new(r.min.x, r.max.y)],
+        ZoneArea::Polygon(p) => p.clone(),
+    };
+    if outline.len() < 3 {
+        return Err(bad(format!("{label}: an area needs at least three corners")));
+    }
+    let size = polygon_area_mm2(&outline);
+    if size < 1.0 {
+        return Err(bad(format!(
+            "{label}: the area is {size:.2} mm²; a pour needs at least 1 mm²"
+        )));
+    }
+    if let (Some(o), Some(b)) = (board.outline, Rect::from_points(outline.iter().copied())) {
+        if !o.overlaps(b) {
+            return Err(bad(format!("{label}: the area is outside the board")));
+        }
+    }
+    Ok(outline)
 }
 
 /// Plans copper pours.
@@ -173,30 +216,8 @@ pub fn plan_zones(
                 layers.push(l.clone());
             }
         }
-        let outline: Vec<Point> = match &req.area {
-            ZoneArea::Board => {
-                let o = board.outline.ok_or_else(|| {
-                    bad(format!("{label}: the board has no outline to pour over; give it one (pcb_outline_plan) or give an area"))
-                })?;
-                vec![o.min, Point::new(o.max.x, o.min.y), o.max, Point::new(o.min.x, o.max.y)]
-            }
-            ZoneArea::Rect(r) => vec![r.min, Point::new(r.max.x, r.min.y), r.max, Point::new(r.min.x, r.max.y)],
-            ZoneArea::Polygon(p) => p.clone(),
-        };
-        if outline.len() < 3 {
-            return Err(bad(format!("{label}: an area needs at least three corners")));
-        }
+        let outline = area_outline(board, &req.area, &label)?;
         let area = polygon_area_mm2(&outline);
-        if area < 1.0 {
-            return Err(bad(format!(
-                "{label}: the area is {area:.2} mm²; a pour needs at least 1 mm²"
-            )));
-        }
-        if let (Some(o), Some(b)) = (board.outline, Rect::from_points(outline.iter().copied())) {
-            if !o.overlaps(b) {
-                return Err(bad(format!("{label}: the area is outside the board")));
-            }
-        }
         // Zones this net already has on these layers.
         let same: Vec<&crate::board::BoardZone> = board
             .zones
@@ -449,7 +470,7 @@ pub fn piece_contains(piece: &[Point], p: Point) -> bool {
 
 /// Does the piece reach a pad's copper: the pad's centre inside its outline, or a corner of the
 /// outline within `PAD_REACH_NM` of the pad (a pad in a notch at the edge of the pour)?
-pub fn piece_reaches_pad(piece: &[Point], pad: Rect) -> bool {
+pub(crate) fn piece_reaches_pad(piece: &[Point], pad: Rect) -> bool {
     let centre = Point::new(Nm((pad.min.x.0 + pad.max.x.0) / 2), Nm((pad.min.y.0 + pad.max.y.0) / 2));
     if contains(piece, centre) {
         return true;

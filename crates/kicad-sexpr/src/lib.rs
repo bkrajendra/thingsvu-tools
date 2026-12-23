@@ -9,6 +9,7 @@ pub mod emit;
 pub mod fab;
 pub mod fp;
 pub mod hierarchy;
+pub mod layers;
 pub mod library;
 pub mod node;
 pub mod pcb;

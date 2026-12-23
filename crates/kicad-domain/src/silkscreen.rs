@@ -20,6 +20,8 @@ use crate::result::{ErrorCode, ToolError};
 pub const BOARD_TEXT_LAYERS: [&str; 6] = ["F.SilkS", "B.SilkS", "F.Cu", "B.Cu", "F.Fab", "B.Fab"];
 /// The space kept between moved text and pads, other text, and the board edge when none is given.
 pub const DEFAULT_GAP_MM: f64 = 0.2;
+/// Why a text stays that fits nowhere, with what can be done.
+const NO_PLACE: &str = "no free place around the part; try turn: true and min_height_mm (0.8 is what most fabs print), or hide it with hide_unplaced: true";
 const TOLERANCE_NM: i64 = 2_000;
 const MAX_TEXT_LEN: usize = 120;
 
@@ -222,6 +224,12 @@ pub struct TidyOptions {
     pub allow_locked: bool,
     /// Also move values that are on the silkscreen (references always are).
     pub values: bool,
+    /// Try the text turned by a quarter too (Phase 26, P6).
+    pub turn: bool,
+    /// Where nothing fits, make the text smaller, down to this height.
+    pub min_height: Option<Nm>,
+    /// Hide the text that has a problem and fits nowhere.
+    pub hide_unplaced: bool,
 }
 
 impl Default for TidyOptions {
@@ -232,6 +240,9 @@ impl Default for TidyOptions {
             gap: Nm((DEFAULT_GAP_MM * 1e6) as i64),
             allow_locked: false,
             values: true,
+            turn: false,
+            min_height: None,
+            hide_unplaced: false,
         }
     }
 }
@@ -247,6 +258,10 @@ pub struct TidyMove {
     pub was: String,
     /// `above`, `below`, `left`, `right`, a corner, or the reason it stays.
     pub place: String,
+    /// Its height, when it was made smaller.
+    pub height: Option<Nm>,
+    /// It was turned by a quarter.
+    pub turned: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -254,44 +269,154 @@ pub struct TidyReport {
     pub findings_before: Vec<SilkFinding>,
     pub moved: Vec<TidyMove>,
     pub unplaced: Vec<TidyMove>,
+    /// Text that fits nowhere and is hidden, as asked.
+    pub hidden: Vec<TidyMove>,
     /// The findings with the moved text in its new places.
     pub findings_after: Vec<SilkFinding>,
 }
 
-/// Places around a footprint's box for text of size `w` x `h`, as ink centres, nearest rings first.
-fn candidates(around: Rect, w: Nm, h: Nm, gap: Nm) -> Vec<(String, Point)> {
-    let cx = Nm((around.min.x.0 + around.max.x.0) / 2);
-    let cy = Nm((around.min.y.0 + around.max.y.0) / 2);
+/// A place for a text: its ink box, how it is reached from the text as it is, and how good it is
+/// (smaller is better).
+#[derive(Debug, Clone)]
+struct Place {
+    label: String,
+    ink: Rect,
+    /// The character height, stroke, and turn there.
+    height: Nm,
+    thickness: Nm,
+    angle_deg: f64,
+    cost: f64,
+}
+
+/// Steps along a part's side between the places tried.
+const SLIDE_NM: i64 = 300_000;
+const MAX_SLIDES: i64 = 40;
+
+/// Places around a footprint's box for the centre of a text of size `w` x `h`: above, below, and
+/// beside it, middle first and then along each side to past its corners, in rings outwards. The
+/// second value is how far out the ring is.
+fn candidates(around: Rect, w: Nm, h: Nm, gap: Nm, rings: i64) -> Vec<(String, i64, Point)> {
+    let cx = (around.min.x.0 + around.max.x.0) / 2;
+    let cy = (around.min.y.0 + around.max.y.0) / 2;
+    let (half_w, half_h) = (w.0 / 2, h.0 / 2);
+    // From the middle of a side to where the text is just past the corner.
+    let slides = |half_side: i64, half_text: i64| {
+        let end = half_side + gap.0 + half_text;
+        let step = SLIDE_NM.max(end / MAX_SLIDES);
+        let flush = (half_side - half_text).max(0);
+        let mut at: Vec<i64> = (0..=end / step).map(|i| i * step).chain([flush, end]).collect();
+        at.sort_unstable();
+        at.dedup();
+        at.into_iter()
+            .flat_map(|d| if d == 0 { vec![0] } else { vec![-d, d] })
+            .collect::<Vec<_>>()
+    };
+    let (across, down) = (
+        slides(around.width().0 / 2, half_w),
+        slides(around.height().0 / 2, half_h),
+    );
     let mut out = Vec::new();
-    for ring in 0..3 {
-        let extra = Nm(ring * (h.0 + gap.0));
-        let above = around.min.y - gap - extra - Nm(h.0 / 2);
-        let below = around.max.y + gap + extra + Nm(h.0 / 2);
-        let left = around.min.x - gap - extra - Nm(w.0 / 2);
-        let right = around.max.x + gap + extra + Nm(w.0 / 2);
-        let label = |s: &str| {
-            if ring == 0 {
-                s.to_owned()
-            } else {
-                format!("{s} (further out)")
+    for ring in 0..rings {
+        let extra = ring * (w.0.min(h.0) + gap.0);
+        let name = |side: &str, off: i64, half: i64, less: &str, more: &str| {
+            let mut s = side.to_owned();
+            if off != 0 {
+                let word = if off < 0 { less } else { more };
+                if off.abs() > half {
+                    s = format!("{side} {word} corner");
+                } else {
+                    s = format!("{side}, {word}");
+                }
             }
+            if ring > 0 {
+                s.push_str(" (further out)");
+            }
+            s
         };
-        out.push((label("above"), Point::new(cx, above)));
-        out.push((label("below"), Point::new(cx, below)));
-        out.push((label("left"), Point::new(left, cy)));
-        out.push((label("right"), Point::new(right, cy)));
-        // Along the top and bottom edges, flush with a corner.
-        let (xl, xr) = (around.min.x + Nm(w.0 / 2), around.max.x - Nm(w.0 / 2));
-        out.push((label("above, left"), Point::new(xl, above)));
-        out.push((label("above, right"), Point::new(xr, above)));
-        out.push((label("below, left"), Point::new(xl, below)));
-        out.push((label("below, right"), Point::new(xr, below)));
-        // Past the corners.
-        out.push((label("above left corner"), Point::new(left, above)));
-        out.push((label("above right corner"), Point::new(right, above)));
-        out.push((label("below left corner"), Point::new(left, below)));
-        out.push((label("below right corner"), Point::new(right, below)));
+        let above = around.min.y.0 - gap.0 - extra - half_h;
+        let below = around.max.y.0 + gap.0 + extra + half_h;
+        let left = around.min.x.0 - gap.0 - extra - half_w;
+        let right = around.max.x.0 + gap.0 + extra + half_w;
+        for &d in &across {
+            for (side, y) in [("above", above), ("below", below)] {
+                let label = name(side, d, around.width().0 / 2, "left", "right");
+                out.push((label, extra, Point::new(Nm(cx + d), Nm(y))));
+            }
+        }
+        for &d in &down {
+            for (side, x) in [("left", left), ("right", right)] {
+                let label = name(side, d, around.height().0 / 2, "up", "down");
+                out.push((label, extra, Point::new(Nm(x), Nm(cy + d))));
+            }
+        }
     }
+    out
+}
+
+/// Every place to try for a text around `around`, best first.
+fn places(t: &SilkText, around: Rect, options: &TidyOptions) -> Vec<Place> {
+    let (w, h) = (t.ink.width().0 as f64, t.ink.height().0 as f64);
+    let now = centre(t.ink);
+    let height = t.detail.height;
+    // The size it has, then smaller ones down to the least asked for.
+    let mut heights = vec![height];
+    if let Some(least) = options.min_height.filter(|m| *m < height) {
+        let middle = Nm((height.0 + least.0) / 2 / 10_000 * 10_000);
+        if middle > least && middle < height {
+            heights.push(middle);
+        }
+        heights.push(least);
+    }
+    let drawn = normalize_deg(t.detail.angle_deg) % 180.0;
+    let mut turns = vec![false];
+    if options.turn && (drawn < 0.5 || (drawn - 90.0).abs() < 0.5 || drawn > 179.5) {
+        turns.push(true);
+    }
+    let mut out = Vec::new();
+    for (smaller, to_height) in heights.iter().enumerate() {
+        let scale = to_height.0 as f64 / height.0.max(1) as f64;
+        let thickness = if smaller == 0 {
+            t.detail.thickness
+        } else {
+            let scaled = (t.detail.thickness.0 as f64 * scale).round() as i64;
+            Nm(scaled.max(MIN_SILK_STROKE_NM.min(t.detail.thickness.0)))
+        };
+        // A stroke kept thicker than its share makes the ink that much larger.
+        let extra = (thickness.0 as f64 - t.detail.thickness.0 as f64 * scale).max(0.0);
+        let (sw, sh) = (w * scale + extra, h * scale + extra);
+        for &turned in &turns {
+            let (pw, ph) = if turned { (sh, sw) } else { (sw, sh) };
+            let (pw, ph) = (Nm(pw.round() as i64), Nm(ph.round() as i64));
+            let angle_deg = match (turned, (drawn - 90.0).abs() < 0.5) {
+                (false, _) => t.detail.angle_deg,
+                (true, true) => 0.0,
+                (true, false) => 90.0,
+            };
+            for (label, away, c) in candidates(around, pw, ph, options.gap, 3) {
+                let min = Point::new(c.x - Nm(pw.0 / 2), c.y - Nm(ph.0 / 2));
+                out.push(Place {
+                    label: match (turned, smaller > 0) {
+                        (true, _) => format!("{label}, turned"),
+                        _ => label,
+                    },
+                    ink: Rect {
+                        min,
+                        max: Point::new(min.x + pw, min.y + ph),
+                    },
+                    height: *to_height,
+                    thickness,
+                    angle_deg,
+                    // The size counts most, then staying close to the part, then the turn, then
+                    // staying near where it is.
+                    cost: distance(c, now)
+                        + 2.0 * away as f64
+                        + if turned { 1.0e6 } else { 0.0 }
+                        + smaller as f64 * 50.0e6,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.cost.total_cmp(&b.cost));
     out
 }
 
@@ -314,6 +439,12 @@ pub fn plan_tidy(
 ) -> Result<(BoardEditPlan, TidyReport), ToolError> {
     if !(0..=5_000_000).contains(&options.gap.0) {
         return Err(bad("gap_mm is 0 to 5"));
+    }
+    if options
+        .min_height
+        .is_some_and(|h| !(300_000..=5_000_000).contains(&h.0))
+    {
+        return Err(bad("min_height_mm is 0.3 to 5"));
     }
     for r in &options.references {
         if !board.footprints.iter().any(|f| &f.reference == r) {
@@ -343,9 +474,25 @@ pub fn plan_tidy(
     let order: Vec<usize> = (0..texts.len())
         .filter(|&i| wanted(&texts[i]) && (options.all || before[i].any()))
         .collect();
-    for i in order {
-        let t = texts[i].clone();
-        let owner = t.owner.clone().expect("owned");
+    // The text that can move, each with the places that are clear of everything that does not.
+    struct Job {
+        index: usize,
+        was: String,
+        free: Vec<Place>,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    let as_it_is = |i: usize, was: &str, place: &str| TidyMove {
+        owner: texts[i].owner.clone().unwrap_or_default(),
+        field: texts[i].field.clone(),
+        to: None,
+        was: was.to_owned(),
+        place: place.to_owned(),
+        height: None,
+        turned: false,
+    };
+    for &i in &order {
+        let t = &texts[i];
+        let owner = t.owner.as_deref().unwrap_or_default();
         let Some(f) = board.footprints.iter().find(|f| f.reference == owner) else {
             continue;
         };
@@ -354,87 +501,211 @@ pub fn plan_tidy(
         } else {
             "no problem (all: true)".to_owned()
         };
-        let stay = |place: String| TidyMove {
-            owner: owner.clone(),
-            field: t.field.clone(),
-            to: None,
-            was: was.clone(),
-            place,
+        let stays = if f.locked && !options.allow_locked {
+            Some("its footprint is locked; pass allow_locked: true")
+        } else if t.detail.locked {
+            Some("the text is locked")
+        } else if f.courtyard.or_else(|| f.extent()).is_none() {
+            Some("the footprint has no courtyard or pads to place around")
+        } else {
+            None
         };
-        if f.locked && !options.allow_locked {
-            report
-                .unplaced
-                .push(stay("its footprint is locked; pass allow_locked: true".to_owned()));
+        if let Some(why) = stays {
+            report.unplaced.push(as_it_is(i, &was, why));
             continue;
         }
-        if t.detail.locked {
-            report.unplaced.push(stay("the text is locked".to_owned()));
-            continue;
-        }
-        let Some(around) = f.courtyard.or_else(|| f.extent()) else {
-            report.unplaced.push(stay(
-                "the footprint has no courtyard or pads to place around".to_owned(),
-            ));
+        jobs.push(Job {
+            index: i,
+            was,
+            free: Vec::new(),
+        });
+    }
+    let moving: BTreeSet<usize> = jobs.iter().map(|j| j.index).collect();
+    for job in &mut jobs {
+        let t = &texts[job.index];
+        let owner = t.owner.as_deref().unwrap_or_default();
+        let Some(around) = board
+            .footprints
+            .iter()
+            .find(|f| f.reference == owner)
+            .and_then(|f| f.courtyard.or_else(|| f.extent()))
+        else {
             continue;
         };
-        let (w, h) = (t.ink.width(), t.ink.height());
-        let offset = t.detail.at - centre(t.ink);
-        let copper = copper_of(&t.layer);
-        let pads = pads_on(board, copper);
-        let parts = parts_on(board, !front(&t.layer));
-        let fits = |ink: Rect, texts: &[SilkText]| {
-            outline.is_none_or(|o| inside(o, ink))
-                && !pads.iter().any(|(_, c)| c.inflate(gap).overlaps(ink))
-                && !parts.iter().any(|(_, c)| c.overlaps(ink))
-                && !texts
+        let mut all = places(t, around, options);
+        let Some(reach) = all.iter().map(|p| p.ink).reduce(|a, b| a.union(b)) else {
+            continue;
+        };
+        let reach = reach.inflate(gap);
+        let mut blocked: Vec<Rect> = pads_on(board, copper_of(&t.layer))
+            .into_iter()
+            .map(|(_, c)| c.inflate(gap))
+            .chain(parts_on(board, !front(&t.layer)).into_iter().map(|(_, c)| c))
+            .collect();
+        blocked.extend(
+            texts
+                .iter()
+                .enumerate()
+                .filter(|(k, o)| !moving.contains(k) && o.layer == t.layer)
+                .map(|(_, o)| o.ink.inflate(gap)),
+        );
+        blocked.retain(|b| b.overlaps(reach));
+        // Past a neighbour, the text would read as the neighbour's.
+        let neighbours: Vec<Rect> = parts_on(board, !front(&t.layer))
+            .into_iter()
+            .filter(|(name, c)| name != owner && c.overlaps(reach))
+            .map(|(_, c)| c)
+            .collect();
+        let beyond = |ink: Rect| {
+            let c = centre(ink);
+            let near = Point::new(
+                Nm(c.x.0.clamp(around.min.x.0, around.max.x.0)),
+                Nm(c.y.0.clamp(around.min.y.0, around.max.y.0)),
+            );
+            (1..=16).any(|i| {
+                let on = |a: Nm, b: Nm| Nm(a.0 + (b.0 - a.0) * i / 16);
+                let q = Point::new(on(near.x, c.x), on(near.y, c.y));
+                neighbours.iter().any(|n| n.contains(q))
+            })
+        };
+        all.retain(|p| {
+            outline.is_none_or(|o| inside(o, p.ink)) && !blocked.iter().any(|b| b.overlaps(p.ink)) && !beyond(p.ink)
+        });
+        job.free = all;
+    }
+    // The text with the fewest places goes first; one that is left without takes the place of
+    // another that has somewhere else to go. A text that stays where it is stands in the way of the
+    // others, so the round is run again with it there.
+    jobs.sort_by_key(|j| (j.free.len(), j.index));
+    let mut fixed: BTreeSet<usize> = BTreeSet::new();
+    let chosen: BTreeMap<usize, Place> = loop {
+        let mut chosen: BTreeMap<usize, Place> = BTreeMap::new();
+        let clash =
+            |a: usize, x: Rect, b: usize, y: Rect| texts[a].layer == texts[b].layer && x.inflate(gap).overlaps(y);
+        let clear = |me: usize, p: &Place, chosen: &BTreeMap<usize, Place>, but: Option<usize>| {
+            !fixed.iter().any(|&k| clash(me, p.ink, k, texts[k].ink))
+                && !chosen
                     .iter()
-                    .any(|o| o.id != t.id && o.layer == t.layer && o.ink.inflate(gap).overlaps(ink))
+                    .any(|(&k, o)| Some(k) != but && clash(me, p.ink, k, o.ink))
         };
-        let now = centre(t.ink);
-        let mut best: Option<(f64, String, Point)> = None;
-        for (place, c) in candidates(around, w, h, gap) {
-            let ink_at = Rect {
-                min: Point::new(c.x - Nm(w.0 / 2), c.y - Nm(h.0 / 2)),
-                max: Point::new(c.x - Nm(w.0 / 2) + w, c.y - Nm(h.0 / 2) + h),
-            };
-            if fits(ink_at, &texts) {
-                let d = distance(c, now);
-                if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
-                    best = Some((d, place, c));
+        let mut stuck = None;
+        for job in jobs.iter().filter(|j| !fixed.contains(&j.index)) {
+            let me = job.index;
+            if let Some(p) = job.free.iter().find(|p| clear(me, p, &chosen, None)) {
+                chosen.insert(me, p.clone());
+                continue;
+            }
+            let swap = job.free.iter().find_map(|p| {
+                let mut in_the_way = chosen.iter().filter(|(&k, o)| clash(me, p.ink, k, o.ink));
+                let (&other, _) = in_the_way.next()?;
+                if in_the_way.next().is_some() || !clear(me, p, &chosen, Some(other)) {
+                    return None;
+                }
+                let theirs = jobs.iter().find(|j| j.index == other)?;
+                let to = theirs
+                    .free
+                    .iter()
+                    .find(|q| !clash(other, q.ink, me, p.ink) && clear(other, q, &chosen, Some(other)))?;
+                Some((p.clone(), other, to.clone()))
+            });
+            match swap {
+                Some((mine, other, theirs)) => {
+                    chosen.insert(other, theirs);
+                    chosen.insert(me, mine);
+                }
+                None if options.hide_unplaced && before[me].any() => {}
+                None => {
+                    stuck = Some(me);
+                    break;
                 }
             }
         }
-        let Some((_, place, c)) = best else {
-            report.unplaced.push(stay(
-                "no free place around the part; make the text smaller or move it to F.Fab with pcb_footprint_edit_plan"
-                    .to_owned(),
-            ));
+        match stuck {
+            Some(i) => {
+                fixed.insert(i);
+            }
+            None => break chosen,
+        }
+    };
+    jobs.sort_by_key(|j| order.iter().position(|&i| i == j.index));
+    for job in &jobs {
+        let i = job.index;
+        let t = texts[i].clone();
+        let owner = t.owner.clone().unwrap_or_default();
+        let Some(f) = board.footprints.iter().find(|f| f.reference == owner) else {
             continue;
         };
-        let anchor = c + offset;
         let from = TextValues::of(&t.detail);
-        let to = TextValues {
-            at: anchor,
-            ..from.clone()
+        let to = match chosen.get(&i) {
+            Some(p) => {
+                let scale = p.height.0 as f64 / t.detail.height.0.max(1) as f64;
+                let offset = t.detail.at - centre(t.ink);
+                let (x, y) = (offset.x.0 as f64 * scale, offset.y.0 as f64 * scale);
+                let turned = p.angle_deg != t.detail.angle_deg;
+                // A quarter turn counter-clockwise on screen (y grows down), or back.
+                let (x, y) = match (turned, p.angle_deg == 0.0) {
+                    (false, _) => (x, y),
+                    (true, false) => (y, -x),
+                    (true, true) => (-y, x),
+                };
+                let anchor = centre(p.ink) + Point::new(Nm(x.round() as i64), Nm(y.round() as i64));
+                let to = TextValues {
+                    at: anchor,
+                    height: p.height,
+                    thickness: p.thickness,
+                    angle_deg: normalize_deg(p.angle_deg),
+                    ..from.clone()
+                };
+                texts[i].ink = p.ink;
+                texts[i].detail.at = anchor;
+                texts[i].detail.height = p.height;
+                texts[i].detail.angle_deg = p.angle_deg;
+                report.moved.push(TidyMove {
+                    owner: owner.clone(),
+                    field: t.field.clone(),
+                    to: Some(anchor),
+                    was: job.was.clone(),
+                    place: p.label.clone(),
+                    height: (p.height != t.detail.height).then_some(p.height),
+                    turned,
+                });
+                to
+            }
+            None => {
+                let stay = |place: &str| TidyMove {
+                    owner: owner.clone(),
+                    field: t.field.clone(),
+                    to: None,
+                    was: job.was.clone(),
+                    place: place.to_owned(),
+                    height: None,
+                    turned: false,
+                };
+                if !before[i].any() {
+                    // all: true, and it is fine where it is.
+                    continue;
+                }
+                if !options.hide_unplaced {
+                    report.unplaced.push(stay(NO_PLACE));
+                    continue;
+                }
+                texts[i].detail.visible = false;
+                report.hidden.push(stay("hidden: no free place around the part"));
+                TextValues {
+                    visible: false,
+                    ..from.clone()
+                }
+            }
         };
-        let shift = anchor - t.detail.at;
-        texts[i].ink = t.ink.translate(shift);
-        texts[i].detail.at = anchor;
         ops.push(BoardOp::EditText {
-            reference: owner.clone(),
+            reference: owner,
             id: f.id.clone(),
             field: if t.field == "Reference" { "Reference" } else { "Value" },
             from,
             to,
         });
-        report.moved.push(TidyMove {
-            owner: owner.clone(),
-            field: t.field.clone(),
-            to: Some(anchor),
-            was,
-            place,
-        });
     }
+    texts.retain(|t| t.detail.visible);
     report.findings_after = findings(board, &texts).into_iter().filter(|f| f.any()).collect();
     if ops.is_empty() {
         let message = if report.findings_before.is_empty() {
@@ -912,6 +1183,105 @@ mod tests {
         s.board.outline = Some(r(8.0, 9.0, 12.0, 11.0));
         let e = plan_tidy(&s.board, &s.detail, &s.ink, &TidyOptions::default()).unwrap_err();
         assert!(e.message.contains("no free place"), "{}", e.message);
+    }
+
+    /// R1 with its reference on its pads in a slot between two tall neighbours, `gap` mm of free
+    /// board above it and none below.
+    fn slot(free: f64) -> Setup {
+        let wall = |r: &str, x: f64| {
+            let mut f = part(r, x, 10.0);
+            f.pads.clear();
+            f.courtyard = Some(super::Rect::from_points([p(x - 1.0, 0.0), p(x + 1.0, 20.0)]).unwrap());
+            f
+        };
+        let mut s = setup(vec![
+            (part("R1", 10.0, 10.0), p(10.0, 10.0)),
+            (wall("U1", 7.4), p(2.0, 2.0)),
+            (wall("U2", 12.6), p(25.0, 2.0)),
+        ]);
+        s.board.outline = Some(r(0.0, 9.25 - free, 30.0, 10.9));
+        // Only R1's text is on the board.
+        s.detail.footprints[1].texts.clear();
+        s.detail.footprints[2].texts.clear();
+        s
+    }
+
+    #[test]
+    fn a_text_is_turned_or_made_smaller_only_when_asked() {
+        // 1.2 mm above the part, less two gaps: 0.8 mm for ink 1.15 mm tall.
+        let s = slot(1.2);
+        let tidy = |s: &Setup, o: TidyOptions| plan_tidy(&s.board, &s.detail, &s.ink, &o);
+        let e = tidy(&s, TidyOptions::default()).unwrap_err();
+        assert!(e.message.contains("min_height_mm"), "{}", e.message);
+        let small = TidyOptions {
+            min_height: Some(n(0.6)),
+            ..TidyOptions::default()
+        };
+        let (plan, report) = tidy(&s, small).unwrap();
+        assert_eq!(report.moved[0].height, Some(n(0.6)));
+        assert!(report.findings_after.is_empty(), "{:?}", report.findings_after);
+        let BoardOp::EditText { to, .. } = &plan.operations[0] else {
+            panic!()
+        };
+        assert_eq!((to.height, to.thickness), (n(0.6), Nm(MIN_SILK_STROKE_NM)));
+
+        // Room for a wide text turned on its side, not for one that lies flat.
+        let mut s = slot(3.0);
+        let wide = Rect {
+            min: p(10.0 - 1.3, 10.0 - 0.575),
+            max: p(10.0 + 1.3, 10.0 + 0.575),
+        };
+        s.ink.insert("t-R1".into(), wide);
+        // The anchor sits 0.1 mm right of the ink's centre.
+        s.detail.footprints[0].texts[0].at = p(10.1, 10.0);
+        for f in &mut s.board.footprints[1..] {
+            let c = f.courtyard.unwrap();
+            f.courtyard = Some(c.inflate(n(0.35)));
+        }
+        assert!(tidy(&s, TidyOptions::default()).is_err());
+        let turn = TidyOptions {
+            turn: true,
+            ..TidyOptions::default()
+        };
+        let (plan, report) = tidy(&s, turn).unwrap();
+        assert!(report.moved[0].turned && report.moved[0].height.is_none());
+        let BoardOp::EditText { to, .. } = &plan.operations[0] else {
+            panic!()
+        };
+        assert_eq!(to.angle_deg, 90.0);
+        // Turned counter-clockwise, right of the centre becomes above it.
+        assert_eq!(to.at.x, n(10.0));
+        assert_eq!(to.at.y, n(9.25 - 0.2 - 1.3 - 0.1));
+    }
+
+    #[test]
+    fn a_text_that_fits_nowhere_can_be_hidden() {
+        let s = slot(0.5);
+        let hide = TidyOptions {
+            hide_unplaced: true,
+            ..TidyOptions::default()
+        };
+        let (plan, report) = plan_tidy(&s.board, &s.detail, &s.ink, &hide).unwrap();
+        assert_eq!(
+            (report.hidden.len(), report.unplaced.len(), report.moved.len()),
+            (1, 0, 0)
+        );
+        assert!(report.findings_after.is_empty());
+        assert!(matches!(&plan.operations[0], BoardOp::EditText { to, .. } if !to.visible));
+    }
+
+    #[test]
+    fn a_text_gives_way_to_one_that_has_nowhere_else() {
+        // R1 and R2 side by side with one free strip each side of the pair: R2's text already took
+        // the only place R1 could have.
+        let mut s = setup(vec![
+            (part("R1", 10.0, 10.0), p(10.0, 10.0)),
+            (part("R2", 13.2, 10.0), p(13.2, 10.0)),
+        ]);
+        s.board.outline = Some(r(8.3, 7.5, 19.0, 10.9));
+        let (_, report) = plan_tidy(&s.board, &s.detail, &s.ink, &TidyOptions::default()).unwrap();
+        assert_eq!(report.moved.len(), 2, "{report:?}");
+        assert!(report.findings_after.is_empty(), "{:?}", report.findings_after);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use crate::geometry::{Nm, Point, Rect};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PadDetail {
     pub number: String,
     /// `smd`, `thru_hole`, `np_thru_hole`, or `connect`.
@@ -27,6 +27,10 @@ pub struct PadDetail {
     pub net: String,
     /// How a zone connects to the pad: `inherited`, `none`, `thermal`, `full`, or `pth_thermal`.
     pub zone_connection: String,
+    /// The pad's own thermal relief, when it does not take the pour's.
+    pub thermal_gap: Option<Nm>,
+    /// The turn of its thermal spokes, degrees (45 gives an X, 90 a +), when it is known.
+    pub spoke_angle_deg: Option<f64>,
 }
 
 /// A piece of text: a footprint's reference, value, or other field, or free text.
@@ -44,6 +48,20 @@ pub struct TextDetail {
     pub thickness: Nm,
     pub visible: bool,
     pub locked: bool,
+}
+
+/// A 3D model of a footprint (Phase 26, P4).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ModelDetail {
+    /// Its path as the footprint has it, with variables such as `${KIPRJMOD}`.
+    pub file: String,
+    /// From the footprint's origin, mm: x right, y up, z away from the board.
+    pub offset_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub scale: [f64; 3],
+    pub visible: bool,
+    /// 0 (clear) to 1.
+    pub opacity: f64,
 }
 
 /// A drawn line, rectangle, circle, arc, polygon, or curve.
@@ -78,6 +96,10 @@ pub struct FootprintDetail {
     pub texts: Vec<TextDetail>,
     /// Other drawings of the footprint (silkscreen, fabrication), by layer.
     pub graphics: std::collections::BTreeMap<String, usize>,
+    /// How a zone connects to its pads that do not say it themselves, as `PadDetail` has it.
+    pub zone_connection: String,
+    /// Its 3D models, in order.
+    pub models: Vec<ModelDetail>,
 }
 
 /// Everything the detail reads cover.

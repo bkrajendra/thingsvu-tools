@@ -52,6 +52,7 @@ pub mod schematic;
 pub mod sheet;
 pub mod sheet_edit;
 pub mod silkscreen;
+pub mod spokes;
 pub mod stackup_edit;
 pub mod stamp;
 pub mod stitching;
@@ -59,6 +60,7 @@ pub mod text;
 pub mod tidy;
 pub mod track_edit;
 pub mod validation;
+pub mod zone_edit;
 pub mod zones;
 
 pub use arrange::{plan_arrange, Mirror, PartEdit};

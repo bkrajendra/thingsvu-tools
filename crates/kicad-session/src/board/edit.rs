@@ -57,6 +57,10 @@ pub struct EditReport {
     /// Pads given another hole, size, or zone connection, and texts changed, by reference.
     pub pads_edited: Vec<String>,
     pub texts_edited: Vec<String>,
+    /// Footprints whose 3D models were changed, by reference.
+    pub models_edited: Vec<String>,
+    /// Pours whose settings or outline were changed, by name.
+    pub zones_edited: Vec<String>,
     /// Footprints given their library copy again or another library footprint, by reference.
     pub footprints_updated: Vec<String>,
     /// Board text added and removed (Phase 15.4).
@@ -80,12 +84,29 @@ fn lock_state(locked: bool) -> i32 {
     }
 }
 
+fn connection_style(c: kicad_domain::zones::PadConnection) -> ZoneConnectionStyle {
+    use kicad_domain::zones::PadConnection;
+    match c {
+        PadConnection::Thermal => ZoneConnectionStyle::ZcsThermal,
+        PadConnection::Solid => ZoneConnectionStyle::ZcsFull,
+        PadConnection::None => ZoneConnectionStyle::ZcsNone,
+        PadConnection::PthThermal => ZoneConnectionStyle::ZcsPthThermal,
+    }
+}
+
+fn island_mode(i: Islands) -> kicad_ipc::proto::kiapi::board::types::IslandRemovalMode {
+    use kicad_ipc::proto::kiapi::board::types::IslandRemovalMode;
+    match i {
+        Islands::Remove => IslandRemovalMode::IrmAlways,
+        Islands::Keep => IslandRemovalMode::IrmNever,
+        Islands::BelowArea(_) => IslandRemovalMode::IrmArea,
+    }
+}
+
 /// A copper zone with every setting given (a zone sent without them has zero clearance).
 fn zone_message(z: &kicad_domain::zones::ZoneSpec) -> Result<Zone, ToolError> {
-    use kicad_domain::zones::PadConnection;
     use kicad_ipc::proto::kiapi::board::types::{
-        zone, CopperZoneSettings, IslandRemovalMode, ThermalSpokeSettings, ZoneConnectionSettings, ZoneConnectionStyle,
-        ZoneFillMode, ZoneType,
+        zone, CopperZoneSettings, ThermalSpokeSettings, ZoneConnectionSettings, ZoneFillMode, ZoneType,
     };
     use kicad_ipc::proto::kiapi::common::types::PolygonWithHoles;
     Ok(Zone {
@@ -127,11 +148,7 @@ fn zone_message(z: &kicad_domain::zones::ZoneSpec) -> Result<Zone, ToolError> {
                 value_nm: z.min_width.0,
             }),
             connection: Some(ZoneConnectionSettings {
-                zone_connection: match z.connection {
-                    PadConnection::Thermal => ZoneConnectionStyle::ZcsThermal,
-                    PadConnection::Solid => ZoneConnectionStyle::ZcsFull,
-                    PadConnection::None => ZoneConnectionStyle::ZcsNone,
-                } as i32,
+                zone_connection: connection_style(z.connection) as i32,
                 thermal_spokes: Some(ThermalSpokeSettings {
                     width: Some(Distance {
                         value_nm: z.spoke_width.0,
@@ -142,11 +159,7 @@ fn zone_message(z: &kicad_domain::zones::ZoneSpec) -> Result<Zone, ToolError> {
                     ..Default::default()
                 }),
             }),
-            island_mode: match z.islands {
-                Islands::Remove => IslandRemovalMode::IrmAlways,
-                Islands::Keep => IslandRemovalMode::IrmNever,
-                Islands::BelowArea(_) => IslandRemovalMode::IrmArea,
-            } as i32,
+            island_mode: island_mode(z.islands) as i32,
             // KiCad keeps the area in internal units squared (nm²).
             min_island_area: match z.islands {
                 Islands::BelowArea(mm2) => (mm2 * 1e12).round() as u64,
@@ -575,6 +588,16 @@ async fn update(
     header: &impl Fn() -> Option<ItemHeader>,
     items: Vec<FootprintInstance>,
 ) -> Result<(), ToolError> {
+    update_items(client, header, &items, "footprints").await
+}
+
+/// Sends `items` back changed; `what` names them in an error.
+async fn update_items<T: prost::Message + Name>(
+    client: &mut Client,
+    header: &impl Fn() -> Option<ItemHeader>,
+    items: &[T],
+    what: &str,
+) -> Result<(), ToolError> {
     if items.is_empty() {
         return Ok(());
     }
@@ -596,7 +619,7 @@ async fn update(
         .collect();
     if !failed.is_empty() || r.updated_items.len() != items.len() {
         return Err(kerr(format!(
-            "KiCad updated {} of {} footprints: {}",
+            "KiCad updated {} of {} {what}: {}",
             r.updated_items.len() - failed.len(),
             items.len(),
             failed.join("; ")
@@ -725,6 +748,7 @@ impl BoardSession {
                 o,
                 BoardOp::AddZone(_)
                     | BoardOp::RemoveZone { .. }
+                    | BoardOp::EditZone(_)
                     | BoardOp::EditPad { .. }
                     | BoardOp::UpdateFootprint { .. }
             ) || matches!(o, BoardOp::AddText { layer, .. } | BoardOp::RemoveText { layer, .. } if layer.ends_with(".Cu"))
@@ -814,6 +838,17 @@ fn edit_pads(
                 .get_or_insert_with(ZoneConnectionSettings::default)
                 .zone_connection = style as i32;
         }
+        if let Some(a) = set.spoke_angle_deg {
+            stack
+                .zone_settings
+                .get_or_insert_with(|| ZoneConnectionSettings {
+                    zone_connection: ZoneConnectionStyle::ZcsInherited as i32,
+                    ..Default::default()
+                })
+                .thermal_spokes
+                .get_or_insert_with(Default::default)
+                .angle = Some(Angle { value_degrees: a });
+        }
         *item = Any::from_msg(&pad).map_err(|e| kerr(e.to_string()))?;
     }
     if found != count {
@@ -821,6 +856,97 @@ fn edit_pads(
             ErrorCode::StalePlan,
             format!("{reference} has {found} pad(s) numbered {number}, the plan found {count}; make a new plan"),
         ));
+    }
+    Ok(())
+}
+
+/// Changes in `zone` what differs between `from` and `to`, and drops its fill.
+fn change_zone(
+    zone: &mut Zone,
+    from: &kicad_domain::zones::ZoneSpec,
+    to: &kicad_domain::zones::ZoneSpec,
+) -> Result<(), ToolError> {
+    use kicad_ipc::proto::kiapi::board::types::zone;
+    let new = zone_message(to)?;
+    zone.filled = false;
+    zone.filled_polygons.clear();
+    if from.name != to.name {
+        zone.name = new.name;
+    }
+    if from.priority != to.priority {
+        zone.priority = new.priority;
+    }
+    if from.layers != to.layers {
+        zone.layers = new.layers;
+    }
+    if from.outline != to.outline {
+        zone.outline = new.outline;
+    }
+    let (Some(zone::Settings::CopperSettings(now)), Some(zone::Settings::CopperSettings(want))) =
+        (zone.settings.as_mut(), new.settings)
+    else {
+        return Err(kerr("KiCad sent a pour without its copper settings"));
+    };
+    if from.clearance != to.clearance {
+        now.clearance = want.clearance;
+    }
+    if from.min_width != to.min_width {
+        now.min_thickness = want.min_thickness;
+    }
+    if from.islands != to.islands {
+        now.island_mode = want.island_mode;
+        if matches!(to.islands, Islands::BelowArea(_)) {
+            now.min_island_area = want.min_island_area;
+        }
+    }
+    let wanted = want.connection.unwrap_or_default();
+    let connection = now.connection.get_or_insert_with(Default::default);
+    if from.connection != to.connection {
+        connection.zone_connection = wanted.zone_connection;
+    }
+    let spokes = connection.thermal_spokes.get_or_insert_with(Default::default);
+    let wanted = wanted.thermal_spokes.unwrap_or_default();
+    if from.thermal_gap != to.thermal_gap {
+        spokes.gap = wanted.gap;
+    }
+    if from.spoke_width != to.spoke_width {
+        spokes.width = wanted.width;
+    }
+    Ok(())
+}
+
+/// Puts `models` in place of the footprint's 3D models; its other items stay.
+fn set_models(
+    f: &mut FootprintInstance,
+    reference: &str,
+    models: &[kicad_domain::board_detail::ModelDetail],
+) -> Result<(), ToolError> {
+    use kicad_ipc::proto::kiapi::board::types::Footprint3DModel;
+    use kicad_ipc::proto::kiapi::common::types::Vector3D;
+    let def = f
+        .definition
+        .as_mut()
+        .ok_or_else(|| kerr(format!("KiCad sent {reference} without its definition")))?;
+    def.items.retain(|a| a.type_url != Footprint3DModel::type_url());
+    // The fields are named nm, but KiCad has the offset in mm, the turn in degrees, and the scale
+    // as a factor (the Phase 26 probe).
+    let vector = |v: [f64; 3]| {
+        Some(Vector3D {
+            x_nm: v[0],
+            y_nm: v[1],
+            z_nm: v[2],
+        })
+    };
+    for m in models {
+        let item = Footprint3DModel {
+            filename: m.file.clone(),
+            scale: vector(m.scale),
+            rotation: vector(m.rotation_deg),
+            offset: vector(m.offset_mm),
+            visible: m.visible,
+            opacity: m.opacity,
+        };
+        def.items.push(Any::from_msg(&item).map_err(|e| kerr(e.to_string()))?);
     }
     Ok(())
 }
@@ -1386,11 +1512,43 @@ async fn apply_steps(
         update(client, header, items).await?;
     }
 
+    // Pours changed in place (Phase 26): the zone as KiCad has it, with only what differs changed.
+    // Its old fill is not sent back; it is filled again after the commit.
+    let zone_edits: Vec<&kicad_domain::zone_edit::ZoneChange> = plan
+        .operations
+        .iter()
+        .filter_map(|o| match o {
+            BoardOp::EditZone(c) => Some(&**c),
+            _ => None,
+        })
+        .collect();
+    if !zone_edits.is_empty() {
+        let current = other_items(client, header).await?;
+        let mut items: Vec<Zone> = Vec::new();
+        for c in zone_edits {
+            let mut zone = current
+                .iter()
+                .find(|(id, a)| id == &c.id && a.type_url == Zone::type_url())
+                .and_then(|(_, a)| a.to_msg::<Zone>().ok())
+                .filter(|z| super::pours::pour(z).is_some_and(|p| p.spec == c.from))
+                .ok_or_else(|| {
+                    ToolError::new(
+                        ErrorCode::StalePlan,
+                        "a pour in the plan is gone or has other settings now; make a new plan",
+                    )
+                })?;
+            change_zone(&mut zone, &c.from, &c.to)?;
+            report.zones_edited.push(c.to.name.clone());
+            items.push(zone);
+        }
+        update_items(client, header, &items, "pours").await?;
+    }
+
     // 4c. Pads and text (Phase 15.2): the footprint is sent as KiCad has it with its pads and fields
     // changed. A pad sent on its own is refused ("not a footprint"); checked live.
     let mut touched: Vec<&String> = Vec::new();
     for o in &plan.operations {
-        if let BoardOp::EditPad { id, .. } | BoardOp::EditText { id, .. } = o {
+        if let BoardOp::EditPad { id, .. } | BoardOp::EditText { id, .. } | BoardOp::EditModels { id, .. } = o {
             if !touched.contains(&id) {
                 touched.push(id);
             }
@@ -1434,6 +1592,12 @@ async fn apply_steps(
                         report
                             .texts_edited
                             .push(format!("{reference} {}", field.to_lowercase()));
+                    }
+                    BoardOp::EditModels {
+                        reference, id: i, to, ..
+                    } if i == id => {
+                        set_models(&mut f, reference, to)?;
+                        report.models_edited.push(reference.clone());
                     }
                     _ => {}
                 }
@@ -1974,6 +2138,26 @@ async fn restore_steps(
             })
         })
         .map(|(_, a)| a.clone())
+        .collect();
+    // Pours changed in place: their settings and outline as they were, to be filled again.
+    let bare = |a: &Any| {
+        (a.type_url == Zone::type_url())
+            .then(|| a.to_msg::<Zone>().ok())
+            .flatten()
+            .map(|z| Zone {
+                filled: false,
+                filled_polygons: vec![],
+                ..z
+            })
+    };
+    let pours = snap.others.iter().filter_map(|(id, was)| {
+        let (_, now) = now_others.iter().find(|(n, _)| n == id)?;
+        let was = bare(was)?;
+        (bare(now)? != was).then_some(was)
+    });
+    let edited: Vec<Any> = edited
+        .into_iter()
+        .chain(pours.filter_map(|z| Any::from_msg(&z).ok()))
         .collect();
     if !edited.is_empty() {
         report.recreated += edited.len();

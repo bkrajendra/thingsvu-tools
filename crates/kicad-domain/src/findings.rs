@@ -449,7 +449,9 @@ pub fn drc_entry(kind: &str, severity: &str) -> Entry {
         | "net_conflict"
         | "footprint_symbol_mismatch"
         | "footprint_filters_mismatch" => (PARTS, "pcb_update_from_schematic_plan", F),
-        "starved_thermal" | "isolated_copper" | "zone_has_empty_net" | "zones_intersect" => (ROUTE, "pcb_zone_plan", C),
+        "starved_thermal" | "isolated_copper" | "zone_has_empty_net" | "zones_intersect" => {
+            (ROUTE, "pcb_zone_edit_plan or pcb_zone_plan", C)
+        }
         "track_width" | "via_diameter" | "annular_width" | "drill_out_of_range" | "hole_size" => {
             (RULES, "pcb_track_edit_plan or pcb_rules_plan", C)
         }

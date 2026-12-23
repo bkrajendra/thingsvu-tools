@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Edits to a footprint as placed on the board (Phase 15.2): a pad's hole, copper size, and zone
-//! connection, and the reference and value text's layer, size, place, turn, and visibility. Planning
+//! connection, the reference and value text's layer, size, place, turn, and visibility, and the 3D
+//! models (Phase 26). Planning
 //! is pure; the backend sends the footprint back with the changes, and [`verify`] compares the
 //! detail read afterwards with what the plan set.
 
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::board::Board;
-use crate::board_detail::{BoardDetail, FootprintDetail, PadDetail, TextDetail};
+use crate::board_detail::{BoardDetail, FootprintDetail, ModelDetail, PadDetail, TextDetail};
 use crate::board_edit::{measure, normalize_deg, BoardEditPlan, BoardOp};
 use crate::geometry::{Nm, Point};
 use crate::result::{ErrorCode, ToolError};
@@ -38,6 +39,8 @@ pub struct PadValues {
     /// Copper width and height before the pad is turned.
     pub size: Option<(Nm, Nm)>,
     pub zone_connection: Option<String>,
+    /// The turn of the pad's thermal spokes, degrees.
+    pub spoke_angle_deg: Option<f64>,
 }
 
 /// A text's layer, size, place, turn, and visibility.
@@ -96,7 +99,35 @@ pub struct PadEdit {
     pub drill: Option<(Nm, Nm)>,
     pub size: Option<(Nm, Nm)>,
     pub zone_connection: Option<String>,
+    /// The turn of the pad's thermal spokes: 45 gives an X, 90 a +.
+    pub spoke_angle_deg: Option<f64>,
 }
+
+/// What to do with one of a footprint's 3D models; values that are none stay (or, for a new model,
+/// are KiCad's defaults).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelEdit {
+    pub action: ModelAction,
+    /// Which of its models, counted from 1.
+    pub index: Option<usize>,
+    pub file: Option<String>,
+    pub offset_mm: Option<[f64; 3]>,
+    pub rotation_deg: Option<[f64; 3]>,
+    pub scale: Option<[f64; 3]>,
+    pub visible: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelAction {
+    /// Change the model (add it when the footprint has none and a file is given).
+    #[default]
+    Set,
+    Add,
+    Remove,
+}
+
+/// The 3D file types KiCad shows.
+pub const MODEL_TYPES: [&str; 9] = ["step", "stp", "stpz", "wrl", "wrz", "igs", "iges", "step.gz", "stp.gz"];
 
 /// What to change on a footprint's `reference` or `value` text.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -119,6 +150,7 @@ pub struct FootprintEditRequest {
     pub reference: String,
     pub pads: Vec<PadEdit>,
     pub texts: Vec<TextEdit>,
+    pub models: Vec<ModelEdit>,
     /// Edit it although it is locked.
     pub allow_locked: bool,
 }
@@ -144,7 +176,14 @@ fn pad_values(p: &PadDetail) -> PadValues {
         drill: p.drill,
         size: p.size,
         zone_connection: Some(p.zone_connection.clone()),
+        spoke_angle_deg: p.spoke_angle_deg,
     }
+}
+
+/// Spokes look the same after a quarter turn.
+fn spokes_eq(a: f64, b: f64) -> bool {
+    let d = (a - b).rem_euclid(90.0);
+    d < ANGLE_TOLERANCE_DEG || 90.0 - d < ANGLE_TOLERANCE_DEG
 }
 
 /// The edit as a list of what it sets, for the error and warning texts.
@@ -159,6 +198,9 @@ fn describe_set(set: &PadValues) -> String {
     if let Some(z) = &set.zone_connection {
         parts.push(format!("zone connection {z}"));
     }
+    if let Some(a) = set.spoke_angle_deg {
+        parts.push(format!("spokes turned {a}°"));
+    }
     parts.join(", ")
 }
 
@@ -171,9 +213,9 @@ fn plan_pad(
     id: &str,
 ) -> Result<Option<BoardOp>, ToolError> {
     let who = format!("{} pad {}", f.reference, edit.number);
-    if edit.drill.is_none() && edit.size.is_none() && edit.zone_connection.is_none() {
+    if edit.drill.is_none() && edit.size.is_none() && edit.zone_connection.is_none() && edit.spoke_angle_deg.is_none() {
         return Err(bad(format!(
-            "{who}: name at least one of drill_mm, width_mm and height_mm, zone_connection"
+            "{who}: name at least one of drill_mm, width_mm and height_mm, zone_connection, spoke_angle_deg"
         )));
     }
     if let Some(z) = &edit.zone_connection {
@@ -193,6 +235,14 @@ fn plan_pad(
             f.reference,
             edit.number,
             numbers.join(", ")
+        )));
+    }
+    if edit
+        .spoke_angle_deg
+        .is_some_and(|a| !a.is_finite() || !(0.0..360.0).contains(&a))
+    {
+        return Err(bad(format!(
+            "{who}: spoke_angle_deg is 0 up to 360 (45 gives an X, 90 a +)"
         )));
     }
     let mut changing = 0;
@@ -239,7 +289,10 @@ fn plan_pad(
         }
         let differs = edit.drill.is_some_and(|d| !pad.drill.is_some_and(|c| pair_eq(c, d)))
             || edit.size.is_some_and(|s| !pad.size.is_some_and(|c| pair_eq(c, s)))
-            || edit.zone_connection.as_ref().is_some_and(|z| z != &pad.zone_connection);
+            || edit.zone_connection.as_ref().is_some_and(|z| z != &pad.zone_connection)
+            || edit
+                .spoke_angle_deg
+                .is_some_and(|a| !pad.spoke_angle_deg.is_some_and(|c| spokes_eq(a, c)));
         if differs {
             changing += 1;
         }
@@ -252,6 +305,7 @@ fn plan_pad(
         drill: edit.drill,
         size: edit.size,
         zone_connection: edit.zone_connection.clone(),
+        spoke_angle_deg: edit.spoke_angle_deg,
     };
     if let Some(s) = edit.size {
         for p in &mut expected.footprints[index].pads {
@@ -386,7 +440,125 @@ fn plan_text(
     }))
 }
 
-/// Plans edits to the pads and text of named footprints. `detail` is the board's full geometry
+/// A footprint's 3D models after `edits`.
+fn plan_models(f: &FootprintDetail, edits: &[ModelEdit]) -> Result<Vec<ModelDetail>, ToolError> {
+    let who = &f.reference;
+    let mut models: Vec<Option<ModelDetail>> = f.models.iter().cloned().map(Some).collect();
+    let mut added = Vec::new();
+    let mut seen = BTreeSet::new();
+    for e in edits {
+        for (name, v, least, most) in [
+            ("offset_mm", e.offset_mm, -1000.0, 1000.0),
+            ("rotation_deg", e.rotation_deg, -360.0, 360.0),
+            ("scale", e.scale, 0.0001, 10_000.0),
+        ] {
+            if v.is_some_and(|v| v.iter().any(|x| !(least..=most).contains(x))) {
+                return Err(bad(format!(
+                    "{who}: a model's {name} is three numbers from {least} to {most}"
+                )));
+            }
+        }
+        if let Some(file) = &e.file {
+            let lower = file.to_ascii_lowercase();
+            if !MODEL_TYPES.iter().any(|t| lower.ends_with(&format!(".{t}"))) || file.chars().any(char::is_control) {
+                return Err(bad(format!(
+                    "{who}: '{file}' is not a 3D model file KiCad shows ({})",
+                    MODEL_TYPES.join(", ")
+                )));
+            }
+        }
+        let apply = |m: &mut ModelDetail| {
+            if let Some(file) = &e.file {
+                m.file = file.clone();
+            }
+            m.offset_mm = e.offset_mm.unwrap_or(m.offset_mm);
+            m.rotation_deg = e.rotation_deg.unwrap_or(m.rotation_deg);
+            m.scale = e.scale.unwrap_or(m.scale);
+            m.visible = e.visible.unwrap_or(m.visible);
+        };
+        let set_nothing = e.file.is_none()
+            && e.offset_mm.is_none()
+            && e.rotation_deg.is_none()
+            && e.scale.is_none()
+            && e.visible.is_none();
+        let add = e.action == ModelAction::Add
+            || (e.action == ModelAction::Set && f.models.is_empty() && e.index.is_none_or(|i| i == 1));
+        if add {
+            if e.file.is_none() {
+                return Err(bad(format!(
+                    "{who}: name the file of the 3D model to add{}",
+                    if f.models.is_empty() { " (it has none)" } else { "" }
+                )));
+            }
+            let mut m = ModelDetail {
+                file: String::new(),
+                offset_mm: [0.0; 3],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+                visible: true,
+                opacity: 1.0,
+            };
+            apply(&mut m);
+            added.push(m);
+            continue;
+        }
+        let index = match e.index {
+            Some(i) => i,
+            None if f.models.len() == 1 => 1,
+            None => {
+                return Err(bad(format!(
+                    "{who} has {} 3D models; give index: {}",
+                    f.models.len(),
+                    f.models
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| format!("{} is {}", i + 1, m.file))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )))
+            }
+        };
+        if index == 0 || index > f.models.len() {
+            return Err(bad(format!(
+                "{who} has {} 3D model(s), not a number {index}",
+                f.models.len()
+            )));
+        }
+        if !seen.insert(index) {
+            return Err(bad(format!(
+                "{who}: 3D model {index} is named twice; give one entry per model"
+            )));
+        }
+        if e.action == ModelAction::Remove {
+            if !set_nothing {
+                return Err(bad(format!("{who}: a model that is removed takes no other values")));
+            }
+            models[index - 1] = None;
+            continue;
+        }
+        if set_nothing {
+            return Err(bad(format!(
+                "{who}: name at least one of file, offset_mm, rotation_deg, scale, visible for its 3D model"
+            )));
+        }
+        apply(models[index - 1].as_mut().expect("named once"));
+    }
+    Ok(models.into_iter().flatten().chain(added).collect())
+}
+
+fn same_models(a: &[ModelDetail], b: &[ModelDetail]) -> bool {
+    let near = |x: &[f64; 3], y: &[f64; 3]| x.iter().zip(y).all(|(p, q)| (p - q).abs() < 1e-4);
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(m, n)| {
+            m.file == n.file
+                && m.visible == n.visible
+                && near(&m.offset_mm, &n.offset_mm)
+                && near(&m.rotation_deg, &n.rotation_deg)
+                && near(&m.scale, &n.scale)
+        })
+}
+
+/// Plans edits to the pads, text, and 3D models of named footprints. `detail` is the board's full geometry
 /// (`BoardSession::read_detail`).
 pub fn plan_footprint_edits(
     board: &Board,
@@ -420,8 +592,8 @@ pub fn plan_footprint_edits(
                 format!("{} is on the board but its geometry could not be read", req.reference),
             ));
         };
-        if req.pads.is_empty() && req.texts.is_empty() {
-            return Err(bad(format!("{}: name pads or texts to change", req.reference)));
+        if req.pads.is_empty() && req.texts.is_empty() && req.models.is_empty() {
+            return Err(bad(format!("{}: name pads, texts, or models to change", req.reference)));
         }
         if placed.locked && !req.allow_locked {
             return Err(bad(format!(
@@ -453,9 +625,25 @@ pub fn plan_footprint_edits(
                 ops.push(op);
             }
         }
+        if !req.models.is_empty() {
+            let to = plan_models(f, &req.models)?;
+            if same_models(&f.models, &to) {
+                warnings.push(format!(
+                    "{}: its 3D models are already so; nothing to change",
+                    req.reference
+                ));
+            } else {
+                ops.push(BoardOp::EditModels {
+                    reference: req.reference.clone(),
+                    id: placed.id.clone(),
+                    from: f.models.clone(),
+                    to,
+                });
+            }
+        }
     }
     if ops.is_empty() {
-        return Err(bad("every pad and text named already has these values"));
+        return Err(bad("every pad, text, and model named already has these values"));
     }
     let measured = measure(board);
     Ok(BoardEditPlan {
@@ -508,6 +696,14 @@ pub fn verify(operations: &[BoardOp], detail: &BoardDetail) -> Vec<String> {
                             problems.push(format!(
                                 "{who} has zone connection {}, the plan set {z}",
                                 pad.zone_connection
+                            ));
+                        }
+                    }
+                    if let Some(a) = set.spoke_angle_deg {
+                        if !pad.spoke_angle_deg.is_some_and(|now| spokes_eq(now, a)) {
+                            problems.push(format!(
+                                "{who} has spokes turned {:?}°, the plan set {a}°",
+                                pad.spoke_angle_deg
                             ));
                         }
                     }
@@ -565,6 +761,14 @@ pub fn verify(operations: &[BoardOp], detail: &BoardDetail) -> Vec<String> {
                     ));
                 }
             }
+            BoardOp::EditModels { reference, to, .. } => match detail.footprint(reference) {
+                None => problems.push(format!("{reference} is no longer on the board")),
+                Some(f) if !same_models(&f.models, to) => problems.push(format!(
+                    "{reference} has other 3D models than the plan set: {:?}",
+                    f.models
+                )),
+                Some(_) => {}
+            },
             _ => {}
         }
     }
@@ -636,6 +840,7 @@ mod tests {
             layers: vec!["F.Cu".into(), "B.Cu".into()],
             net: String::new(),
             zone_connection: "inherited".into(),
+            ..Default::default()
         }
     }
 
@@ -680,7 +885,7 @@ mod tests {
             reference: "J1".into(),
             pads,
             texts,
-            allow_locked: false,
+            ..Default::default()
         }
     }
 
@@ -696,6 +901,7 @@ mod tests {
                     drill: Some((n(1.1), n(1.1))),
                     size: Some((n(2.2), n(2.2))),
                     zone_connection: Some("full".into()),
+                    spoke_angle_deg: Some(45.0),
                 }],
                 vec![],
             )],
@@ -711,6 +917,7 @@ mod tests {
         assert_eq!((*count, id.as_str()), (1, "id-J1"));
         assert_eq!(from.drill, Some((n(1.0), n(1.0))));
         assert_eq!(set.zone_connection.as_deref(), Some("full"));
+        assert_eq!(set.spoke_angle_deg, Some(45.0));
         assert_eq!(plan.expected.footprints[0].pads[0].size, Some((n(2.2), n(2.2))));
         assert_eq!(plan.expected.footprints[0].pads[1].size, Some((n(1.7), n(1.7))));
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
@@ -951,5 +1158,90 @@ mod tests {
         // Within KiCad's rounding.
         done.footprints[0].pads[0].drill = Some((Nm(1_100_900), Nm(1_099_400)));
         assert!(verify(&plan.operations, &done).is_empty());
+    }
+
+    fn model(file: &str) -> ModelDetail {
+        ModelDetail {
+            file: file.into(),
+            offset_mm: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn models_are_changed_added_and_removed() {
+        let mut f = FootprintDetail {
+            reference: "U6".into(),
+            models: vec![model("${KIPRJMOD}/a.step")],
+            ..Default::default()
+        };
+        let turned = ModelEdit {
+            rotation_deg: Some([0.0, 0.0, 90.0]),
+            ..Default::default()
+        };
+        let added = ModelEdit {
+            action: ModelAction::Add,
+            file: Some("${KIPRJMOD}/b.wrl".into()),
+            offset_mm: Some([1.5, 0.0, -0.2]),
+            ..Default::default()
+        };
+        let to = plan_models(&f, &[turned.clone(), added.clone()]).unwrap();
+        assert_eq!(to.len(), 2);
+        assert_eq!(to[0].file, "${KIPRJMOD}/a.step");
+        assert_eq!(to[0].rotation_deg, [0.0, 0.0, 90.0]);
+        assert_eq!((to[1].offset_mm[0], to[1].scale), (1.5, [1.0; 3]));
+        let op = BoardOp::EditModels {
+            reference: "U6".into(),
+            id: "u6".into(),
+            from: f.models.clone(),
+            to: to.clone(),
+        };
+        let read = |f: &FootprintDetail| BoardDetail {
+            footprints: vec![f.clone()],
+            ..Default::default()
+        };
+        assert_eq!(verify(std::slice::from_ref(&op), &read(&f)).len(), 1);
+        f.models = to;
+        assert!(verify(&[op], &read(&f)).is_empty());
+
+        // Two models now: a change has to say which.
+        assert!(plan_models(&f, &[turned]).unwrap_err().message.contains("index"));
+        let remove = |index| ModelEdit {
+            action: ModelAction::Remove,
+            index: Some(index),
+            ..Default::default()
+        };
+        assert_eq!(plan_models(&f, &[remove(1)]).unwrap()[0].file, "${KIPRJMOD}/b.wrl");
+        assert!(plan_models(&f, &[remove(3)]).is_err());
+        assert!(plan_models(&f, &[remove(1), remove(1)]).is_err());
+        // With none, a file is enough to add one, and needed.
+        f.models.clear();
+        let named = ModelEdit {
+            file: Some("${KIPRJMOD}/c.STEP".into()),
+            ..Default::default()
+        };
+        assert_eq!(plan_models(&f, &[named]).unwrap().len(), 1);
+        for wrong in [
+            ModelEdit::default(),
+            ModelEdit {
+                file: Some("c.pdf".into()),
+                ..Default::default()
+            },
+            ModelEdit {
+                scale: Some([1.0, 0.0, 1.0]),
+                ..added
+            },
+        ] {
+            assert!(plan_models(&f, std::slice::from_ref(&wrong)).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn spokes_a_quarter_turn_apart_are_the_same() {
+        assert!(spokes_eq(45.0, 135.0) && spokes_eq(0.0, 90.0) && spokes_eq(359.999, 0.0));
+        assert!(!spokes_eq(45.0, 90.0));
     }
 }

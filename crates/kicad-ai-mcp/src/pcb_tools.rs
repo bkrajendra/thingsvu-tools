@@ -10,7 +10,9 @@ use std::time::Duration;
 use kicad_domain::board::{place_rect, Board};
 use kicad_domain::board_edit::{self, BoardEditPlan, BoardOp, HolePlacement, MoveRequest, OutlineRequest};
 use kicad_domain::placement::{self, NearHint, PinnedPlace, PlaceHints, PlaceOptions};
-use kicad_domain::{footprint_edit, footprint_update, routing, rules, silkscreen, stitching, track_edit, zones};
+use kicad_domain::{
+    footprint_edit, footprint_update, routing, rules, silkscreen, spokes, stitching, track_edit, zone_edit, zones,
+};
 use kicad_domain::{ErrorCode, Origin, Point, Provenance, Rect, ToolError};
 use kicad_session::{BoardSession, Provider};
 use rmcp::handler::server::wrapper::Parameters;
@@ -44,6 +46,20 @@ pub struct PcbOpenArgs {
     /// its project by this session.
     #[serde(default)]
     pub read_only: bool,
+    /// Headless only: make an empty two-layer board at pcb_path (its folder must exist, and no
+    /// board may be there), with a project of the same name when there is none, and open it.
+    #[serde(default)]
+    pub create: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbSaveArgs {
+    #[serde(rename = "session", alias = "session_id")]
+    pub session_id: String,
+    /// Fill every pour again first, so the saved file has fresh copper (default false).
+    #[serde(default)]
+    pub refill_zones: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -426,7 +442,8 @@ pub struct ZoneArg {
     /// Thinnest copper the fill keeps, mm (default 0.25).
     #[serde(default)]
     pub min_width_mm: Option<f64>,
-    /// How pads of the net connect: thermal (default), solid, or none.
+    /// How pads of the net connect: thermal (default), solid, none, or pth_thermal (thermal for
+    /// through-hole pads, solid for the others).
     #[serde(default)]
     pub pad_connection: Option<String>,
     /// Thermal relief gap and spoke width, mm (default 0.5 each).
@@ -469,7 +486,66 @@ pub struct PcbZoneArgs {
 pub struct PadConnectionArg {
     /// The pad as REF.PAD, e.g. U1.2 (every pad with that number).
     pub pad: String,
-    pub connection: String,
+    #[serde(default)]
+    pub connection: Option<String>,
+    /// The turn of the pad's thermal spokes, degrees: 45 gives an X, 90 a +.
+    #[serde(default)]
+    pub spoke_angle_deg: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneEditArg {
+    /// The pour's name or id (pcb_zone_edit_plan without zones lists them), or its net when the net
+    /// has only one pour.
+    pub zone: String,
+    /// A new name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The copper layers it is on from now on.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// A new outline: a rectangle in mm.
+    #[serde(default)]
+    pub rect: Option<RectMm>,
+    /// Or a polygon, three or more corners in mm.
+    #[serde(default)]
+    pub polygon: Option<Vec<XyMm>>,
+    /// Or the whole board.
+    #[serde(default)]
+    pub whole_board: bool,
+    #[serde(default)]
+    pub clearance_mm: Option<f64>,
+    #[serde(default)]
+    pub min_width_mm: Option<f64>,
+    /// thermal, solid, none, or pth_thermal.
+    #[serde(default)]
+    pub pad_connection: Option<String>,
+    #[serde(default)]
+    pub thermal_gap_mm: Option<f64>,
+    #[serde(default)]
+    pub spoke_width_mm: Option<f64>,
+    #[serde(default)]
+    pub priority: Option<u32>,
+    /// remove, keep, or below_area with islands_below_mm2.
+    #[serde(default)]
+    pub islands: Option<String>,
+    #[serde(default)]
+    pub islands_below_mm2: Option<f64>,
+    /// Change it although it is locked.
+    #[serde(default)]
+    pub allow_locked: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PcbZoneEditArgs {
+    #[serde(rename = "session", alias = "session_id")]
+    pub session_id: String,
+    /// The pours to change; only what is given changes. Left out, the pours are listed with their
+    /// settings and nothing is planned.
+    #[serde(default)]
+    pub zones: Vec<ZoneEditArg>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -746,6 +822,43 @@ pub struct PadEditArg {
     /// How a zone connects: inherited, none, thermal, full, or pth_thermal.
     #[serde(default)]
     pub zone_connection: Option<String>,
+    /// The turn of the pad's thermal spokes, degrees: 45 gives an X, 90 a +.
+    #[serde(default)]
+    pub spoke_angle_deg: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelActionArg {
+    #[default]
+    Set,
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEditArg {
+    /// set (default: change a model, or add one to a footprint that has none), add, or remove.
+    #[serde(default)]
+    pub action: ModelActionArg,
+    /// Which of the footprint's models, from 1 (pcb_list_footprints detail: full lists them). Only
+    /// needed when it has more than one.
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// The model file, .step or .wrl, best as ${KIPRJMOD}/... for a file in the project.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// From the footprint's origin, mm: x right, y up (KiCad's 3D axes), z away from the board.
+    #[serde(default)]
+    pub offset_mm: Option<[f64; 3]>,
+    /// Turn around x, y, and z, degrees.
+    #[serde(default)]
+    pub rotation_deg: Option<[f64; 3]>,
+    #[serde(default)]
+    pub scale: Option<[f64; 3]>,
+    #[serde(default)]
+    pub visible: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -789,6 +902,9 @@ pub struct FootprintEditArg {
     pub pads: Vec<PadEditArg>,
     #[serde(default)]
     pub texts: Vec<TextEditArg>,
+    /// Its 3D models: file, offset, rotation, scale, visibility; add or remove one.
+    #[serde(default)]
+    pub models: Vec<ModelEditArg>,
     /// Edit it although it is locked.
     #[serde(default)]
     pub allow_locked: bool,
@@ -890,6 +1006,16 @@ pub struct PcbSilkTidyArgs {
     /// Move text of locked footprints too.
     #[serde(default)]
     pub allow_locked: bool,
+    /// Also try each text turned by a quarter (default false).
+    #[serde(default)]
+    pub turn: bool,
+    /// Where a text fits nowhere at its size, make it smaller, down to this height (default: sizes
+    /// stay). Most fabs print 0.8 mm and more.
+    #[serde(default)]
+    pub min_height_mm: Option<f64>,
+    /// Hide text that has a problem and fits nowhere (default false: it stays and is listed).
+    #[serde(default)]
+    pub hide_unplaced: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -935,6 +1061,9 @@ pub struct PcbConnectivityArgs {
     /// List every net, not only those that fall apart.
     #[serde(default)]
     pub all: bool,
+    /// Also count the thermal spokes of the pads (of these nets, when nets are given).
+    #[serde(default)]
+    pub spokes: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1156,6 +1285,9 @@ pub struct MinimumsArg {
     pub hole_clearance_mm: Option<f64>,
     #[serde(default)]
     pub silk_clearance_mm: Option<f64>,
+    /// Fewest thermal spokes a pad gets from a pour, 0 to 4 (DRC: starved_thermal).
+    #[serde(default)]
+    pub thermal_spokes: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1215,6 +1347,11 @@ pub struct PcbRulesPlanArgs {
     /// Predefined vias to offer in the editor.
     #[serde(default)]
     pub via_sizes: Vec<ViaSizeArg>,
+    /// Copper layer → signal, power, mixed, or jumper, e.g. {"In1.Cu": "power"}: a router keeps
+    /// signals off a power layer. Not in a gui session; the board must have no unsaved changes, and
+    /// applying saves it.
+    #[serde(default)]
+    pub layer_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1575,7 +1712,7 @@ fn fill_courtyards(board: &mut Board, libs: &kicad_session::footprints::Footprin
 impl KicadAiServer {
     #[tool(
         name = "pcb_open",
-        description = "Open a board (.kicad_pcb) in a new board session. headless: a private KiCad 11 \nserver reads it and can update it from the schematic; file: the file itself is read (KiCad 10 or 11: \nreading, DRC, render); gui: the PCB editor the user has open, after they pressed \"KiCad AI: connect\" \nin it. Returns the session id. Board sessions use the pcb_* tools; schematic tools need a schematic \nsession from session_open."
+        description = "Open a board (.kicad_pcb) in a new board session. headless: a private KiCad 11 \nserver reads it and can update it from the schematic; file: the file itself is read (KiCad 10 or 11: \nreading, DRC, render); gui: the PCB editor the user has open, after they pressed \"KiCad AI: connect\" \nin it. create: true (headless) makes an empty board at pcb_path, with a project when there is none, and \nopens it. Returns the session id. Board sessions use the pcb_* tools; schematic tools need a schematic \nsession from session_open."
     )]
     pub async fn pcb_open(&self, Parameters(args): Parameters<PcbOpenArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -1591,6 +1728,17 @@ impl KicadAiServer {
                 &cid,
                 &ToolError::new(ErrorCode::InvalidArgument, "read_only is for the file provider"),
             );
+        }
+        if args.create {
+            if !matches!(args.provider, ProviderArg::Headless) {
+                return envelope::error(
+                    &cid,
+                    &bad_arg("create makes a board with KiCad's own headless server; use provider headless"),
+                );
+            }
+            if let Err(e) = self.refuse_if_read_only() {
+                return envelope::error(&cid, &e);
+            }
         }
         let installs = self.installs().await.to_vec();
         let opened = match args.provider {
@@ -1608,6 +1756,8 @@ impl KicadAiServer {
                     BoardSession::open_file(&installs, &path)
                         .await
                         .map(|b| b.with_read_only(args.read_only))
+                } else if args.create {
+                    BoardSession::create_headless(&self.state.options.session, &installs, &path).await
                 } else {
                     BoardSession::open_headless(&self.state.options.session, &installs, &path).await
                 }
@@ -1625,7 +1775,15 @@ impl KicadAiServer {
                 let status = board.status().await;
                 let prov = board_provenance(&board);
                 self.state.boards.lock().await.insert(board.id().to_owned(), board);
-                envelope::ok(&cid, status, prov, vec![])
+                if !args.create {
+                    return envelope::ok(&cid, status, prov, vec![]);
+                }
+                let mut body = serde_json::to_value(status).unwrap_or_default();
+                body["created"] = serde_json::json!(true);
+                body["next"] = serde_json::json!(
+                    "The empty board is saved. pcb_stackup_plan sets its layers, pcb_update_from_schematic_plan brings in the schematic's parts, and pcb_outline_plan gives it an outline."
+                );
+                envelope::ok(&cid, body, prov, vec![])
             }
             Err(e) => envelope::error(&cid, &e),
         }
@@ -1685,8 +1843,11 @@ impl KicadAiServer {
         }
     }
 
-    #[tool(name = "pcb_save", description = "Save the board of a live session to its file.")]
-    pub async fn pcb_save(&self, Parameters(args): Parameters<PcbSessionArgs>) -> CallToolResult {
+    #[tool(
+        name = "pcb_save",
+        description = "Save the board of a live session to its file. refill_zones: true fills every pour again first, so the \nfile has fresh copper and a DRC on it needs no refill."
+    )]
+    pub async fn pcb_save(&self, Parameters(args): Parameters<PcbSaveArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         if let Err(e) = self.refuse_if_read_only() {
             return envelope::error(&cid, &e);
@@ -1695,6 +1856,11 @@ impl KicadAiServer {
             Ok(b) => b,
             Err(e) => return envelope::error(&cid, &e),
         };
+        if args.refill_zones {
+            if let Err(e) = board.refill_zones().await {
+                return envelope::error(&cid, &e);
+            }
+        }
         match board.save().await {
             Ok(()) => {
                 let mut warnings = Vec::new();
@@ -1707,7 +1873,10 @@ impl KicadAiServer {
                 }
                 envelope::ok(
                     &cid,
-                    serde_json::json!({ "saved": board.document_path().display().to_string() }),
+                    serde_json::json!({
+                        "saved": board.document_path().display().to_string(),
+                        "zones_refilled": args.refill_zones,
+                    }),
                     board_provenance(&board),
                     warnings,
                 )
@@ -2565,7 +2734,7 @@ Apply with pcb_apply_plan; the attributes are read back."
 
     #[tool(
         name = "pcb_footprint_edit_plan",
-        description = "Plan changing a placed footprint's pads and text without touching the library: a pad's hole \n(drill_mm, or a slot with drill_height_mm), copper size (width_mm and height_mm), and zone connection \n(inherited, none, thermal, full, pth_thermal); and the reference or value text's layer (silkscreen, fab, \ncourtyard), height, stroke, place (x_mm and y_mm, or dx_mm and dy_mm from where it is), turn, and visibility. \nA pad is named by number and every pad with that number changes. The plan refuses a hole on a surface-mount \npad, a hole as large as the copper, and unequal sides on a round pad, and warns about a thin annular ring, \nsilkscreen too small to print, and text on the other side from its part. Footprints are not moved (use \npcb_move_plan) and nets are not changed. Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change \n(one undo step in the editor), zones refilled, every pad and text read back, DRC before and after (a worse DRC \nrolls the change back)."
+        description = "Plan changing a placed footprint's pads, text, and 3D models without touching the library: a pad's hole \n(drill_mm, or a slot with drill_height_mm), copper size (width_mm and height_mm), and zone connection \n(inherited, none, thermal, full, pth_thermal) and the turn of its thermal spokes (spoke_angle_deg); its 3D \nmodels (models: file, offset_mm, rotation_deg, scale, visible; action add or remove); and the reference or value text's layer (silkscreen, fab, \ncourtyard), height, stroke, place (x_mm and y_mm, or dx_mm and dy_mm from where it is), turn, and visibility. \nA pad is named by number and every pad with that number changes. The plan refuses a hole on a surface-mount \npad, a hole as large as the copper, and unequal sides on a round pad, and warns about a thin annular ring, \nsilkscreen too small to print, and text on the other side from its part. Footprints are not moved (use \npcb_move_plan) and nets are not changed. Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change \n(one undo step in the editor), zones refilled, every pad and text read back, DRC before and after (a worse DRC \nrolls the change back)."
     )]
     pub async fn pcb_footprint_edit_plan(&self, Parameters(args): Parameters<PcbFootprintEditArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -2582,7 +2751,9 @@ Apply with pcb_apply_plan; the attributes are read back."
                 .iter()
                 .map(footprint_edit_request)
                 .collect::<Result<Vec<_>, ToolError>>()?;
-            let plan = footprint_edit::plan_footprint_edits(&data, &detail, &requests)?;
+            let mut plan = footprint_edit::plan_footprint_edits(&data, &detail, &requests)?;
+            plan.warnings
+                .extend(model_file_warnings(&plan, board.document_path().parent()));
             Ok::<_, ToolError>((plan, fingerprint(&data)))
         }
         .await;
@@ -2727,7 +2898,7 @@ Apply with pcb_apply_plan; the attributes are read back."
 
     #[tool(
         name = "pcb_silk_tidy_plan",
-        description = "Plan tidying the silkscreen: finds every visible silkscreen text that is off the board, on pads, over \nanother part's courtyard, or touching other text (measured as KiCad draws it, not estimated), and moves the \nfootprint references (and values on silkscreen) with a problem to the nearest free place around their part \n(above, below, beside, at a corner), keeping gap_mm (default 0.2) to pads, text, and the edge. all: true places \nevery reference again; references limits it to some parts. Text that cannot be placed stays and is listed with \nwhat to do instead. The plan shows the findings before and after. Text size, layer, and turn are not changed \n(pcb_footprint_edit_plan does that). Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change (one \nundo step in the editor), every text read back, DRC before and after (silk_overlap and silk_over_copper are \nits silkscreen warnings)."
+        description = "Plan tidying the silkscreen: finds every visible silkscreen text that is off the board, on pads, over \nanother part's courtyard, or touching other text (measured as KiCad draws it, not estimated), and moves the \nfootprint references (and values on silkscreen) with a problem to the nearest free place around their part \n(above, below, beside, at a corner), keeping gap_mm (default 0.2) to pads, text, and the edge. all: true places \nevery reference again; references limits it to some parts. turn: true also tries the text turned by a \nquarter, and min_height_mm lets it shrink down to that height where it fits nowhere. Text that cannot be placed \nstays and is listed as unplaced, or is hidden with hide_unplaced: true. The plan shows the findings before and \nafter. The layer is not changed, nor the size and turn unless asked (pcb_footprint_edit_plan does that). Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change (one \nundo step in the editor), every text read back, DRC before and after (silk_overlap and silk_over_copper are \nits silkscreen warnings)."
     )]
     pub async fn pcb_silk_tidy_plan(&self, Parameters(args): Parameters<PcbSilkTidyArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -2748,6 +2919,9 @@ Apply with pcb_apply_plan; the attributes are read back."
                 gap: nm_arg("gap_mm", args.gap_mm.unwrap_or(silkscreen::DEFAULT_GAP_MM))?,
                 allow_locked: args.allow_locked,
                 values: args.values.unwrap_or(true),
+                turn: args.turn,
+                min_height: args.min_height_mm.map(|h| nm_arg("min_height_mm", h)).transpose()?,
+                hide_unplaced: args.hide_unplaced,
             };
             let (plan, report) = silkscreen::plan_tidy(&data, &detail, &ink, &options)?;
             Ok::<_, ToolError>((plan, fingerprint(&data), report))
@@ -2759,7 +2933,10 @@ Apply with pcb_apply_plan; the attributes are read back."
                     "findings_before": report.findings_before,
                     "moved": report.moved.iter().map(|m| serde_json::json!({
                         "reference": m.owner, "field": m.field.to_lowercase(), "was": m.was, "place": m.place,
-                        "to": m.to.map(pt),
+                        "to": m.to.map(pt), "height": m.height.map(|h| mm(h.0)), "turned": m.turned,
+                    })).collect::<Vec<_>>(),
+                    "hidden": report.hidden.iter().map(|m| serde_json::json!({
+                        "reference": m.owner, "field": m.field.to_lowercase(), "was": m.was,
                     })).collect::<Vec<_>>(),
                     "unplaced": report.unplaced.iter().map(|m| serde_json::json!({
                         "reference": m.owner, "field": m.field.to_lowercase(), "was": m.was, "why": m.place,
@@ -2877,6 +3054,8 @@ Apply with pcb_apply_plan; the attributes are read back."
                             serde_json::json!({ "kind": c.kind.keyword(), "min": v(c.min), "opt": v(c.opt), "max": v(c.max) })
                         }).collect::<Vec<_>>(),
                     })).collect::<Vec<_>>(),
+                    "fewest_thermal_spokes": state.min_spokes,
+                    "layer_types": state.layer_types,
                     "severities": state.severities,
                     "track_sizes_mm": state.track_sizes.iter().map(|w| mm(w.0)).collect::<Vec<_>>(),
                     "via_sizes_mm": state.via_sizes.iter().map(|(d, h)| serde_json::json!({ "diameter": mm(d.0), "drill": mm(h.0) })).collect::<Vec<_>>(),
@@ -2898,7 +3077,7 @@ Apply with pcb_apply_plan; the attributes are read back."
 
     #[tool(
         name = "pcb_rules_plan",
-        description = "Plan changes to the design rules. Custom DRC rules (custom_rules: a name, a KiCad condition such as A.NetClass == 'Power', an optional layer, constraints such as track_width, length, skew, diff_pair_gap, via_count with min/opt/max in mm; remove_custom_rules), DRC severities (severities: check name to error, warning, or ignore), and the editor's predefined sizes (track_sizes_mm, via_sizes) are written over the API live and into .kicad_dru and .kicad_pro in a file session; KiCad checks every condition. Also: net_classes (create or change values: clearance_mm, track_width_mm, \\nvia_diameter_mm, via_drill_mm, diff_pair_width_mm, diff_pair_gap_mm, priority), remove_net_classes, \\nassign (a net or a wildcard pattern to a class), unassign, minimums (clearance, track width, via size \\nand ring, hole sizes, copper to edge), and mask_paste (solder mask and paste margins). The plan lists \\neach change with the value it replaces, and warns when a class is below a board minimum (DRC would flag \\nevery track made with it). Apply with pcb_apply_plan: in a live session the rules change in the open \\nboard (pcb_save writes them to the project); with no editor, a file session edits only these keys of \\nthe .kicad_pro file after kicad-cli has accepted a copy, and keeps a .thingsvu-bak copy. Rules are \\nread back; DRC before and after is reported, not judged. Mask and paste margins need a live session."
+        description = "Plan changes to the design rules. Custom DRC rules (custom_rules: a name, a KiCad condition such as A.NetClass == 'Power', an optional layer, constraints such as track_width, length, skew, diff_pair_gap, via_count with min/opt/max in mm; remove_custom_rules), DRC severities (severities: check name to error, warning, or ignore), and the editor's predefined sizes (track_sizes_mm, via_sizes) are written over the API live and into .kicad_dru and .kicad_pro in a file session; KiCad checks every condition. Also: net_classes (create or change values: clearance_mm, track_width_mm, \\nvia_diameter_mm, via_drill_mm, diff_pair_width_mm, diff_pair_gap_mm, priority), remove_net_classes, \\nassign (a net or a wildcard pattern to a class), unassign, minimums (clearance, track width, via size \\nand ring, hole sizes, copper to edge, thermal_spokes per pad), layer_types (a copper layer as signal, power, \\nmixed, or jumper; written into the board file, so not in a gui session, and applying saves the board), and mask_paste (solder mask and paste margins). The plan lists \\neach change with the value it replaces, and warns when a class is below a board minimum (DRC would flag \\nevery track made with it). Apply with pcb_apply_plan: in a live session the rules change in the open \\nboard (pcb_save writes them to the project); with no editor, a file session edits only these keys of \\nthe .kicad_pro file after kicad-cli has accepted a copy, and keeps a .thingsvu-bak copy. Rules are \\nread back; DRC before and after is reported, not judged. Mask and paste margins need a live session."
     )]
     pub async fn pcb_rules_plan(&self, Parameters(args): Parameters<PcbRulesPlanArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -2914,6 +3093,12 @@ Apply with pcb_apply_plan; the attributes are read back."
                 return Err(ToolError::new(
                     ErrorCode::FeatureUnavailable,
                     "solder mask and paste margins are stored in the board file; open the board with a live KiCad 11 session to change them",
+                ));
+            }
+            if board.provider() == Provider::Gui && !request.layer_types.is_empty() {
+                return Err(ToolError::new(
+                    ErrorCode::FeatureUnavailable,
+                    "KiCad's API has no layer type, so it is written into the board file and the board reloaded, which would drop the editor's unsaved work; set it in the editor (Board Setup > Board Editor Layers), or close the editor and use a headless session",
                 ));
             }
             let plan = rules::plan_rules(&current, &data.nets, &request)?;
@@ -3237,7 +3422,7 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_zone_plan",
-        description = "Plan copper pours: for each zone a net (ground first), its copper layers (default \\nall), and the whole board or a rect or polygon in mm; clearance (default the net class's), minimum width \\n(0.25), pad connection thermal (default), solid, or none, thermal gap and spoke width (0.5), priority, \\nname. A net that already has a zone on those layers is refused unless replace is true; a locked zone is \\nnever deleted. The plan lists each zone, its area, the pads of the net inside it, and warnings (a pour \\nthat reaches no pad, overlapping pours of two nets with the same priority). Needs a live KiCad 11 \\nsession. Apply with pcb_apply_plan: the zones are created in one commit, then every zone is refilled \\n(a second undo step in the editor), read back, and checked with DRC before and after. \\nislands: remove (default), keep, or below_area with islands_below_mm2 says what a refill does with copper \\nthat connects to nothing; every apply that refills reports each pour's pieces and islands per layer. \\npad_connections [{pad: U1.2, connection: none|thermal|full|pth_thermal|inherited}] overrides how pours \\nmeet single pads (also without zones). Stitching vias between the layers: pcb_stitch_plan."
+        description = "Plan copper pours: for each zone a net (ground first), its copper layers (default \\nall), and the whole board or a rect or polygon in mm; clearance (default the net class's), minimum width \\n(0.25), pad connection thermal (default), solid, none, or pth_thermal, thermal gap and spoke width (0.5), priority, \\nname. A net that already has a zone on those layers is refused unless replace is true; a locked zone is \\nnever deleted. The plan lists each zone, its area, the pads of the net inside it, and warnings (a pour \\nthat reaches no pad, overlapping pours of two nets with the same priority). Needs a live KiCad 11 \\nsession. Apply with pcb_apply_plan: the zones are created in one commit, then every zone is refilled \\n(a second undo step in the editor), read back, and checked with DRC before and after. \\nislands: remove (default), keep, or below_area with islands_below_mm2 says what a refill does with copper \\nthat connects to nothing; every apply that refills reports each pour's pieces and islands per layer, and \\nthe thermal spokes each pad got. pcb_zone_edit_plan changes a pour that is there. \\npad_connections [{pad: U1.2, connection: none|thermal|full|pth_thermal|inherited}] overrides how pours \\nmeet single pads (also without zones), and spoke_angle_deg turns a pad's thermal spokes (KiCad keeps the \\nangle on the pad, not on the pour). Stitching vias between the layers: pcb_stitch_plan."
     )]
     pub async fn pcb_zone_plan(&self, Parameters(args): Parameters<PcbZoneArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3270,7 +3455,8 @@ layer count. The stackup is read back and compared."
                         .ok_or_else(|| bad_arg(format!("pad '{}' is REF.PAD, like U1.2", c.pad)))?;
                     let edit = footprint_edit::PadEdit {
                         number: number.to_owned(),
-                        zone_connection: Some(c.connection.clone()),
+                        zone_connection: c.connection.clone(),
+                        spoke_angle_deg: c.spoke_angle_deg,
                         ..Default::default()
                     };
                     match by_ref.iter_mut().find(|r| r.reference == reference) {
@@ -3379,8 +3565,57 @@ layer count. The stackup is read back and compared."
     }
 
     #[tool(
+        name = "pcb_zone_edit_plan",
+        description = "Plan changing copper pours that are on the board, keeping each pour's identity and every setting not \nnamed: clearance, minimum width, pad connection (thermal, solid, none, pth_thermal), thermal gap, spoke width, \npriority, islands, name, layers, and the outline (rect, polygon, or whole_board). Name a pour by its name, id, \nor net (when the net has one pour). Without zones it lists the pours with their settings and plans nothing. The \nplan shows each pour before and after, and warns about pads a new outline leaves out, a clearance below the net \nclass's, and overlaps at one priority; spokes thinner than the minimum width are refused, as the fill drops \nthem. Needs a live KiCad 11 session. Apply with pcb_apply_plan: one change, every zone refilled, every pour \nread back setting by setting, the thermal spokes each pad got, DRC before and after (a worse DRC rolls the \nchange back). New pours: pcb_zone_plan. Single pads and the turn of their spokes: pad_connections there."
+    )]
+    pub async fn pcb_zone_edit_plan(&self, Parameters(args): Parameters<PcbZoneEditArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let result = async {
+            refuse_unless_live(&board)?;
+            let pours = board.pours().await?;
+            if args.zones.is_empty() {
+                return Ok((pours, None));
+            }
+            let data = board.read().await?;
+            let rules = board.routing_rules(&data.nets).await?;
+            let requests = args
+                .zones
+                .iter()
+                .map(zone_edit_request)
+                .collect::<Result<Vec<_>, _>>()?;
+            let plan = zone_edit::plan_zone_edits(&data, &rules, &pours, &requests)?;
+            Ok::<_, ToolError>((pours, Some((plan, fingerprint(&data)))))
+        }
+        .await;
+        match result {
+            Ok((_, Some((plan, fp)))) => self.store_edit_plan(&cid, &board, plan, fp).await,
+            Ok((pours, None)) => envelope::ok(
+                &cid,
+                serde_json::json!({
+                    "pours": pours.iter().map(|p| {
+                        let mut v = zone_spec_json(&p.spec);
+                        v["id"] = serde_json::json!(p.id);
+                        v["locked"] = serde_json::json!(p.locked);
+                        v["plain_outline"] = serde_json::json!(p.plain_outline);
+                        v
+                    }).collect::<Vec<_>>(),
+                    "units": "mm",
+                    "note": "Nothing is planned. Give zones with what to change.",
+                }),
+                board_provenance(&board),
+                vec![],
+            ),
+            Err(e) => envelope::error(&cid, &e),
+        }
+    }
+
+    #[tool(
         name = "pcb_connectivity",
-        description = "Show how each net's copper hangs together: its pockets, the groups of pads, tracks, vias, and pour \npieces that touch each other and nothing else of the net. A net in two or more pockets is not connected (a \nconnector's ground pins in a pocket of their own, a pour piece cut off by a track); each pocket lists its pads, \ntrack and via counts, pour pieces, and a place. By default only nets that fall apart are listed (all: true lists \nevery net); nets limits it. Pours are counted in live sessions (their filled copper); a file session counts pads, \ntracks, and vias only. Read only. KiCad's DRC unrouted count is the final word."
+        description = "Show how each net's copper hangs together: its pockets, the groups of pads, tracks, vias, and pour \npieces that touch each other and nothing else of the net. A net in two or more pockets is not connected (a \nconnector's ground pins in a pocket of their own, a pour piece cut off by a track); each pocket lists its pads, \ntrack and via counts, pour pieces, and a place. By default only nets that fall apart are listed (all: true lists \nevery net); nets limits it. Pours are counted in live sessions (their filled copper); a file session counts pads, \ntracks, and vias only. spokes: true (live sessions) also counts the thermal spokes each pad has to its pours, \nas DRC does for starved_thermal, against the board's minimum. Read only. KiCad's DRC unrouted count is the final word."
     )]
     pub async fn pcb_connectivity(&self, Parameters(args): Parameters<PcbConnectivityArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3404,7 +3639,28 @@ layer count. The stackup is read back and compared."
             let split: Vec<_> = all.iter().filter(|n| n.split()).collect();
             let listed: Vec<&kicad_domain::pockets::NetPockets> =
                 if args.all { all.iter().collect() } else { split.clone() };
+            let spokes = if args.spokes {
+                refuse_unless_live(&board)?;
+                let (mut pads, report) = thermal_spokes(&board).await?;
+                if !args.nets.is_empty() {
+                    let on_nets: std::collections::BTreeSet<String> = data
+                        .footprints
+                        .iter()
+                        .flat_map(|f| {
+                            f.pads
+                                .iter()
+                                .filter(|p| args.nets.contains(&p.net))
+                                .map(move |p| format!("{}.{}", f.reference, p.number))
+                        })
+                        .collect();
+                    pads.retain(|p| on_nets.contains(&p.pad));
+                }
+                Some(serde_json::json!({ "summary": report, "pads": pads }))
+            } else {
+                None
+            };
             Ok::<_, ToolError>(serde_json::json!({
+                "thermal_spokes": spokes,
                 "nets_checked": all.len(),
                 "nets_split": split.len(),
                 "split_nets": split.iter().map(|n| serde_json::json!({ "net": n.net, "pockets": n.pockets.len() })).collect::<Vec<_>>(),
@@ -4845,6 +5101,17 @@ impl KicadAiServer {
             Provider::Gui => "changed in the open editor; pcb_save writes the project (the editor can undo the board, not the project rules)".to_owned(),
             _ => "not saved yet; pcb_save writes the rules to the project, closing with discard_unsaved drops them".to_owned(),
         };
+        let undo = if plan
+            .changes
+            .iter()
+            .any(|c| matches!(c.op, rules::RuleOp::LayerTypeSet { .. }))
+        {
+            format!(
+                "the layer types are saved in the board file (plan the earlier types to go back); other rules: {undo}"
+            )
+        } else {
+            undo
+        };
         let body = serde_json::json!({
             "applied": true,
             "verified": verified,
@@ -5033,6 +5300,7 @@ fn rules_request(a: &PcbRulesPlanArgs) -> Result<rules::RulesRequest, ToolError>
                 request.minimums.insert(field, v);
             }
         }
+        request.min_spokes = m.thermal_spokes;
     }
     if let Some(m) = &a.mask_paste {
         for (field, name, v) in [
@@ -5086,6 +5354,7 @@ fn rules_request(a: &PcbRulesPlanArgs) -> Result<rules::RulesRequest, ToolError>
     for w in &a.track_sizes_mm {
         request.track_sizes.push(nm_arg("track_sizes_mm", *w)?);
     }
+    request.layer_types = a.layer_types.clone();
     for v in &a.via_sizes {
         request
             .via_sizes
@@ -5146,10 +5415,12 @@ fn footprint_detail_json(d: &kicad_domain::board_detail::FootprintDetail) -> ser
             "size": p.size.map(|(w, h)| serde_json::json!({ "x": mm(w.0), "y": mm(h.0) })),
             "drill": p.drill.map(|(w, h)| serde_json::json!({ "x": mm(w.0), "y": mm(h.0) })),
             "corner_ratio": p.corner_ratio, "layers": p.layers, "net": p.net, "zone_connection": p.zone_connection,
+            "spoke_angle_deg": p.spoke_angle_deg,
         })).collect::<Vec<_>>(),
         "courtyard": d.courtyard.iter().map(shape_detail_json).collect::<Vec<_>>(),
         "texts": d.texts.iter().map(text_detail_json).collect::<Vec<_>>(),
         "other_graphics_by_layer": d.graphics,
+        "models": d.models,
     })
 }
 
@@ -5547,30 +5818,148 @@ fn zone_request(i: usize, z: &ZoneArg, copper: &[String]) -> Result<zones::ZoneR
         min_width: opt(z.min_width_mm, "min_width_mm")?,
         connection: match z.pad_connection.as_deref() {
             None => zones::PadConnection::Thermal,
-            Some(s) => zones::PadConnection::parse(s)
-                .ok_or_else(|| bad_arg(format!("{label}: pad_connection is thermal, solid, or none, not {s}")))?,
+            Some(s) => zones::PadConnection::parse(s).ok_or_else(|| {
+                bad_arg(format!(
+                    "{label}: pad_connection is thermal, solid, none, or pth_thermal, not {s}"
+                ))
+            })?,
         },
         thermal_gap: opt(z.thermal_gap_mm, "thermal_gap_mm")?,
         spoke_width: opt(z.spoke_width_mm, "spoke_width_mm")?,
         priority: z.priority,
         name: z.name.clone(),
         replace: z.replace,
-        islands: match (z.islands.as_deref(), z.islands_below_mm2) {
-            (None | Some("remove"), None) => zones::Islands::Remove,
-            (Some("keep"), None) => zones::Islands::Keep,
-            (None | Some("below_area"), Some(a)) => zones::Islands::BelowArea(a),
-            (Some(other), Some(_)) if other != "below_area" => {
-                return Err(bad_arg(format!(
-                    "{label}: islands_below_mm2 goes with islands: below_area (or no islands), not {other}"
-                )))
-            }
-            (Some(other), _) => {
-                return Err(bad_arg(format!(
-                    "{label}: islands is remove, keep, or below_area, not '{other}'"
-                )))
-            }
-        },
+        islands: islands_arg(&label, z.islands.as_deref(), z.islands_below_mm2)?.unwrap_or_default(),
     })
+}
+
+/// What a refill does with islands; none when neither is given.
+fn islands_arg(label: &str, islands: Option<&str>, below: Option<f64>) -> Result<Option<zones::Islands>, ToolError> {
+    Ok(Some(match (islands, below) {
+        (None, None) => return Ok(None),
+        (Some("remove"), None) => zones::Islands::Remove,
+        (Some("keep"), None) => zones::Islands::Keep,
+        (None | Some("below_area"), Some(a)) => zones::Islands::BelowArea(a),
+        (Some(other), Some(_)) if other != "below_area" => {
+            return Err(bad_arg(format!(
+                "{label}: islands_below_mm2 goes with islands: below_area (or no islands), not {other}"
+            )))
+        }
+        (Some(other), _) => {
+            return Err(bad_arg(format!(
+                "{label}: islands is remove, keep, or below_area, not '{other}'"
+            )))
+        }
+    }))
+}
+
+fn zone_edit_request(z: &ZoneEditArg) -> Result<zone_edit::ZoneEditRequest, ToolError> {
+    let label = &z.zone;
+    let mut areas = Vec::new();
+    if let Some(r) = &z.rect {
+        areas.push(zones::ZoneArea::Rect(
+            Rect::from_points([point_arg(r.min.x_mm, r.min.y_mm)?, point_arg(r.max.x_mm, r.max.y_mm)?])
+                .expect("two corners"),
+        ));
+    }
+    if let Some(p) = &z.polygon {
+        areas.push(zones::ZoneArea::Polygon(
+            p.iter().map(|q| point_arg(q.x_mm, q.y_mm)).collect::<Result<_, _>>()?,
+        ));
+    }
+    if z.whole_board {
+        areas.push(zones::ZoneArea::Board);
+    }
+    if areas.len() > 1 {
+        return Err(bad_arg(format!("{label}: give one of rect, polygon, and whole_board")));
+    }
+    let opt = |v: Option<f64>, what: &str| v.map(|x| nm_arg(what, x)).transpose();
+    Ok(zone_edit::ZoneEditRequest {
+        zone: z.zone.clone(),
+        name: z.name.clone(),
+        layers: z.layers.clone(),
+        area: areas.pop(),
+        clearance: opt(z.clearance_mm, "clearance_mm")?,
+        min_width: opt(z.min_width_mm, "min_width_mm")?,
+        connection: z
+            .pad_connection
+            .as_deref()
+            .map(|s| {
+                zones::PadConnection::parse(s).ok_or_else(|| {
+                    bad_arg(format!(
+                        "{label}: pad_connection is thermal, solid, none, or pth_thermal, not {s}"
+                    ))
+                })
+            })
+            .transpose()?,
+        thermal_gap: opt(z.thermal_gap_mm, "thermal_gap_mm")?,
+        spoke_width: opt(z.spoke_width_mm, "spoke_width_mm")?,
+        priority: z.priority,
+        islands: islands_arg(label, z.islands.as_deref(), z.islands_below_mm2)?,
+        allow_locked: z.allow_locked,
+    })
+}
+
+fn zone_spec_json(z: &zones::ZoneSpec) -> serde_json::Value {
+    let (islands, below) = match z.islands {
+        zones::Islands::Remove => ("remove", None),
+        zones::Islands::Keep => ("keep", None),
+        zones::Islands::BelowArea(a) => ("below_area", Some(a)),
+    };
+    serde_json::json!({
+        "name": z.name, "net": z.net, "layers": z.layers,
+        "outline": z.outline.iter().map(|p| pt(*p)).collect::<Vec<_>>(),
+        "clearance": mm(z.clearance.0), "min_width": mm(z.min_width.0), "pad_connection": z.connection.name(),
+        "thermal_gap": mm(z.thermal_gap.0), "spoke_width": mm(z.spoke_width.0), "priority": z.priority,
+        "islands": islands, "islands_below_mm2": below,
+    })
+}
+
+/// The thermal spokes each pad has to the pours it meets, on the board as it is filled.
+async fn thermal_spokes(board: &BoardSession) -> Result<(Vec<spokes::PadSpokes>, spokes::SpokeReport), ToolError> {
+    let mut data = board.read().await?;
+    board.read_pad_outlines(&mut data).await?;
+    let detail = board.read_detail().await?;
+    let pours = board.pours().await?;
+    let fills = board.zone_fills().await?;
+    let least = board.read_rules().await?.min_spokes.unwrap_or(0) as usize;
+    Ok(spokes::count_spokes(&data, &detail, &pours, &fills, least))
+}
+
+/// What to know about the 3D model files a plan names: one that is not there, or that is found on
+/// this computer only.
+fn model_file_warnings(plan: &BoardEditPlan, project: Option<&Path>) -> Vec<String> {
+    let mut out = Vec::new();
+    for op in &plan.operations {
+        let BoardOp::EditModels {
+            reference, from, to, ..
+        } = op
+        else {
+            continue;
+        };
+        for m in to.iter().filter(|m| !from.iter().any(|f| f.file == m.file)) {
+            let file = match (m.file.strip_prefix("${KIPRJMOD}"), project) {
+                (Some(rest), Some(dir)) => dir.join(rest.trim_start_matches(['/', '\\'])),
+                // Another variable, which KiCad resolves.
+                _ if m.file.starts_with("${") => continue,
+                _ => PathBuf::from(&m.file),
+            };
+            if !file.is_absolute() {
+                out.push(format!(
+                    "{reference}: {} is a relative path; start it with ${{KIPRJMOD}}/ for a file in the project",
+                    m.file
+                ));
+            } else if !file.is_file() {
+                out.push(format!("{reference}: the 3D model {} is not there", file.display()));
+            } else if !m.file.starts_with("${") {
+                out.push(format!(
+                    "{reference}: {} is found on this computer only; copy it into the project and name it from ${{KIPRJMOD}}/",
+                    m.file
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The board with KiCad's exact pad outlines, and what the clearance checks use for pads. A KiCad
@@ -5710,6 +6099,7 @@ fn footprint_edit_request(arg: &FootprintEditArg) -> Result<footprint_edit::Foot
             drill,
             size: size(p.width_mm, p.height_mm, "width_mm and height_mm")?,
             zone_connection: p.zone_connection.clone(),
+            spoke_angle_deg: p.spoke_angle_deg,
         });
     }
     let mut texts = Vec::new();
@@ -5738,6 +6128,23 @@ fn footprint_edit_request(arg: &FootprintEditArg) -> Result<footprint_edit::Foot
         reference: arg.reference.clone(),
         pads,
         texts,
+        models: arg
+            .models
+            .iter()
+            .map(|m| footprint_edit::ModelEdit {
+                action: match m.action {
+                    ModelActionArg::Set => footprint_edit::ModelAction::Set,
+                    ModelActionArg::Add => footprint_edit::ModelAction::Add,
+                    ModelActionArg::Remove => footprint_edit::ModelAction::Remove,
+                },
+                index: m.index,
+                file: m.file.clone(),
+                offset_mm: m.offset_mm,
+                rotation_deg: m.rotation_deg,
+                scale: m.scale,
+                visible: m.visible,
+            })
+            .collect(),
         allow_locked: arg.allow_locked,
     })
 }
@@ -5821,6 +6228,15 @@ fn op_json(op: &BoardOp) -> serde_json::Value {
             "clearance": mm(z.clearance.0), "min_width": mm(z.min_width.0), "pad_connection": z.connection,
             "thermal_gap": mm(z.thermal_gap.0), "spoke_width": mm(z.spoke_width.0), "priority": z.priority,
         }),
+        BoardOp::EditZone(c) => serde_json::json!({
+            "op": "edit_zone", "id": c.id, "zone": c.from.name,
+            "changes": zone_edit::differences(&c.from, &c.to).into_iter()
+                .map(|(what, from, to)| serde_json::json!({ "what": what, "from": from, "to": to })).collect::<Vec<_>>(),
+            "after": zone_spec_json(&c.to),
+        }),
+        BoardOp::EditModels {
+            reference, from, to, ..
+        } => serde_json::json!({ "op": "edit_models", "reference": reference, "from": from, "to": to }),
         BoardOp::RemoveZone { id, name } => serde_json::json!({ "op": "remove_zone", "id": id, "name": name }),
         BoardOp::RemoveVia { id, net, at } => {
             serde_json::json!({ "op": "remove_via", "id": id, "net": net, "at": pt(*at) })
@@ -5845,6 +6261,7 @@ fn op_json(op: &BoardOp) -> serde_json::Value {
                     }),
                     "copper": v.size.map(|(w, h)| serde_json::json!({ "width": mm(w.0), "height": mm(h.0) })),
                     "zone_connection": v.zone_connection,
+                    "spoke_angle_deg": v.spoke_angle_deg,
                 })
             };
             serde_json::json!({
@@ -6022,6 +6439,11 @@ impl KicadAiServer {
                 ));
             }
             let snapshot = board.snapshot().await?;
+            let pours = if plan.kind == "zone_edit" {
+                board.pours().await?
+            } else {
+                Vec::new()
+            };
             // DRC before and after, except for a move the user asked for by name: its plan already
             // shows the overlaps it makes.
             let judged_by_drc = !matches!(plan.kind, "move" | "attributes");
@@ -6039,10 +6461,10 @@ impl KicadAiServer {
             let mut after = board.read().await?;
             let libs = self.footprint_libraries_in(board.document_path().parent()).await;
             fill_courtyards(&mut after, &libs);
-            Ok::<_, ToolError>((before, snapshot, report, after, drc_before, drc_after))
+            Ok::<_, ToolError>((before, snapshot, pours, report, after, drc_before, drc_after))
         }
         .await;
-        let (before, snapshot, report, after, drc_before, drc_after) = match result {
+        let (before, snapshot, pours, report, after, drc_before, drc_after) = match result {
             Ok(r) => r,
             Err(e) => return envelope::error(cid, &e),
         };
@@ -6053,6 +6475,12 @@ impl KicadAiServer {
         problems.extend(board_edit::unplanned_flag_changes(&before, &after, &|f, was| {
             board_edit::planned_flags(&plan.operations, f, was)
         }));
+        if plan.kind == "zone_edit" {
+            match board.pours().await {
+                Ok(now) => problems.extend(zone_edit::verify(&plan.operations, &pours, &now)),
+                Err(e) => problems.push(format!("the pours could not be read back: {}", e.message)),
+            }
+        }
         if plan.kind == "footprint_update" {
             problems.extend(footprint_update::verify(&plan.operations, &before, &after));
         }
@@ -6109,6 +6537,10 @@ impl KicadAiServer {
                 let fill = zones::fill_report(&after, &fills);
                 let islands: usize = fill.iter().map(|f| f.islands.len()).sum();
                 body["fills"] = serde_json::json!({ "islands": islands, "pours": fill });
+            }
+            // The thermal spokes each pad got (Phase 26).
+            if let Ok((_, spokes)) = thermal_spokes(board).await {
+                body["thermal_spokes"] = serde_json::json!(spokes);
             }
         }
         if plan.kind.starts_with("silk") {

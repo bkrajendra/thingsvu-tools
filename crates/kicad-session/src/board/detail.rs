@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The geometry of the board in full (Phase 14.4), from a live KiCad or from the file.
 
-use kicad_domain::board_detail::{BoardDetail, FootprintDetail, PadDetail, ShapeDetail, TextDetail};
+use kicad_domain::board_detail::{BoardDetail, FootprintDetail, ModelDetail, PadDetail, ShapeDetail, TextDetail};
 use kicad_domain::{ErrorCode, Nm, Point, ToolError};
 use kicad_ipc::proto::kiapi::board::types::{
-    BoardGraphicShape, BoardText, BoardTextBox, Field, FootprintInstance, Pad, PadStackShape, ZoneConnectionStyle,
+    BoardGraphicShape, BoardText, BoardTextBox, Field, Footprint3DModel, FootprintInstance, Pad, PadStackShape,
+    ZoneConnectionStyle,
 };
 use kicad_ipc::proto::kiapi::common::commands::{GetItems, GetItemsResponse};
 use kicad_ipc::proto::kiapi::common::types::{
-    graphic_shape::Geometry, poly_line_node, ItemHeader, KiCadObjectType, Text, TextAttributes,
+    graphic_shape::Geometry, poly_line_node, ItemHeader, KiCadObjectType, Text, TextAttributes, Vector3D,
 };
 use prost::Name;
 
@@ -91,8 +92,33 @@ fn shape_detail(s: &BoardGraphicShape) -> ShapeDetail {
     }
 }
 
+/// How a zone connects, as the tools name it; inherited when it is not said.
+fn connection_name(style: Option<ZoneConnectionStyle>) -> &'static str {
+    match style {
+        Some(ZoneConnectionStyle::ZcsNone) => "none",
+        Some(ZoneConnectionStyle::ZcsThermal) => "thermal",
+        Some(ZoneConnectionStyle::ZcsFull) => "full",
+        Some(ZoneConnectionStyle::ZcsPthThermal) => "pth_thermal",
+        _ => "inherited",
+    }
+}
+
+fn model_detail(m: &Footprint3DModel) -> ModelDetail {
+    // KiCad's numbers are mm, degrees, and factors, whatever the field names say.
+    let v = |v: &Option<Vector3D>, default: f64| v.as_ref().map_or([default; 3], |v| [v.x_nm, v.y_nm, v.z_nm]);
+    ModelDetail {
+        file: m.filename.clone(),
+        offset_mm: v(&m.offset, 0.0),
+        rotation_deg: v(&m.rotation, 0.0),
+        scale: v(&m.scale, 1.0),
+        visible: m.visible,
+        opacity: m.opacity,
+    }
+}
+
 fn pad_detail(p: &Pad, copper: &[String]) -> PadDetail {
     let stack = p.pad_stack.clone().unwrap_or_default();
+    let spokes = stack.zone_settings.as_ref().and_then(|z| z.thermal_spokes);
     let first = stack.copper_layers.first();
     let shape = match first.map(|l| l.shape()) {
         Some(PadStackShape::PssCircle) => "circle",
@@ -136,14 +162,9 @@ fn pad_detail(p: &Pad, copper: &[String]) -> PadDetail {
                 .collect()
         },
         net: net_name(&p.net),
-        zone_connection: match stack.zone_settings.as_ref().map(|z| z.zone_connection()) {
-            Some(ZoneConnectionStyle::ZcsNone) => "none",
-            Some(ZoneConnectionStyle::ZcsThermal) => "thermal",
-            Some(ZoneConnectionStyle::ZcsFull) => "full",
-            Some(ZoneConnectionStyle::ZcsPthThermal) => "pth_thermal",
-            _ => "inherited",
-        }
-        .to_owned(),
+        zone_connection: connection_name(stack.zone_settings.as_ref().map(|z| z.zone_connection())).to_owned(),
+        thermal_gap: spokes.and_then(|s| s.gap).map(|g| Nm(g.value_nm)),
+        spoke_angle_deg: spokes.and_then(|s| s.angle).map(|a| a.value_degrees),
     }
 }
 
@@ -192,6 +213,7 @@ impl BoardSession {
                 let f: FootprintInstance = any.to_msg().map_err(|e| bad("footprint", e))?;
                 let mut fp = FootprintDetail {
                     reference: super::field_text(&f.reference_field),
+                    zone_connection: connection_name(f.overrides.as_ref().map(|o| o.zone_connection())).to_owned(),
                     ..Default::default()
                 };
                 for field in [
@@ -216,6 +238,10 @@ impl BoardSession {
                             } else {
                                 *fp.graphics.entry(s.layer).or_default() += 1;
                             }
+                        }
+                    } else if u == Footprint3DModel::type_url() {
+                        if let Ok(m) = item.to_msg::<Footprint3DModel>() {
+                            fp.models.push(model_detail(&m));
                         }
                     } else if u == Field::type_url() {
                         if let Ok(field) = item.to_msg::<Field>() {

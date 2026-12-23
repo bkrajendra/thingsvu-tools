@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use kicad_domain::board::place_point;
-use kicad_domain::board_detail::{BoardDetail, FootprintDetail, PadDetail, ShapeDetail, TextDetail};
+use kicad_domain::board_detail::{BoardDetail, FootprintDetail, ModelDetail, PadDetail, ShapeDetail, TextDetail};
 use kicad_domain::{Nm, Point};
 
 use crate::node::{parse, Node};
@@ -103,6 +103,18 @@ fn text(item: &Node, name: String, text: &str, map: &dyn Fn(Point) -> Point) -> 
     })
 }
 
+/// `(zone_connect n)` of a pad or footprint: inherited when it does not say.
+fn zone_connection(item: &Node) -> String {
+    match item.child_f64("zone_connect") {
+        Some(0.0) => "none",
+        Some(1.0) => "thermal",
+        Some(2.0) => "full",
+        Some(3.0) => "pth_thermal",
+        _ => "inherited",
+    }
+    .to_owned()
+}
+
 pub fn read_detail(source: &str) -> Result<BoardDetail, BoardError> {
     let root = parse(source)?;
     if root.head() != Some("kicad_pcb") {
@@ -130,7 +142,10 @@ pub fn read_detail(source: &str) -> Result<BoardDetail, BoardError> {
             Some("footprint") | Some("module") => {
                 let (origin, rotation) = placement(item);
                 let map = |p: Point| place_point(origin, rotation, p);
-                let mut fp = FootprintDetail::default();
+                let mut fp = FootprintDetail {
+                    zone_connection: zone_connection(item),
+                    ..Default::default()
+                };
                 for child in item.items().iter().filter(|c| c.is_list()) {
                     match child.head() {
                         Some("property") => {
@@ -209,15 +224,24 @@ pub fn read_detail(source: &str) -> Result<BoardDetail, BoardError> {
                                 corner_ratio: child.child_f64("roundrect_rratio"),
                                 layers,
                                 net: net_of(child, &table),
-                                // `(zone_connect n)`: inherited when the pad does not say.
-                                zone_connection: match child.child_f64("zone_connect") {
-                                    Some(0.0) => "none",
-                                    Some(1.0) => "thermal",
-                                    Some(2.0) => "full",
-                                    Some(3.0) => "pth_thermal",
-                                    _ => "inherited",
-                                }
-                                .to_owned(),
+                                zone_connection: zone_connection(child),
+                                thermal_gap: child.child_f64("thermal_gap").map(nm),
+                                spoke_angle_deg: child.child_f64("thermal_bridge_angle"),
+                            });
+                        }
+                        Some("model") => {
+                            let xyz = |key: &str, default: f64| {
+                                let v = child.child(key).and_then(|c| c.child("xyz"));
+                                [0, 1, 2].map(|i| v.and_then(|v| v.arg_f64(i)).unwrap_or(default))
+                            };
+                            fp.models.push(ModelDetail {
+                                file: child.arg_text(0).unwrap_or_default().to_owned(),
+                                offset_mm: xyz("offset", 0.0),
+                                rotation_deg: xyz("rotate", 0.0),
+                                scale: xyz("scale", 1.0),
+                                visible: child.child_text("hide") != Some("yes")
+                                    && !child.items().iter().any(|i| i.text() == Some("hide")),
+                                opacity: child.child_f64("opacity").unwrap_or(1.0),
                             });
                         }
                         Some(head) => {

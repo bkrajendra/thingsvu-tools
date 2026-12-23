@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use kicad_cli_runner::KicadInstall;
 use kicad_domain::{ErrorCode, ToolError};
-use kicad_ipc::proto::kiapi::board::commands::{ImportNetlist, ImportNetlistResponse, NetlistMatchMode};
+use kicad_ipc::proto::kiapi::board::commands::{ImportNetlist, ImportNetlistResponse, NetlistMatchMode, RefillZones};
 use kicad_ipc::proto::kiapi::common::commands::{
     CloseDocument, CreateDocument, DocumentModifiedState, GetDocumentModifiedState, GetDocumentModifiedStateResponse,
     GetOpenDocuments, GetOpenDocumentsResponse, LoadAllLibraries, OpenDocument, OpenDocumentResponse, Ping,
@@ -29,6 +29,7 @@ mod detail;
 mod edit;
 pub mod fills;
 mod pad_outlines;
+mod pours;
 mod reload;
 mod rules;
 pub mod silk;
@@ -474,6 +475,26 @@ impl BoardSession {
             server_pid: pid,
             can,
         }
+    }
+
+    /// Fills every zone of the live board again.
+    pub async fn refill_zones(&self) -> Result<(), ToolError> {
+        let ipc = self.ipc.as_ref().ok_or_else(|| {
+            ToolError::new(
+                ErrorCode::FeatureUnavailable,
+                "filling zones needs a live KiCad 11 session (headless or gui)",
+            )
+        })?;
+        let mut ipc = ipc.lock().await;
+        let document = ipc.document.clone();
+        ipc.client
+            .call_any(&RefillZones {
+                board: Some(document),
+                zones: vec![],
+            })
+            .await
+            .map_err(|e| from_ipc_error(&e, true))
+            .map(|_| ())
     }
 
     /// Saves the live board to its file.

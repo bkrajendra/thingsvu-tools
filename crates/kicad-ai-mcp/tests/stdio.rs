@@ -168,6 +168,7 @@ async fn lists_tools_and_returns_envelopes() {
             "pcb_stitch_plan",
             "pcb_track_edit_plan",
             "pcb_update_from_schematic_plan",
+            "pcb_zone_edit_plan",
             "pcb_zone_plan",
             "readiness_accept",
             "sch_annotate_plan",
@@ -9935,5 +9936,393 @@ async fn live_dense_board_routing() {
     );
     mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 26 (P8): an empty board made in an empty folder, given layers, an outline, and layer
+/// types, and read again from its file.
+#[tokio::test]
+async fn live_board_is_created() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-create-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pcb = dir.join("fresh.kicad_pcb");
+    let mut mcp = Mcp::start().await;
+    let ask = |provider: &str| json!({ "pcb_path": pcb, "provider": provider, "create": true });
+    let wrong = mcp.call("pcb_open", ask("file")).await;
+    assert_eq!(wrong["ok"], false, "{wrong}");
+    let opened = mcp.call("pcb_open", ask("headless")).await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["result"]["created"], true, "{opened}");
+    assert!(pcb.is_file() && pcb.with_extension("kicad_pro").is_file());
+    let id = opened["result"]["session_id"].clone();
+    let again = mcp.call("pcb_open", ask("headless")).await;
+    assert!(
+        again["error"]["message"].as_str().unwrap().contains("already exists"),
+        "{again}"
+    );
+    let steps = [
+        (
+            "pcb_stackup_plan",
+            json!({ "session_id": id, "preset": "four_layer_1_6" }),
+        ),
+        (
+            "pcb_rules_plan",
+            json!({ "session_id": id, "layer_types": { "In1.Cu": "power" }, "minimums": { "thermal_spokes": 1 } }),
+        ),
+        (
+            "pcb_outline_plan",
+            json!({ "session_id": id, "width_mm": 40.0, "height_mm": 30.0, "origin": { "x_mm": 100.0, "y_mm": 100.0 } }),
+        ),
+    ];
+    for (i, (tool, args)) in steps.into_iter().enumerate() {
+        let plan = mcp.call(tool, args).await;
+        assert_eq!(plan["ok"], true, "{tool}: {plan}");
+        let key = format!("pcb-create-{i}-{}", std::process::id());
+        let applied = apply_board(&mut mcp, &id, &plan, &key).await;
+        assert_eq!(applied["result"]["verified"], true, "{tool}: {applied}");
+    }
+    let saved = mcp.call("pcb_save", json!({ "session_id": id })).await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    mcp.call("pcb_close", json!({ "session_id": id })).await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let info = mcp.call("pcb_info", json!({ "session_id": id })).await;
+    assert_eq!(
+        info["result"]["copper_layers"],
+        json!(["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]),
+        "{info}"
+    );
+    assert!(info["result"]["outline"].is_object(), "{info}");
+    let rules = mcp.call("pcb_rules", json!({ "session_id": id })).await;
+    assert_eq!(rules["result"]["layer_types"]["In1.Cu"], "power", "{rules}");
+    assert_eq!(rules["result"]["layer_types"]["In2.Cu"], "signal", "{rules}");
+    assert_eq!(rules["result"]["fewest_thermal_spokes"], 1, "{rules}");
+    mcp.call("pcb_close", json!({ "session_id": id })).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 26 on a dense board with pours and 3D models (THINGSVU_LIVE_BOARD, whose folder is
+/// copied): what the plan calls done for P1 to P7.
+#[tokio::test]
+async fn live_dense_board_pours_models_names_and_layers() {
+    let board = std::env::var_os("THINGSVU_LIVE_BOARD").map(std::path::PathBuf::from);
+    let (Ok("1"), Some(source)) = (std::env::var("KICAD_LIVE").as_deref(), board) else {
+        eprintln!("skipped: set KICAD_LIVE=1 and THINGSVU_LIVE_BOARD");
+        return;
+    };
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy(&e.path(), &target);
+            } else if e.path().extension().is_none_or(|x| x != "lck") {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-p26-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy(source.parent().unwrap(), &dir);
+    let pcb = dir.join(source.file_name().unwrap());
+    // Rules of its own may allow single pads fewer spokes, which the count does not know.
+    let _ = std::fs::remove_file(pcb.with_extension("kicad_dru"));
+    let mut mcp = Mcp::start().await;
+    let mut n = 0;
+    let mut key = || {
+        n += 1;
+        format!("pcb-p26-{n}-{}", std::process::id())
+    };
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    let session = json!({ "session_id": id });
+
+    // P2: a new clearance leaves the pour's other settings, its id, and the other pours.
+    let before = mcp.call("pcb_zone_edit_plan", session.clone()).await;
+    let pours = before["result"]["pours"].as_array().unwrap().clone();
+    println!(
+        "P26 pours: {}",
+        pours
+            .iter()
+            .map(|p| format!("{} {} {}", p["name"], p["net"], p["layers"]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let one = &pours[0];
+    let clearance = one["clearance"].as_f64().unwrap() + 0.05;
+    let plan = mcp
+        .call(
+            "pcb_zone_edit_plan",
+            json!({ "session_id": id, "zones": [{ "zone": one["id"], "clearance_mm": clearance }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(
+        plan["result"]["operations"][0]["changes"].as_array().unwrap().len(),
+        1,
+        "{plan}"
+    );
+    let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    println!(
+        "P26 spokes after the clearance: {}",
+        applied["result"]["thermal_spokes"]
+    );
+    let after = mcp.call("pcb_zone_edit_plan", session.clone()).await;
+    let mut want = pours.clone();
+    want[0]["clearance"] = json!(clearance);
+    for (w, a) in want.iter().zip(after["result"]["pours"].as_array().unwrap()) {
+        for (name, value) in w.as_object().unwrap() {
+            let same = match (value.as_f64(), a[name].as_f64()) {
+                (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+                _ => value == &a[name],
+            };
+            assert!(same, "{name}: {value} became {}", a[name]);
+        }
+    }
+
+    // P1: a save with a refill needs no refill for DRC.
+    let saved = mcp
+        .call("pcb_save", json!({ "session_id": id, "refill_zones": true }))
+        .await;
+    assert_eq!(saved["result"]["zones_refilled"], true, "{saved}");
+    let mut drc = Vec::new();
+    for refill in [false, true] {
+        let r = mcp
+            .call(
+                "pcb_run_drc",
+                json!({ "session_id": id, "refill_zones": refill, "summary_only": true }),
+            )
+            .await;
+        assert_eq!(r["ok"], true, "{r}");
+        println!("P26 DRC refill {refill}: {}", r["result"]["by_severity"]);
+        drc.push((r["result"]["by_type"].clone(), r["result"]["unrouted"].clone()));
+    }
+    assert_eq!(drc[0], drc[1]);
+
+    // P3: with four spokes asked of every pad, the count names the pads DRC calls starved.
+    let least = |n: u32| json!({ "session_id": id, "minimums": { "thermal_spokes": n }, "severities": { "starved_thermal": "error" } });
+    let plan = mcp.call("pcb_rules_plan", least(4)).await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let spokes = mcp
+        .call("pcb_connectivity", json!({ "session_id": id, "spokes": true }))
+        .await;
+    assert_eq!(spokes["ok"], true, "{spokes}");
+    let spokes = &spokes["result"]["thermal_spokes"];
+    println!(
+        "P26 spokes: {} pads, by count {}",
+        spokes["summary"]["counted"], spokes["summary"]["by_count"]
+    );
+    let counted: std::collections::BTreeSet<String> = spokes["summary"]["too_few"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| format!("{} {}", s["pad"].as_str().unwrap(), s["spokes"]))
+        .collect();
+    let r = mcp
+        .call(
+            "pcb_run_drc",
+            json!({ "session_id": id, "refill_zones": false, "types": ["starved_thermal"], "limit": 1000 }),
+        )
+        .await;
+    let starved: std::collections::BTreeSet<String> = r["result"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            // "... actual 2)" and "PTH pad 1 [GND] of J1" / "Pad 3 [GND] of C1 on F.Cu".
+            let text = v["description"].as_str().unwrap();
+            let actual = text.rsplit("actual ").next().unwrap().trim_end_matches(')');
+            let pad = v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["what"].as_str())
+                .find(|d| d.to_lowercase().contains("pad ") && d.contains(" of "))
+                .unwrap_or_else(|| panic!("no pad in {v}"));
+            let number = pad.to_lowercase();
+            let number = number
+                .split("pad ")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_uppercase();
+            let part = pad.split(" of ").nth(1).unwrap().split(' ').next().unwrap();
+            format!("{part}.{number} {actual}")
+        })
+        .collect();
+    println!("P26 starved by DRC {}, by the count {}", starved.len(), counted.len());
+    println!("P26 only DRC: {:?}", starved.difference(&counted).collect::<Vec<_>>());
+    println!(
+        "P26 only the count: {:?}",
+        counted.difference(&starved).collect::<Vec<_>>()
+    );
+    assert!(!starved.is_empty());
+    assert_eq!(starved, counted);
+    let plan = mcp.call("pcb_rules_plan", least(2)).await;
+    apply_board(&mut mcp, &id, &plan, &key()).await;
+
+    // P3: a pad's spokes turned to an X.
+    let list = mcp
+        .call("pcb_list_footprints", json!({ "session_id": id, "detail": "full" }))
+        .await;
+    let four = spokes["pads"].as_array().unwrap().iter().find(|s| {
+        let (part, number) = s["pad"].as_str().unwrap().split_once('.').unwrap();
+        s["spokes"] == 4
+            && footprint(&list, part)["detail"]["pads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["number"] == number && p["spoke_angle_deg"] == 90.0)
+    });
+    if let Some(s) = four {
+        let turned = json!({ "session_id": id, "pad_connections": [{ "pad": s["pad"], "spoke_angle_deg": 45.0 }] });
+        let plan = mcp.call("pcb_zone_plan", turned).await;
+        assert_eq!(plan["ok"], true, "{plan}");
+        let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+        println!(
+            "P26 spokes of {} turned: verified {}, problems {}",
+            s["pad"], applied["result"]["verified"], applied["result"]["problems"]
+        );
+        assert!(
+            !applied["result"]["problems"].to_string().contains("turned"),
+            "{applied}"
+        );
+    } else {
+        println!("P26 no pad with four upright spokes to turn");
+    }
+
+    // P4: a 3D model moved and a second one added are read back and seen in the render.
+    let part = list["result"]["footprints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["side"] != "back"
+                && f["detail"]["models"]
+                    .as_array()
+                    .is_some_and(|m| m.len() == 1 && m[0]["file"].as_str().unwrap().starts_with("${KIPRJMOD}"))
+        })
+        .unwrap();
+    let model = part["detail"]["models"][0].clone();
+    async fn picture(mcp: &mut Mcp, id: &Value) -> String {
+        let r = mcp
+            .call(
+                "pcb_render",
+                json!({ "session_id": id, "width": 1200, "height": 900, "view": "isometric" }),
+            )
+            .await;
+        assert_eq!(r["ok"], true, "{r}");
+        r["result"].to_string()
+    }
+    let first = picture(&mut mcp, &id).await;
+    let edits = json!([
+        { "offset_mm": [0.0, 0.0, 15.0] },
+        { "action": "add", "file": model["file"], "offset_mm": [0.0, 0.0, 30.0] },
+    ]);
+    let plan = mcp
+        .call(
+            "pcb_footprint_edit_plan",
+            json!({ "session_id": id, "footprints": [{ "reference": part["reference"], "models": edits, "allow_locked": true }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let second = picture(&mut mcp, &id).await;
+    println!("P26 render before {}", first.chars().take(400).collect::<String>());
+    println!("P26 render after {}", second.chars().take(400).collect::<String>());
+    let missing = json!({ "session_id": id, "footprints": [{ "reference": part["reference"], "models": [
+        { "action": "add", "file": "${KIPRJMOD}/not-there.step" }], "allow_locked": true }] });
+    let plan = mcp.call("pcb_footprint_edit_plan", missing).await;
+    assert!(plan["warnings"].to_string().contains("is not there"), "{plan}");
+
+    // P6: every reference placed again, with both turns and 0.8 mm as the least height.
+    let tidy = json!({ "session_id": id, "all": true, "turn": true, "min_height_mm": 0.8 });
+    let plan = mcp.call("pcb_silk_tidy_plan", tidy.clone()).await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let r = &plan["result"];
+    let count = |v: &Value| v.as_array().unwrap().len();
+    println!(
+        "P26 tidy: {} moved, {} turned, {} smaller, {} do not fit, findings {} before, {} after",
+        count(&r["moved"]),
+        r["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["turned"] == true)
+            .count(),
+        r["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| !m["height"].is_null())
+            .count(),
+        count(&r["unplaced"]),
+        count(&r["findings_before"]),
+        count(&r["findings_after"])
+    );
+    println!("P26 do not fit: {}", r["unplaced"]);
+    println!("P26 findings after: {}", r["findings_after"]);
+    assert!(count(&r["unplaced"]) <= 8, "{}", r["unplaced"]);
+    let mut hide = tidy;
+    hide["hide_unplaced"] = json!(true);
+    let plan = mcp.call("pcb_silk_tidy_plan", hide).await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let left = applied["result"]["silkscreen_after"]["findings"].as_array().unwrap();
+    println!("P26 silkscreen after: {}", json!(left));
+    let on_pads: Vec<_> = left
+        .iter()
+        .filter(|f| f["field"] != "text" && !f["over_pads"].as_array().unwrap().is_empty())
+        .collect();
+    assert!(on_pads.is_empty(), "{on_pads:?}");
+
+    // P7: refused with unsaved changes; then only the two layer lines change in the file.
+    let types = |kind: &str| json!({ "session_id": id, "layer_types": { "In1.Cu": kind, "In2.Cu": kind } });
+    let rules = mcp.call("pcb_rules", session.clone()).await;
+    let now = rules["result"]["layer_types"]["In1.Cu"].as_str().unwrap().to_owned();
+    let other = if now == "power" { "signal" } else { "power" };
+    let plan = mcp.call("pcb_rules_plan", types(other)).await;
+    let refused = apply_board(&mut mcp, &id, &plan, &key()).await;
+    assert!(
+        refused["error"]["message"].as_str().unwrap().contains("save it first"),
+        "{refused}"
+    );
+    let saved = mcp
+        .call("pcb_save", json!({ "session_id": id, "refill_zones": true }))
+        .await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    let text = || std::fs::read_to_string(&pcb).unwrap();
+    let was = text();
+    for kind in [other, now.as_str()] {
+        let plan = mcp.call("pcb_rules_plan", types(kind)).await;
+        assert_eq!(plan["ok"], true, "{plan}");
+        let applied = apply_board(&mut mcp, &id, &plan, &key()).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        let saved = mcp.call("pcb_save", session.clone()).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        let is = text();
+        let changed: Vec<_> = was.lines().zip(is.lines()).filter(|(a, b)| a != b).collect();
+        println!("P26 layers {kind}: {changed:?}");
+        assert_eq!(was.lines().count(), is.lines().count());
+        assert_eq!(changed.len(), if kind == other { 2 } else { 0 }, "{changed:?}");
+    }
+    mcp.call("pcb_close", session).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

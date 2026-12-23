@@ -261,6 +261,15 @@ fn kerr(message: impl Into<String>) -> ToolError {
 impl BoardSession {
     /// The design rules as they are now.
     pub async fn read_rules(&self) -> Result<RulesState, ToolError> {
+        let mut state = self.read_rules_only().await?;
+        // The API has no field for a copper layer's type; the file has it.
+        if let Ok(text) = std::fs::read_to_string(&self.document_path) {
+            state.layer_types = kicad_sexpr::layers::read_layer_types(&text).unwrap_or_default();
+        }
+        Ok(state)
+    }
+
+    async fn read_rules_only(&self) -> Result<RulesState, ToolError> {
         match &self.ipc {
             Some(ipc) => {
                 let mut ipc = ipc.lock().await;
@@ -314,6 +323,7 @@ impl BoardSession {
                         put(MinField::CopperEdge, nm_of(&c.copper_edge_clearance));
                         put(MinField::HoleClearance, nm_of(&c.hole_clearance));
                         put(MinField::SilkClearance, nm_of(&c.silk_clearance));
+                        state.min_spokes = u32::try_from(c.min_resolved_spokes).ok();
                     }
                     if let Some(m) = r.solder_mask_paste {
                         let mut put = |f: MaskField, v: Option<Nm>| {
@@ -455,10 +465,52 @@ impl BoardSession {
     /// Makes the changes of `plan`. A live session changes the rules in the open board (unsaved
     /// until `save`); a file session rewrites the project file.
     pub async fn apply_rules(&self, plan: &RulesPlan) -> Result<(), ToolError> {
+        let types: BTreeMap<String, String> = plan
+            .changes
+            .iter()
+            .filter_map(|c| match &c.op {
+                RuleOp::LayerTypeSet { layer, kind } => Some((layer.clone(), kind.clone())),
+                _ => None,
+            })
+            .collect();
+        // Layer types first: they go through the file, and the reload would drop unsaved rules.
+        if !types.is_empty() {
+            self.apply_layer_types(&types).await?;
+            if plan.changes.len() == types.len() {
+                return Ok(());
+            }
+        }
         match &self.ipc {
             Some(_) => self.apply_rules_api(&plan.changes).await,
             None => self.apply_rules_file(plan).await,
         }
+    }
+
+    async fn apply_layer_types(&self, types: &BTreeMap<String, String>) -> Result<(), ToolError> {
+        if self.provider == Provider::Gui {
+            return Err(ToolError::new(
+                ErrorCode::FeatureUnavailable,
+                "KiCad's API has no layer type, so it is written into the board file and the board reloaded, which would drop \
+                 the editor's unsaved work; set it in the editor (Board Setup > Board Editor Layers), or close the editor and \
+                 use a headless session",
+            ));
+        }
+        if self.read_only {
+            return Err(ToolError::new(
+                ErrorCode::ReadOnlyMode,
+                "this file session was opened read-only (read_only: true); open it again without that to change the board file",
+            ));
+        }
+        if lock_file(&self.document_path).is_some_and(|l| l.exists()) && self.ipc.is_none() {
+            return Err(ToolError::new(
+                ErrorCode::DocumentOpenElsewhere,
+                format!("{} is open in an editor; close it first", self.document_path.display()),
+            ));
+        }
+        self.refuse_unsaved("layer types are").await?;
+        self.edit_file(|text| kicad_sexpr::layers::write_layer_types(text, types))
+            .await?;
+        Ok(())
     }
 
     async fn apply_rules_api(&self, changes: &[RuleChange]) -> Result<(), ToolError> {
@@ -628,6 +680,7 @@ impl BoardSession {
                     | RuleOp::SeveritySet { .. }
                     | RuleOp::TrackSizeAdd { .. }
                     | RuleOp::ViaSizeAdd { .. }
+                    | RuleOp::MinSpokesSet { .. }
             )
         });
         if board_rules {
@@ -666,6 +719,7 @@ impl BoardSession {
                         }
                     }
                     RuleOp::PasteRatioSet { value } => mask.paste_margin_ratio = *value,
+                    RuleOp::MinSpokesSet { count } => constraints.min_resolved_spokes = *count as i32,
                     _ => {}
                 }
             }
@@ -872,7 +926,11 @@ impl BoardSession {
                         .expect("an array")
                         .push(json!({ "diameter": diameter.to_mm(), "drill": drill.to_mm() }));
                 }
-                RuleOp::CustomRuleSet { .. } | RuleOp::CustomRuleRemove { .. } => {}
+                RuleOp::MinSpokesSet { count } => {
+                    pro["board"]["design_settings"]["rules"][MIN_SPOKES_KEY] = json!(count);
+                }
+                // The `.kicad_dru` and the board file, written on their own.
+                RuleOp::CustomRuleSet { .. } | RuleOp::CustomRuleRemove { .. } | RuleOp::LayerTypeSet { .. } => {}
             }
         }
 
@@ -1001,6 +1059,9 @@ pub fn rules_from_project(pro: &Value) -> RulesState {
         }
     }
     let settings = &pro["board"]["design_settings"];
+    state.min_spokes = settings["rules"][MIN_SPOKES_KEY]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok());
     if let Some(map) = settings["rule_severities"].as_object() {
         for (check, v) in map {
             if let Some(s) = v.as_str() {
@@ -1034,6 +1095,8 @@ const CLASS_KEYS: &[(&str, ClassField)] = &[
     ("diff_pair_width", ClassField::DiffPairWidth),
     ("diff_pair_gap", ClassField::DiffPairGap),
 ];
+
+const MIN_SPOKES_KEY: &str = "min_resolved_spokes";
 
 const MIN_KEYS: &[(&str, MinField)] = &[
     ("min_clearance", MinField::Clearance),
