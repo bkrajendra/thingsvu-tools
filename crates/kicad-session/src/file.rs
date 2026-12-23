@@ -1235,6 +1235,9 @@ impl FileSession {
             return self.apply_sheet_fields_file(plan).await;
         }
         if let Some(target) = plan.target_sheet.as_ref().filter(|t| !t.is_root()) {
+            if let Some(change) = &plan.sheet {
+                return self.apply_page_on_sheet(plan, change, target).await;
+            }
             return self.apply_on_sheet(plan, target).await;
         }
         let bytes = self.read_bytes()?;
@@ -1344,11 +1347,63 @@ impl FileSession {
     }
 
     /// The page and title block of the file.
-    pub async fn sheet(&self) -> Result<kicad_domain::sheet::SheetSettings, ToolError> {
-        let bytes = self.read_bytes()?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| ToolError::new(ErrorCode::InvalidArgument, "the schematic is not valid UTF-8"))?;
+    pub async fn sheet_on(
+        &self,
+        sheet: Option<&SheetInstance>,
+    ) -> Result<kicad_domain::sheet::SheetSettings, ToolError> {
+        let text = match sheet.filter(|s| !s.is_root()) {
+            Some(s) => self.sheet_document(Some(s))?.text().to_owned(),
+            None => String::from_utf8(self.read_bytes()?)
+                .map_err(|_| ToolError::new(ErrorCode::InvalidArgument, "the schematic is not valid UTF-8"))?,
+        };
         kicad_sexpr::sheet::read(&text).map_err(|e| ToolError::new(ErrorCode::KicadError, e))
+    }
+
+    /// The page and title block of a sub-sheet's file.
+    async fn apply_page_on_sheet(
+        &self,
+        plan: &OperationPlan,
+        change: &kicad_domain::sheet::SheetChange,
+        target: &SheetInstance,
+    ) -> Result<ApplyReport, ToolError> {
+        let sheets = self.sheets()?;
+        let (path, doc) = sheets.files.get(&target.file).ok_or_else(|| {
+            ToolError::new(
+                ErrorCode::StalePlan,
+                format!("{} is no longer a sheet of this project; make a new plan", target.file),
+            )
+        })?;
+        let broken =
+            |e: String| ToolError::new(ErrorCode::KicadError, e).with_mutation_state(MutationState::NotApplied);
+        let current = kicad_sexpr::sheet::read(doc.text()).map_err(broken)?;
+        if !current.same_as(&change.from) {
+            return Err(ToolError::new(
+                ErrorCode::StalePlan,
+                "the page or title block changed since the plan was made; make a new plan",
+            ));
+        }
+        let text = kicad_sexpr::sheet::write(doc.text(), &change.to).map_err(broken)?;
+        if !kicad_sexpr::sheet::read(&text).map_err(broken)?.same_as(&change.to) {
+            return Err(broken(
+                "the new file does not read back as planned; the schematic was not changed".into(),
+            ));
+        }
+        let changes = BTreeMap::from([(path.clone(), Some(text))]);
+        let (verification, _, backup_path) = self.commit_files(plan, &changes, |_| vec![]).await?;
+        Ok(ApplyReport {
+            placed: vec![],
+            wires_created: 0,
+            labels_created: 0,
+            undo_steps: 0,
+            verification,
+            verified: true,
+            backup_path,
+            moved: 0,
+            removed: 0,
+            fields_changed: 0,
+            placements_checked: change.describe().len(),
+            placement_problems: vec![],
+        })
     }
 
     /// Writes a new page and title block into the file text. The new file must load in

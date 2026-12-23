@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::connectivity::net_at;
 use crate::declutter::free_label_direction;
 use crate::geometry::{Dir, Nm, Point, Rect, GRID};
+use crate::hierarchy::LabelScope;
 use crate::ids::LibraryId;
 use crate::plan::{error, ExpectedNet, LibrarySymbol, Operation, OperationPlan, Removal, RemovedKind};
-use crate::schematic::{NetInfo, SchematicDesign, ShapeKind, Stroke};
+use crate::schematic::{DesignPortLabel, DesignSymbol, NetInfo, SchematicDesign, ShapeKind, Stroke};
 use crate::text::{HAlign, VAlign};
 use crate::validation::{has_errors, Finding, Severity};
 
@@ -612,7 +613,35 @@ pub fn plan_draw(
 
 // ---------------------------------------------------------------- other items
 
-/// Removes or moves wires, labels, junctions, notes, and drawings by id. Parts are not handled
+/// The global or hierarchical label with an id.
+fn port_label<'a>(design: &'a SchematicDesign, id: &str) -> Option<(&'a DesignPortLabel, LabelScope)> {
+    let find = |labels: &'a [DesignPortLabel]| labels.iter().find(|l| l.id == id);
+    find(&design.global_labels)
+        .map(|l| (l, LabelScope::Global))
+        .or_else(|| find(&design.hier_labels).map(|l| (l, LabelScope::Hierarchical)))
+}
+
+/// The power symbol (or flag) with an id.
+fn power_symbol<'a>(design: &'a SchematicDesign, id: &str) -> Option<&'a DesignSymbol> {
+    design
+        .symbols
+        .iter()
+        .find(|s| s.id == id && s.reference.starts_with('#'))
+}
+
+fn port_removal(label: &DesignPortLabel, scope: LabelScope, what: &str) -> Removal {
+    let (kind, word) = match scope {
+        LabelScope::Hierarchical => (RemovedKind::HierLabel, "hierarchical"),
+        _ => (RemovedKind::GlobalLabel, "global"),
+    };
+    Removal {
+        kind,
+        id: label.id.clone(),
+        description: format!("{word} label {} {what}", label.text),
+    }
+}
+
+/// Removes or moves wires, labels, junctions, notes, and drawings by id, and removes power symbols. Parts are not handled
 /// here (see `plan_arrange`).
 pub fn plan_edit_items(
     design: &SchematicDesign,
@@ -641,6 +670,8 @@ pub fn plan_edit_items(
             || design.junctions.iter().any(|j| j.id == id)
             || design.texts.iter().any(|t| t.id == id)
             || design.shapes.iter().any(|s| s.id == id)
+            || port_label(design, id).is_some()
+            || (remove.iter().any(|r| r == id) && power_symbol(design, id).is_some())
     };
     for id in remove.iter().chain(moves.iter().map(|(id, _)| id)) {
         if !known(id) {
@@ -651,7 +682,7 @@ pub fn plan_edit_items(
             };
             findings.push(error(
                 "ITEM_NOT_FOUND",
-                format!("no wire, label, junction, note, or drawing with id {id}{hint}"),
+                format!("no wire, label, power symbol, junction, note, or drawing with id {id}{hint}"),
                 vec![id.clone()],
             ));
         }
@@ -671,6 +702,17 @@ pub fn plan_edit_items(
                 kind: RemovedKind::Label,
                 id: id.clone(),
                 description: format!("label {} at {}", l.text, at(l.position)),
+            });
+        } else if let Some((l, scope)) = port_label(design, id) {
+            nets_may_change = true;
+            plan.removals
+                .push(port_removal(l, scope, &format!("at {}", at(l.position))));
+        } else if let Some(s) = power_symbol(design, id) {
+            nets_may_change = true;
+            plan.removals.push(Removal {
+                kind: RemovedKind::PowerSymbol,
+                id: id.clone(),
+                description: format!("power symbol {} at {}", s.value, at(s.position)),
             });
         } else if let Some(j) = design.junctions.iter().find(|j| &j.id == id) {
             nets_may_change = true;
@@ -724,6 +766,27 @@ pub fn plan_edit_items(
                 net: l.text.clone(),
                 position: to,
                 direction: l.direction,
+            });
+        } else if let Some((l, scope)) = port_label(design, id) {
+            let to = l.position + delta;
+            let net = |p: Point| net_at(design, library, nets, p).map(|n| n.name.clone());
+            let before = net(l.position);
+            if before.is_none() || before != net(to) {
+                findings.push(error(
+                    "ITEM_LABEL_LEAVES_NET",
+                    format!("label {} would leave its net; move it along its own wire", l.text),
+                    vec![id.clone()],
+                ));
+                continue;
+            }
+            plan.removals
+                .push(port_removal(l, scope, &format!("(moved to {})", at(to))));
+            plan.operations.push(Operation::AddPortLabel {
+                net: l.text.clone(),
+                position: to,
+                direction: l.direction,
+                scope,
+                shape: l.shape,
             });
         } else if let Some(t) = design.texts.iter().find(|t| &t.id == id) {
             plan.removals.push(Removal {

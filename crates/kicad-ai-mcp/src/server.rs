@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::envelope;
-use crate::plans::{plan_view, PlanStore, StoredPlan};
+use crate::plans::{plan_view, stroke_view, PlanStore, StoredPlan};
 
 #[path = "checkpoint_tools.rs"]
 mod checkpoint_tools;
@@ -110,6 +110,47 @@ pub struct Options {
     pub derating: kicad_domain::ratings::Derating,
 }
 
+/// The circuit as it was before parts of a sheet were moved.
+#[derive(Debug, Clone)]
+struct Intended {
+    /// The project's nets, under KiCad's names.
+    nets: Vec<kicad_domain::NetInfo>,
+    /// The same as the sheet names them ([`kicad_domain::hierarchy::port_view`]): its hierarchical
+    /// labels no longer meet the pins they named once those have moved.
+    view: Vec<kicad_domain::NetInfo>,
+}
+
+/// One sheet with what a planner needs to change it (Phase 27.2).
+struct SheetView {
+    /// The instance, or none for the root.
+    sheet: Option<kicad_domain::hierarchy::SheetInstance>,
+    design: kicad_domain::SchematicDesign,
+    library: BTreeMap<kicad_domain::LibraryId, kicad_domain::plan::LibrarySymbol>,
+    /// The project's nets, under KiCad's names.
+    nets: Vec<kicad_domain::NetInfo>,
+    /// The same as the sheet names them, and KiCad's name for each.
+    view: Vec<kicad_domain::NetInfo>,
+    back: BTreeMap<String, String>,
+}
+
+impl SheetView {
+    /// Marks a plan as one for this sheet, with every net of the project expected to stay.
+    fn finish(&self, mut plan: OperationPlan) -> OperationPlan {
+        if self.sheet.is_some() && !plan.expected_nets.is_empty() {
+            plan.expected_nets = kicad_domain::edits::expected_from(&self.nets);
+        }
+        plan.target_sheet = self.target();
+        plan
+    }
+
+    fn target(&self) -> Option<kicad_domain::hierarchy::SheetInstance> {
+        self.sheet.clone().map(|mut s| {
+            s.children.clear();
+            s
+        })
+    }
+}
+
 struct State {
     options: Options,
     installs: OnceCell<Vec<KicadInstall>>,
@@ -117,8 +158,8 @@ struct State {
     plans: Mutex<PlanStore>,
     /// The nets a session's circuit is meant to have, kept from just before its first arrange
     /// (moving or deleting parts leaves wires behind, so KiCad no longer reports them). Used by
-    /// sch_reconnect_plan and dropped once that plan is applied.
-    intended: Mutex<BTreeMap<String, Vec<kicad_domain::NetInfo>>>,
+    /// sch_reconnect_plan and dropped once that plan is applied. By session and sheet path.
+    intended: Mutex<BTreeMap<(String, String), Intended>>,
     /// Open board sessions (the pcb_* tools).
     boards: Mutex<BTreeMap<String, Arc<kicad_session::BoardSession>>>,
     /// Updates of a board from its schematic that were planned and wait to be applied.
@@ -398,6 +439,10 @@ pub struct SheetArgs {
 pub struct PagePlanArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance whose page it is (see sch_hierarchy): each sheet file has its own.
+    /// Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// A standard size: A5, A4, A3, A2, A1, A0, A, B, C, D, E (ANSI), USLetter, USLegal, USLedger, GERBER.
     #[serde(default)]
     pub size: Option<String>,
@@ -481,6 +526,10 @@ pub struct PartEditArgs {
 pub struct ArrangeArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Parts to move, turn, or mirror.
     #[serde(default)]
     pub edits: Vec<PartEditArgs>,
@@ -528,6 +577,10 @@ pub struct NearHintArgs {
 pub struct TidyArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Parts that stay exactly where they are (e.g. the connector the user wants on the left).
     #[serde(default)]
     pub keep: Vec<String>,
@@ -667,6 +720,89 @@ pub struct LabelPlanArgs {
     pub remove: Vec<String>,
 }
 
+/// One end of a wire: a pin, or a place on the sheet.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WireEndArgs {
+    /// `REF.PIN`, the pin by number or by name: `U1.3` or `U1.VCC`. For a sheet symbol, the sheet's
+    /// name and the sheet pin's: `Power.VIN`. Give this, or x_mm and y_mm.
+    #[serde(default)]
+    pub pin: Option<String>,
+    #[serde(default)]
+    pub x_mm: Option<f64>,
+    #[serde(default)]
+    pub y_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointArgs {
+    pub x_mm: f64,
+    pub y_mm: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WireAddArgs {
+    pub from: WireEndArgs,
+    pub to: WireEndArgs,
+    /// The corners in between, in order; each piece runs straight across or down. Leave it out and
+    /// a path clear of parts and other nets is found.
+    #[serde(default)]
+    pub via: Vec<PointArgs>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PowerAddArgs {
+    /// The net, which is also the symbol's name in KiCad's power library: GND, +3V3, VBUS.
+    pub net: String,
+    /// The pin or place it goes on.
+    pub at: WireEndArgs,
+    /// The way it points. Default: as the pin faces, else ground down and supplies up.
+    #[serde(default)]
+    pub direction: Option<DirArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WirePlanArgs {
+    #[serde(rename = "session", alias = "session_id")]
+    pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    #[serde(default)]
+    pub wires: Vec<WireAddArgs>,
+    /// Power symbols to place.
+    #[serde(default)]
+    pub power: Vec<PowerAddArgs>,
+    /// Nets that already have names and may be joined to each other by this plan. Without it,
+    /// joining two named nets is refused.
+    #[serde(default)]
+    pub join: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShiftArgs {
+    #[serde(rename = "session", alias = "session_id")]
+    pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    /// Move everything by this much, in mm (x to the right, y downward); brought to the 1.27 mm grid.
+    #[serde(default)]
+    pub dx_mm: Option<f64>,
+    #[serde(default)]
+    pub dy_mm: Option<f64>,
+    /// Or to the middle of the page, clear of the title block.
+    #[serde(default)]
+    pub centre: bool,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlignArg {
@@ -775,6 +911,10 @@ pub enum DrawItemArgs {
 pub struct DrawArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     pub items: Vec<DrawItemArgs>,
 }
 
@@ -792,6 +932,10 @@ pub struct ItemMoveArgs {
 pub struct EditItemsArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Ids of wires, labels, junctions, notes, and drawings to delete.
     #[serde(default)]
     pub remove: Vec<String>,
@@ -855,8 +999,8 @@ pub struct SetFieldsPlanArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
     pub edits: Vec<FieldsEditArgs>,
-    /// The sheet instance the parts are on (see sch_hierarchy); default the root. In a sheet used
-    /// several times the fields are shared by every instance.
+    /// Only parts of this sheet instance (see sch_hierarchy). Default: parts of any sheet, all in
+    /// one plan. In a sheet used several times the fields are shared by every instance.
     #[serde(default)]
     pub sheet: Option<String>,
     /// Where the part numbers came from, when they are a lookup's answers (e.g. `pcbparts`): each
@@ -960,6 +1104,10 @@ pub struct FootprintAssignArgs {
 pub struct FootprintPlanArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Footprints to assign. Leave empty to only check the footprints parts already have.
     #[serde(default)]
     pub assign: Vec<FootprintAssignArgs>,
@@ -970,6 +1118,10 @@ pub struct FootprintPlanArgs {
 pub struct ReconnectArgs {
     #[serde(rename = "session", alias = "session_id")]
     pub session_id: String,
+    /// The sheet instance to work on: a path such as `/CH1/` (see sch_hierarchy), or a sheet name
+    /// only one instance has. Default: the root sheet.
+    #[serde(default)]
+    pub sheet: Option<String>,
     /// Wire what KiCad reads from the drawing now instead of the circuit as it was before the first
     /// move (use it if the circuit itself was edited in between).
     #[serde(default)]
@@ -1474,48 +1626,203 @@ impl KicadAiServer {
         Ok(ctx)
     }
 
-    /// Reads the sheet and plans how to lay it out again. Nothing is changed.
-    async fn tidy_plan_for(
-        &self,
-        session: &Arc<AnySession>,
-        hints: &kicad_domain::LayoutHints,
-    ) -> Result<(kicad_domain::SchematicDesign, OperationPlan), ToolError> {
-        self.tidy_plan_on(session, hints, None).await
+    /// One sheet, its nets, and the library symbols of its parts: what every planner that changes
+    /// an existing drawing needs.
+    async fn sheet_view(&self, session: &Arc<AnySession>, sheet: Option<&str>) -> Result<SheetView, ToolError> {
+        let sheet = self.sheet_of(session, sheet).await?;
+        self.sheet_view_on(session, sheet, session.netlist().await?).await
     }
 
-    /// The same for one sheet instance (read only: the review of a sub-sheet).
+    async fn sheet_view_on(
+        &self,
+        session: &Arc<AnySession>,
+        sheet: Option<kicad_domain::hierarchy::SheetInstance>,
+        nets: Vec<kicad_domain::NetInfo>,
+    ) -> Result<SheetView, ToolError> {
+        let design = session.design_on(sheet.as_ref()).await?;
+        let library = session
+            .library_symbols(&kicad_domain::design_library_ids(&design))
+            .await?;
+        let path = sheet.as_ref().map_or("/", |s| s.path.as_str());
+        let (view, back) = kicad_domain::hierarchy::port_view(&design, &library, &nets, path);
+        Ok(SheetView {
+            sheet,
+            design,
+            library,
+            nets,
+            view,
+            back,
+        })
+    }
+
+    /// The references used on the sheets other than `sheet`.
+    async fn references_elsewhere(
+        &self,
+        session: &Arc<AnySession>,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<std::collections::BTreeSet<String>, ToolError> {
+        let tree = session.hierarchy().await?;
+        let mut taken = std::collections::BTreeSet::new();
+        for i in tree.instances() {
+            if i.is_root() && sheet.is_none() || sheet.is_some_and(|s| s.ids == i.ids) {
+                continue;
+            }
+            let on = (!i.is_root()).then_some(i);
+            taken.extend(session.list_symbols_on(on).await?.into_iter().map(|s| s.reference));
+        }
+        Ok(taken)
+    }
+
+    /// Whether the sheet's file is drawn by several instances. New power symbols get a reference
+    /// for one instance only, so such a sheet cannot be redrawn.
+    async fn shared_sheet(
+        &self,
+        session: &Arc<AnySession>,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<Option<kicad_domain::Finding>, ToolError> {
+        let Some(sheet) = sheet else { return Ok(None) };
+        let tree = session.hierarchy().await?;
+        let paths: Vec<String> = tree.instances_of(&sheet.file).iter().map(|i| i.path.clone()).collect();
+        Ok((paths.len() > 1).then(|| kicad_domain::Finding {
+            severity: kicad_domain::Severity::Error,
+            code: "TIDY_SHARED_SHEET",
+            message: format!(
+                "{} is drawn by {} sheets, and new power symbols would have a reference on one of them only; move parts \
+                 with sch_arrange_plan and wire them with sch_wire_plan instead",
+                sheet.file,
+                paths.len()
+            ),
+            objects: paths,
+        }))
+    }
+
+    /// Where a sheet that is drawn again stands: the page it is on, and what the rest of the
+    /// project holds.
+    async fn redraw_scope(
+        &self,
+        session: &Arc<AnySession>,
+        on: &SheetView,
+        expected: Vec<kicad_domain::plan::ExpectedNet>,
+    ) -> Result<kicad_domain::tidy::SheetScope, ToolError> {
+        Ok(kicad_domain::tidy::SheetScope {
+            taken: self.references_elsewhere(session, on.sheet.as_ref()).await?,
+            // A page that cannot be read only means the drawing is not kept on it.
+            page_mm: session
+                .sheet_on(on.sheet.as_ref())
+                .await
+                .ok()
+                .and_then(|s| kicad_domain::sheet::size_mm(&s.page)),
+            sub_sheet: on.sheet.as_ref().map(|s| (s.path.clone(), expected)),
+        })
+    }
+
+    /// Reads a sheet and plans how to lay it out again. Nothing is changed.
     async fn tidy_plan_on(
         &self,
         session: &Arc<AnySession>,
         hints: &kicad_domain::LayoutHints,
-        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
-    ) -> Result<(kicad_domain::SchematicDesign, OperationPlan), ToolError> {
-        let design = session.design_on(sheet).await?;
-        let nets = session.netlist().await?;
-        let library = self.redraw_library(session, &design, &nets).await?;
-        let plan = kicad_domain::plan_tidy_with_hints(&design, &nets, &library, hints);
-        Ok((design, plan))
+        sheet: Option<&str>,
+    ) -> Result<(SheetView, OperationPlan), ToolError> {
+        let on = self.sheet_view(session, sheet).await?;
+        let library = self.redraw_library(session, &on.design, &on.view).await?;
+        let scope = self
+            .redraw_scope(session, &on, kicad_domain::edits::expected_from(&on.nets))
+            .await?;
+        let mut plan = kicad_domain::plan_tidy_on(&on.design, &on.view, &library, hints, &scope);
+        plan.target_sheet = on.target();
+        plan.findings
+            .extend(self.shared_sheet(session, on.sheet.as_ref()).await?);
+        Ok((on, plan))
     }
 
-    /// What the planners that edit labels, drawings, and text need: the sheet, its nets, and the
-    /// library symbols of its parts.
-    async fn edit_context(
+    /// Plans the wiring of a sheet again with its parts where they are.
+    async fn reconnect_plan_on(
         &self,
         session: &Arc<AnySession>,
-    ) -> Result<
-        (
-            kicad_domain::SchematicDesign,
-            Vec<kicad_domain::NetInfo>,
-            BTreeMap<kicad_domain::LibraryId, kicad_domain::plan::LibrarySymbol>,
-        ),
-        ToolError,
-    > {
-        let design = session.design().await?;
-        let nets = session.netlist().await?;
-        let library = session
-            .library_symbols(&kicad_domain::design_library_ids(&design))
-            .await?;
-        Ok((design, nets, library))
+        sheet: Option<&str>,
+        use_current_nets: bool,
+    ) -> Result<OperationPlan, ToolError> {
+        let mut on = self.sheet_view(session, sheet).await?;
+        let path = on.sheet.as_ref().map_or("/", |s| s.path.as_str()).to_owned();
+        let (remembered, others_moved) = {
+            let intended = self.state.intended.lock().await;
+            let key = (session.id().to_owned(), path.clone());
+            let others = intended.keys().any(|k| k.0 == key.0 && k.1 != key.1);
+            (intended.get(&key).cloned(), others)
+        };
+        let source = match remembered {
+            Some(kept) if !use_current_nets => {
+                on.nets = kept.nets;
+                on.view = kept.view;
+                "the circuit as it was before the parts were moved"
+            }
+            _ => "the circuit as KiCad reads it now",
+        };
+        let mut expected = kicad_domain::edits::expected_from(&on.nets);
+        if others_moved {
+            // Another sheet's parts have left their wires too: of a net that reaches beyond this
+            // sheet, only the pins here can be checked until that sheet is connected again.
+            let here: std::collections::BTreeSet<&str> =
+                on.design.symbols.iter().map(|s| s.reference.as_str()).collect();
+            for net in &mut expected {
+                let all = net.pins.len();
+                net.pins
+                    .retain(|p| p.rsplit_once('.').is_some_and(|(r, _)| here.contains(r)));
+                if net.pins.len() < all {
+                    net.at_least = true;
+                    net.name_open = true;
+                }
+            }
+            expected.retain(|n| !n.pins.is_empty());
+        }
+        let library = self.redraw_library(session, &on.design, &on.view).await?;
+        let scope = self.redraw_scope(session, &on, expected).await?;
+        let mut plan = kicad_domain::plan_reconnect_on(&on.design, &on.view, &library, &scope);
+        plan.circuit = "reconnect".into();
+        plan.target_sheet = on.target();
+        plan.findings
+            .extend(self.shared_sheet(session, on.sheet.as_ref()).await?);
+        plan.findings.push(kicad_domain::Finding {
+            severity: kicad_domain::Severity::Warning,
+            code: "RECONNECT_NETS_FROM",
+            message: format!("the connections are drawn from {source}"),
+            objects: vec![],
+        });
+        Ok(plan)
+    }
+
+    /// Keeps the circuit of a sheet as it is before its first arrange. Returns whether this call
+    /// kept it.
+    async fn remember_circuit(&self, session: &Arc<AnySession>, plan: &OperationPlan) -> bool {
+        let path = plan.target_sheet.as_ref().map_or("/", |t| t.path.as_str());
+        let key = (session.id().to_owned(), path.to_owned());
+        let kept = {
+            let intended = self.state.intended.lock().await;
+            if intended.contains_key(&key) {
+                return false;
+            }
+            // When another sheet waits to be connected again, KiCad no longer reports its nets.
+            intended
+                .iter()
+                .find(|(k, _)| k.0 == key.0)
+                .map(|(_, kept)| kept.nets.clone())
+        };
+        let nets = match kept {
+            Some(nets) => nets,
+            None => match session.netlist().await {
+                Ok(nets) => nets,
+                Err(_) => return false,
+            },
+        };
+        let Ok(on) = self.sheet_view_on(session, plan.target_sheet.clone(), nets).await else {
+            return false;
+        };
+        let kept = Intended {
+            nets: on.nets,
+            view: on.view,
+        };
+        self.state.intended.lock().await.insert(key, kept);
+        true
     }
 
     /// The footprint libraries on this machine, with the session's project when one is given.
@@ -1655,19 +1962,36 @@ impl KicadAiServer {
             }));
         }
         let dir = |d: kicad_domain::Dir| facing(d);
+        let port_labels = |labels: &[kicad_domain::schematic::DesignPortLabel]| {
+            labels
+                .iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "id": l.id, "text": l.text, "at": mm(l.position), "direction": dir(l.direction), "shape": l.shape })
+                })
+                .collect::<Vec<_>>()
+        };
         Ok(serde_json::json!({
             "units": "mm; x grows right, y grows down; the grid is 1.27 mm",
             "parts": parts,
             "power_symbols": design.symbols.iter().filter(|s| s.reference.starts_with("#PWR")).count(),
+            "power_symbol_items": design.symbols.iter().filter(|s| s.reference.starts_with('#')).map(|s| serde_json::json!({
+                "id": s.id, "net": s.value, "at": mm(s.position) })).collect::<Vec<_>>(),
             "wires": design.wires.iter().map(|w| serde_json::json!({ "id": w.id, "from": mm(w.start), "to": mm(w.end) })).collect::<Vec<_>>(),
             "labels": design.labels.iter().map(|l| serde_json::json!({
                 "id": l.id, "text": l.text, "at": mm(l.position), "direction": dir(l.direction) })).collect::<Vec<_>>(),
+            "global_labels": port_labels(&design.global_labels),
+            "hierarchical_labels": port_labels(&design.hier_labels),
             "junctions": design.junctions.iter().map(|j| serde_json::json!({ "id": j.id, "at": mm(j.position) })).collect::<Vec<_>>(),
+            "no_connects": design.no_connects.iter().map(|n| mm(n.position)).collect::<Vec<_>>(),
+            "sheet_symbols": design.sheets.iter().map(|s| serde_json::json!({
+                "name": s.name, "min": mm(s.position), "max": mm(s.position + s.size),
+                "pins": s.pins.iter().map(|p| serde_json::json!({ "name": p.name, "at": mm(p.position) })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
             "notes": design.texts.iter().map(|t| serde_json::json!({
                 "id": t.id, "text": t.text, "at": mm(t.position), "size": round2(t.size.to_mm()),
                 "area": { "min": mm(t.bounds().min), "max": mm(t.bounds().max) } })).collect::<Vec<_>>(),
             "drawings": design.shapes.iter().map(|s| serde_json::json!({
-                "id": s.id, "shape": s.kind, "filled": s.filled })).collect::<Vec<_>>(),
+                "id": s.id, "shape": s.kind, "filled": s.filled, "stroke": stroke_view(&s.stroke) })).collect::<Vec<_>>(),
         }))
     }
 
@@ -1726,19 +2050,23 @@ impl KicadAiServer {
 
         // Moving or deleting parts leaves their wires behind, so KiCad stops reporting the circuit
         // the person meant. Keep what it reported just before the first such change.
-        if plan.circuit == "arrange" {
-            if let Ok(nets) = session.netlist().await {
-                self.state
-                    .intended
-                    .lock()
-                    .await
-                    .entry(session.id().to_owned())
-                    .or_insert(nets);
-            }
-        }
+        let kept = plan.circuit == "arrange" && self.remember_circuit(session, &plan).await;
         let result = session.apply_plan(&plan, &fingerprint).await;
-        if plan.circuit == "reconnect" && result.as_ref().is_ok_and(|r| r.verified) {
-            self.state.intended.lock().await.remove(session.id());
+        let connected = plan.circuit == "reconnect" && result.as_ref().is_ok_and(|r| r.verified);
+        // An arrange that changed nothing leaves nothing to connect again.
+        let refused = result.as_ref().is_err_and(|e| {
+            matches!(
+                e.mutation_state,
+                kicad_domain::MutationState::NotStarted | kicad_domain::MutationState::NotApplied
+            )
+        });
+        if connected || (kept && refused) {
+            let path = plan.target_sheet.as_ref().map_or("/", |t| t.path.as_str());
+            self.state
+                .intended
+                .lock()
+                .await
+                .remove(&(session.id().to_owned(), path.to_owned()));
         }
         let envelope = match &result {
             Ok(report) => {
@@ -1968,6 +2296,7 @@ changes unless discard_unsaved is true."
             Ok(discarded) => {
                 self.state.sessions.lock().await.remove(&args.session_id);
                 self.state.plans.lock().await.forget_session(&args.session_id);
+                self.state.intended.lock().await.retain(|k, _| k.0 != args.session_id);
                 envelope::ok(
                     &cid,
                     serde_json::json!({ "session_id": args.session_id, "closed": true, "discarded_unsaved_changes": discarded }),
@@ -2342,14 +2671,14 @@ the tool that fixes it. record: true keeps it in the project's journal. Read-onl
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        let sheet = match self.sheet_of(&session, args.sheet.as_deref()).await {
-            Ok(s) => s,
-            Err(e) => return envelope::error(&cid, &e),
-        };
-        let (design, plan) = match self.tidy_plan_on(&session, &Default::default(), sheet.as_ref()).await {
+        let (on, plan) = match self
+            .tidy_plan_on(&session, &Default::default(), args.sheet.as_deref())
+            .await
+        {
             Ok(v) => v,
             Err(e) => return envelope::error(&cid, &e),
         };
+        let SheetView { sheet, design, .. } = on;
         let hierarchy = match self.all_sheets(&session).await {
             Ok((tree, designs)) if tree.is_hierarchical() => Some(serde_json::json!({
                 "sheets": tree.instances().len(),
@@ -2393,7 +2722,7 @@ the tool that fixes it. record: true keeps it in the project's journal. Read-onl
             .filter(|f| f.severity == kicad_domain::Severity::Error)
             .collect();
         let counts = plan.counts();
-        let tidy_possible = blockers.is_empty() && sheet.is_none();
+        let tidy_possible = blockers.is_empty();
         let mut body = serde_json::json!({
             "sheet": sheet.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| "/".into()),
             "hierarchy": hierarchy,
@@ -2408,7 +2737,6 @@ the tool that fixes it. record: true keeps it in the project's journal. Read-onl
             "readability": plan.readability_before,
             "tidy": {
                 "possible": tidy_possible,
-                "sub_sheet": sheet.is_some().then_some("sch_tidy_plan redraws the root sheet only"),
                 "blockers": blockers,
                 "would_move": counts.moves,
                 "would_remove": counts.removals,
@@ -2443,7 +2771,7 @@ applied with confirm: true; show it to the user first."
             Ok(h) => h,
             Err(e) => return envelope::error(&cid, &e),
         };
-        let plan = match self.tidy_plan_for(&session, &hints).await {
+        let plan = match self.tidy_plan_on(&session, &hints, args.sheet.as_deref()).await {
             Ok((_, plan)) => plan,
             Err(e) => return envelope::error(&cid, &e),
         };
@@ -2498,11 +2826,17 @@ sch_apply_plan (confirm: true after the user has seen it)."
             Err(e) => return envelope::error(&cid, &e),
         };
         let plan = async {
-            let design = session.design().await?;
+            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+            let design = session.design_on(sheet.as_ref()).await?;
             let library = session
                 .library_symbols(&kicad_domain::design_library_ids(&design))
                 .await?;
-            Ok::<_, ToolError>(kicad_domain::plan_arrange(&design, &library, &edits, &args.delete))
+            let mut plan = kicad_domain::plan_arrange(&design, &library, &edits, &args.delete);
+            plan.target_sheet = sheet.map(|mut s| {
+                s.children.clear();
+                s
+            });
+            Ok::<_, ToolError>(plan)
         }
         .await;
         match plan {
@@ -2528,25 +2862,9 @@ reported. No part moves. After sch_apply_plan the nets are verified against KiCa
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        let plan = async {
-            let design = session.design().await?;
-            let remembered = self.state.intended.lock().await.get(session.id()).cloned();
-            let (nets, source) = match remembered {
-                Some(nets) if !args.use_current_nets => (nets, "the circuit as it was before the parts were moved"),
-                _ => (session.netlist().await?, "the circuit as KiCad reads it now"),
-            };
-            let library = self.redraw_library(&session, &design, &nets).await?;
-            let mut plan = kicad_domain::plan_reconnect(&design, &nets, &library);
-            plan.circuit = "reconnect".into();
-            plan.findings.push(kicad_domain::Finding {
-                severity: kicad_domain::Severity::Warning,
-                code: "RECONNECT_NETS_FROM",
-                message: format!("the connections are drawn from {source}"),
-                objects: vec![],
-            });
-            Ok::<_, ToolError>(plan)
-        }
-        .await;
+        let plan = self
+            .reconnect_plan_on(&session, args.sheet.as_deref(), args.use_current_nets)
+            .await;
         match plan {
             Ok(plan) => match self.store_plan(&session, plan).await {
                 Ok(view) => envelope::ok(&cid, view, live(&session), vec![]),
@@ -2564,15 +2882,16 @@ another way. The text of a PWR_FLAG that cannot be placed anywhere is hidden. On
 net stays as it is. Run it after sch_tidy_plan or sch_reconnect_plan, whose parts KiCad labels where it \
 likes. The extent of text is estimated, so check the result with sch_render. Returns a plan_id."
     )]
-    pub async fn sch_declutter_plan(&self, Parameters(args): Parameters<SessionArgs>) -> CallToolResult {
+    pub async fn sch_declutter_plan(&self, Parameters(args): Parameters<SheetArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
         let session = match self.session(&args.session_id).await {
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
         let plan = async {
-            let (design, nets, library) = self.edit_context(&session).await?;
-            Ok::<_, ToolError>(kicad_domain::plan_declutter(&design, &nets, &library))
+            let on = self.sheet_view(&session, args.sheet.as_deref()).await?;
+            let plan = kicad_domain::plan_declutter(&on.design, &on.view, &on.library);
+            Ok::<_, ToolError>(on.finish(plan))
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await
@@ -2617,6 +2936,100 @@ against KiCad after applying. Returns a plan_id."
     }
 
     #[tool(
+        name = "sch_wire_plan",
+        description = "Draw wires, and place power symbols, exactly where you say: each wire runs from one end to \
+the other, an end being a pin (`U1.3`, or by name `U1.VCC`; `Power.VIN` for a sheet symbol's pin) or a place \
+(x_mm, y_mm), through the corners in `via` or, without them, along a path found clear of parts and other nets. \
+Junctions are added where they are needed. Refused when a wire would touch or join a net nobody named: joining \
+two nets that both have names needs them in `join`. `power` puts symbols such as GND or +3V3 on a pin or a wire. \
+Use it to wire a sheet by hand after sch_arrange_plan, or to add one connection; sch_reconnect_plan wires a \
+whole sheet by itself. Works on any sheet (`sheet`). Every net is checked against KiCad after applying. Returns \
+a plan_id."
+    )]
+    pub async fn sch_wire_plan(&self, Parameters(args): Parameters<WirePlanArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let mut request = match wire_request(&args) {
+            Ok(r) => r,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let plan = async {
+            let mut on = self.sheet_view(&session, args.sheet.as_deref()).await?;
+            let mut shared = None;
+            if !request.power.is_empty() {
+                request.taken = self.references_elsewhere(&session, on.sheet.as_ref()).await?;
+                shared = self.shared_sheet(&session, on.sheet.as_ref()).await?;
+                let mut ids = kicad_domain::design_library_ids(&on.design);
+                ids.extend(
+                    request
+                        .power
+                        .iter()
+                        .filter_map(|p| kicad_domain::LibraryId::parse(&format!("power:{}", p.net)).ok()),
+                );
+                ids.sort();
+                ids.dedup();
+                on.library = session.library_symbols(&ids).await?;
+            }
+            let mut plan = kicad_domain::wiring::plan_wires(&on.design, &on.view, &on.library, &request);
+            let ctx = self
+                .sheet_context(&session, on.sheet.as_ref(), &on.design, &on.nets)
+                .await?;
+            kicad_domain::hierarchy::scope_plan(&mut plan, &on.view, &on.back, &ctx);
+            plan.findings.extend(shared);
+            Ok::<_, ToolError>(plan)
+        }
+        .await;
+        self.store_and_reply(&cid, &session, plan).await
+    }
+
+    #[tool(
+        name = "sch_shift_plan",
+        description = "Move the whole drawing of a sheet at once, by dx_mm and dy_mm or to the middle of its page \
+(centre: true): parts, wires, labels, notes, drawings, and sheet symbols together, on the grid, so every \
+connection stays. Use it after sch_page_plan made the page smaller or larger, or when a finding says the drawing \
+is off the page. Works on any sheet (`sheet`). In a file session everything is moved in the file; in an editor or \
+headless session parts are moved and the rest is drawn again, and a sheet with items KiCad's API cannot move \
+(images, buses, sheet symbols) is refused. Every net is checked unchanged after applying. Returns a plan_id."
+    )]
+    pub async fn sch_shift_plan(&self, Parameters(args): Parameters<ShiftArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let to = match (args.centre, args.dx_mm, args.dy_mm) {
+            (true, None, None) => Ok(kicad_domain::shift::ShiftTo::Centre),
+            (false, dx, dy) if dx.is_some() || dy.is_some() => {
+                mm_point(dx.unwrap_or(0.0), dy.unwrap_or(0.0)).map(kicad_domain::shift::ShiftTo::By)
+            }
+            _ => Err(ToolError::new(
+                ErrorCode::InvalidArgument,
+                "give dx_mm and dy_mm, or centre: true",
+            )),
+        };
+        let to = match to {
+            Ok(t) => t,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let plan = async {
+            let on = self.sheet_view(&session, args.sheet.as_deref()).await?;
+            let page = session
+                .sheet_on(on.sheet.as_ref())
+                .await
+                .ok()
+                .and_then(|s| kicad_domain::sheet::size_mm(&s.page));
+            let in_file = matches!(session.as_ref(), AnySession::File(_));
+            let plan = kicad_domain::shift::plan_shift(&on.design, &on.view, &on.library, to, page, in_file);
+            Ok::<_, ToolError>(on.finish(plan))
+        }
+        .await;
+        self.store_and_reply(&cid, &session, plan).await
+    }
+
+    #[tool(
         name = "sch_draw_plan",
         description = "Draw on the sheet: rectangles, circles, lines, text notes, and a titled box around \
 named parts (kind box_around, e.g. title \"Power supply\"). Drawings carry no electrical meaning, so \
@@ -2634,8 +3047,9 @@ grid. Returns a plan_id."
             Err(e) => return envelope::error(&cid, &e),
         };
         let plan = async {
-            let (design, nets, library) = self.edit_context(&session).await?;
-            Ok::<_, ToolError>(kicad_domain::plan_draw(&design, &nets, &library, &items))
+            let on = self.sheet_view(&session, args.sheet.as_deref()).await?;
+            let plan = kicad_domain::plan_draw(&on.design, &on.view, &on.library, &items);
+            Ok::<_, ToolError>(on.finish(plan))
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await
@@ -2664,14 +3078,9 @@ can split or rename nets, which the plan warns about. Ids come from sch_describe
             Err(e) => return envelope::error(&cid, &e),
         };
         let plan = async {
-            let (design, nets, library) = self.edit_context(&session).await?;
-            Ok::<_, ToolError>(kicad_domain::plan_edit_items(
-                &design,
-                &nets,
-                &library,
-                &args.remove,
-                &moves,
-            ))
+            let on = self.sheet_view(&session, args.sheet.as_deref()).await?;
+            let plan = kicad_domain::plan_edit_items(&on.design, &on.view, &on.library, &args.remove, &moves);
+            Ok::<_, ToolError>(on.finish(plan))
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await
@@ -2779,19 +3188,20 @@ sch_apply_plan, then sch_save (a file session is saved when applied)."
             comments,
         };
         let plan = async {
-            let current = session.sheet().await?;
+            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
+            let current = session.sheet_on(sheet.as_ref()).await?;
             let mut plan = kicad_domain::sheet::plan_sheet(&current, &request);
             // A smaller page leaves parts off the sheet; say so rather than move anything.
             if let Some(change) = &plan.sheet {
                 if let Some((w, h)) = kicad_domain::sheet::size_mm(&change.to.page) {
-                    let design = session.design().await?;
+                    let design = session.design_on(sheet.as_ref()).await?;
                     let off = kicad_domain::sheet::parts_off_page(&design, w, h);
                     if !off.is_empty() {
                         plan.findings.push(kicad_domain::validation::Finding {
                             severity: kicad_domain::validation::Severity::Warning,
                             code: "PARTS_OFF_PAGE",
                             message: format!(
-                                "{} part(s) lie outside the new {w:.0} x {h:.0} mm page; move them with sch_arrange_plan or choose a larger page",
+                                "{} part(s) lie outside the new {w:.0} x {h:.0} mm page; move the drawing with sch_shift_plan (centre: true) or choose a larger page",
                                 off.len()
                             ),
                             objects: off,
@@ -2799,6 +3209,10 @@ sch_apply_plan, then sch_save (a file session is saved when applied)."
                     }
                 }
             }
+            plan.target_sheet = sheet.map(|mut s| {
+                s.children.clear();
+                s
+            });
             Ok::<_, ToolError>(plan)
         }
         .await;
@@ -2859,8 +3273,13 @@ else changes and every net is checked unchanged after applying; each field is re
                     "thingsvu_source and thingsvu_check are written by the tools (lib_apply_plan, or source here for a lookup's answers)",
                 ));
             }
-            let sheet = self.sheet_of(&session, args.sheet.as_deref()).await?;
-            let design = session.design_on(sheet.as_ref()).await?;
+            // Parts of any sheet, unless one is named (Phase 27.3).
+            let named = args.sheet.as_deref().filter(|s| !s.trim().is_empty());
+            let sheet = self.sheet_of(&session, named).await?;
+            let design = match named {
+                Some(_) => session.design_on(sheet.as_ref()).await?,
+                None => self.project_design(&session).await?,
+            };
             // A lookup's answers carry where they came from (Phase 22.5).
             if let Some(source) = args.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if source.len() > 40 || source.contains(char::is_whitespace) {
@@ -2889,6 +3308,12 @@ else changes and every net is checked unchanged after applying; each field is re
                 }
             }
             let nets = session.netlist().await?;
+            if named.is_none() {
+                let (tree, designs) = self.all_sheets(&session).await?;
+                return Ok(kicad_domain::bom::plan_set_fields_everywhere(
+                    &tree, &designs, &nets, &edits,
+                ));
+            }
             let mut plan = kicad_domain::bom::plan_set_fields(&design, &nets, &edits);
             plan.target_sheet = sheet.map(|mut s| {
                 s.children.clear();
@@ -3102,7 +3527,8 @@ fp_search first. With no assign list it is a check only. Returns a plan_id."
             .map(|a| (a.reference.clone(), a.footprint.clone()))
             .collect();
         let plan = async {
-            let (design, nets, library) = self.edit_context(&session).await?;
+            let on = self.sheet_view(&session, args.sheet.as_deref()).await?;
+            let design = &on.design;
             let libs = self.footprint_libraries(Some(session.id())).await?;
             let mut ids: std::collections::BTreeSet<String> = design
                 .symbols
@@ -3115,13 +3541,8 @@ fp_search first. With no assign list it is a check only. Returns a plan_id."
                 .into_iter()
                 .filter_map(|id| Some((id.clone(), libs.get(&id)?)))
                 .collect();
-            Ok::<_, ToolError>(kicad_domain::plan_footprints(
-                &design,
-                &nets,
-                &library,
-                &footprints,
-                &assign,
-            ))
+            let plan = kicad_domain::plan_footprints(design, &on.view, &on.library, &footprints, &assign);
+            Ok::<_, ToolError>(on.finish(plan))
         }
         .await;
         self.store_and_reply(&cid, &session, plan).await
@@ -3814,6 +4235,54 @@ fn label_edits(args: &LabelPlanArgs) -> Result<kicad_domain::LabelEdits, ToolErr
     edits.turn = args.turn.iter().map(|t| (t.id.clone(), t.direction.into())).collect();
     edits.remove = args.remove.clone();
     Ok(edits)
+}
+
+fn wire_request(args: &WirePlanArgs) -> Result<kicad_domain::wiring::WireRequest, ToolError> {
+    use kicad_domain::wiring::{PowerAdd, WireAdd, WireEnd, WireRequest};
+    let bad = |m: String| ToolError::new(ErrorCode::InvalidArgument, m);
+    let end = |e: &WireEndArgs| match (&e.pin, e.x_mm, e.y_mm) {
+        (Some(pin), None, None) => {
+            let (reference, pin) = pin
+                .split_once('.')
+                .ok_or_else(|| bad(format!("pin '{pin}': write it as REF.PIN, e.g. U1.3 or U1.VCC")))?;
+            Ok(WireEnd::Pin {
+                reference: reference.to_owned(),
+                pin: pin.to_owned(),
+            })
+        }
+        (None, Some(x), Some(y)) => Ok(WireEnd::Point(mm_point(x, y)?)),
+        _ => Err(bad("an end is either pin, or both x_mm and y_mm".into())),
+    };
+    Ok(WireRequest {
+        wires: args
+            .wires
+            .iter()
+            .map(|w| {
+                Ok(WireAdd {
+                    from: end(&w.from)?,
+                    via: w
+                        .via
+                        .iter()
+                        .map(|p| mm_point(p.x_mm, p.y_mm))
+                        .collect::<Result<_, _>>()?,
+                    to: end(&w.to)?,
+                })
+            })
+            .collect::<Result<_, ToolError>>()?,
+        power: args
+            .power
+            .iter()
+            .map(|p| {
+                Ok(PowerAdd {
+                    net: p.net.clone(),
+                    at: end(&p.at)?,
+                    direction: p.direction.map(Into::into),
+                })
+            })
+            .collect::<Result<_, ToolError>>()?,
+        join: args.join.clone(),
+        taken: Default::default(),
+    })
 }
 
 fn draw_items(args: &DrawArgs) -> Result<Vec<kicad_domain::DrawItem>, ToolError> {

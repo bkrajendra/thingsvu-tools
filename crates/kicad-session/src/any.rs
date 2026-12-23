@@ -291,9 +291,17 @@ impl AnySession {
 
     /// The page and title block as they are now.
     pub async fn sheet(&self) -> Result<kicad_domain::sheet::SheetSettings, ToolError> {
+        self.sheet_on(None).await
+    }
+
+    /// The same for one sheet instance (`None` for the root): each sheet file has its own page.
+    pub async fn sheet_on(
+        &self,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<kicad_domain::sheet::SheetSettings, ToolError> {
         match self {
-            Self::Ipc(s) => s.sheet().await,
-            Self::File(s) => s.sheet().await,
+            Self::Ipc(s) => s.sheet_on(sheet).await,
+            Self::File(s) => s.sheet_on(sheet).await,
         }
     }
 

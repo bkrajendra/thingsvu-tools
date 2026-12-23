@@ -387,6 +387,7 @@ pub static REGISTRY: &[Entry] = &[
     p("TIDY_OFF_PAGE", SCH, "sch_shift_plan"),
     p("TIDY_PAGE_TOO_SMALL", SCH, "sch_page_plan"),
     p("TIDY_PLACED_BELOW_NOTES", SCH, "sch_tidy_plan"),
+    p("TIDY_SHARED_SHEET", SCH, "sch_wire_plan"),
     p("TIDY_SHEET_SYMBOLS", SCH, "sch_tidy_plan"),
     p("TIDY_UNSUPPORTED_ITEMS", SCH, "sch_tidy_plan"),
     p("POWER_SYMBOL_ALREADY_THERE", SCH, "sch_wire_plan"),

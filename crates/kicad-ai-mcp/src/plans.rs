@@ -137,6 +137,11 @@ pub fn operation_view(op: &Operation) -> Value {
     }
 }
 
+/// A drawing's line, for sch_describe_layout.
+pub fn stroke_view(stroke: &kicad_domain::schematic::Stroke) -> Value {
+    json!({ "stroke_mm": stroke.width.to_mm(), "style": stroke.style, "color": stroke.color })
+}
+
 fn move_view(m: &kicad_domain::plan::SymbolMove) -> Value {
     json!({
         "reference": m.reference,

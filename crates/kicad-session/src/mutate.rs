@@ -233,17 +233,37 @@ impl Session {
     }
 
     /// The page and title block of the open document.
-    pub async fn sheet(&self) -> Result<kicad_domain::sheet::SheetSettings, ToolError> {
+    pub async fn sheet_on(
+        &self,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<kicad_domain::sheet::SheetSettings, ToolError> {
+        let document = self.page_document(sheet).await?;
         let mut inner = self.inner.lock().await;
-        crate::sheet::read(&mut inner.client, &self.document).await
+        crate::sheet::read(&mut inner.client, &document).await
+    }
+
+    /// The document a sheet's page is read and set through.
+    async fn page_document(
+        &self,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<kicad_ipc::proto::kiapi::common::types::DocumentSpecifier, ToolError> {
+        match sheet {
+            Some(_) => self.doc_for(sheet).await,
+            None => Ok(self.document.clone()),
+        }
     }
 
     /// Sets the page and title block and reads them back. Nothing else in the document is touched,
     /// so there is nothing to verify beyond the read-back.
-    async fn apply_sheet(&self, change: &kicad_domain::sheet::SheetChange) -> Result<ApplyReport, ToolError> {
+    async fn apply_sheet(
+        &self,
+        change: &kicad_domain::sheet::SheetChange,
+        sheet: Option<&kicad_domain::hierarchy::SheetInstance>,
+    ) -> Result<ApplyReport, ToolError> {
+        let document = self.page_document(sheet).await?;
         let after = {
             let mut inner = self.inner.lock().await;
-            crate::sheet::apply(&mut inner.client, &self.document, change).await?
+            crate::sheet::apply(&mut inner.client, &document, change).await?
         };
         let problems = if after.same_as(&change.to) {
             vec![]
@@ -364,7 +384,7 @@ impl Session {
             ));
         }
         if let Some(change) = &plan.sheet {
-            return self.apply_sheet(change).await;
+            return self.apply_sheet(change, plan.target_sheet.as_ref()).await;
         }
         if !plan.sheet_edits.is_empty() {
             return self.apply_sheet_edits(plan).await;
