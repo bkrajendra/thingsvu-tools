@@ -4111,6 +4111,7 @@ applying, and verification."
             );
         };
         let plan_id = view["plan_id"].as_str().unwrap_or_default().to_owned();
+        self.note_plan("sch_create_demo_circuit", &view).await;
         self.apply_planned(&cid, &session, &plan_id, key).await
     }
 }

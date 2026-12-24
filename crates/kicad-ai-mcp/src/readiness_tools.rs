@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::pcb_tools::intent_tools::read_intent;
+use super::pcb_tools::judged_by_drc;
 use super::{envelope, KicadAiServer};
 
 /// A plan as it was shown, kept until it is applied so the journal can say what it was.
@@ -43,6 +44,12 @@ const APPLIES: [&str; 6] = [
     "checkpoint_restore",
     "readiness_accept",
 ];
+/// Whether a call changes the design, so that the journal keeps it.
+fn is_apply(tool: &str, args: &serde_json::Map<String, Value>) -> bool {
+    // This one only plans unless it is told to apply.
+    APPLIES.contains(&tool) || (tool == "sch_create_demo_circuit" && args.get("apply") == Some(&Value::Bool(true)))
+}
+
 /// The reviews `record: true` writes into the journal.
 const REVIEWS: [&str; 5] = [
     "sch_review",
@@ -511,37 +518,43 @@ impl KicadAiServer {
             .map(|s| project_dir(s.document_path()))
     }
 
+    /// Remembers a plan as it was shown, for the entry its apply will leave.
+    pub(super) async fn note_plan(&self, tool: &str, body: &Value) {
+        let Some(plan_id) = body.get("plan_id").and_then(Value::as_str) else {
+            return;
+        };
+        let mut objects = BTreeSet::new();
+        objects_in(body, &mut objects);
+        let summary = ["kind", "circuit"]
+            .iter()
+            .find_map(|k| body.get(*k).and_then(Value::as_str))
+            .map(|k| format!("{tool}: {k}"))
+            .unwrap_or_else(|| tool.to_owned());
+        let note = PlanNote {
+            tool: tool.to_owned(),
+            summary,
+            hash: kicad_domain::stamp::fnv64(&body.to_string()),
+            assumed: strs(&body["assumed"]),
+            skipped: strs(&body["skipped"]),
+            objects: objects.into_iter().collect(),
+        };
+        self.state.plan_notes.lock().await.insert(plan_id.to_owned(), note);
+    }
+
     /// After every tool: remember plans as shown, and journal applies and recorded reviews (G2).
     pub(super) async fn after_tool(&self, name: &str, args: &serde_json::Map<String, Value>, result: &CallToolResult) {
         let Some(env) = result.structured_content.as_ref() else {
             return;
         };
         let body = env.get("result").cloned().unwrap_or(Value::Null);
-        if let Some(plan_id) = body.get("plan_id").and_then(Value::as_str) {
-            if !APPLIES.contains(&name) {
-                let mut objects = BTreeSet::new();
-                objects_in(&body, &mut objects);
-                let summary = ["kind", "circuit"]
-                    .iter()
-                    .find_map(|k| body.get(*k).and_then(Value::as_str))
-                    .map(|k| format!("{name}: {k}"))
-                    .unwrap_or_else(|| name.to_owned());
-                let note = PlanNote {
-                    tool: name.to_owned(),
-                    summary,
-                    hash: kicad_domain::stamp::fnv64(&body.to_string()),
-                    assumed: strs(&body["assumed"]),
-                    skipped: strs(&body["skipped"]),
-                    objects: objects.into_iter().collect(),
-                };
-                self.state.plan_notes.lock().await.insert(plan_id.to_owned(), note);
-            }
+        let is_apply = is_apply(name, args);
+        if !is_apply {
+            self.note_plan(name, &body).await;
         }
         if self.state.options.no_journal {
             return;
         }
         let record = args.get("record").and_then(Value::as_bool) == Some(true);
-        let is_apply = APPLIES.contains(&name);
         if !is_apply && !(record && REVIEWS.contains(&name)) {
             return;
         }
@@ -559,7 +572,13 @@ impl KicadAiServer {
             return;
         }
         let session_id = session_arg(args).unwrap_or_default();
-        let plan_id = args.get("plan_id").and_then(Value::as_str).map(str::to_owned);
+        let mut plan_id = args.get("plan_id").and_then(Value::as_str).map(str::to_owned);
+        if name == "sch_create_demo_circuit" {
+            // Planned and applied in one call, which only its key leads back to.
+            let key = args.get("idempotency_key").and_then(Value::as_str).unwrap_or_default();
+            let plans = self.state.plans.lock().await;
+            plan_id = plans.previous_apply(key).map(|(id, _)| id.clone());
+        }
         let dir = if name == "lib_apply_plan" {
             match &plan_id {
                 Some(p) => self
@@ -656,13 +675,17 @@ impl KicadAiServer {
                 detail: format!("{} new violation(s)", drc["new_violations_total"].as_u64().unwrap_or(0)),
             });
         } else if name == "pcb_apply_plan" && ok && !body["kind"].is_null() && body.get("drc").is_some() {
-            let why = "DRC before and after: could not be run";
+            let why = if judged_by_drc(body["kind"].as_str().unwrap_or_default()) {
+                "could not be run"
+            } else {
+                "not made for this kind of change"
+            };
             entry.checks.push(journal::CheckEntry {
                 name: "DRC before and after".into(),
                 state: "not_run".into(),
-                detail: String::new(),
+                detail: why.into(),
             });
-            entry.skipped.push(why.into());
+            entry.skipped.push(format!("DRC before and after: {why}"));
         }
         if let Some(c) = body.get("checkpoint").filter(|c| !c.is_null()) {
             entry.checkpoint = c["id"].as_str().or(c.as_str()).map(str::to_owned);
@@ -1258,5 +1281,20 @@ recorded reviews and verdicts (record: true) and accepted warnings. Newest first
             vec![],
             vec![],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_circuit_counts_as_a_change_only_when_applied() {
+        let applies = |tool, args: Value| is_apply(tool, args.as_object().unwrap());
+        assert!(applies("sch_create_demo_circuit", json!({ "apply": true })));
+        assert!(!applies("sch_create_demo_circuit", json!({ "apply": false })));
+        assert!(!applies("sch_create_demo_circuit", json!({})));
+        assert!(applies("pcb_apply_plan", json!({})));
+        assert!(!applies("pcb_move_plan", json!({ "apply": true })));
     }
 }

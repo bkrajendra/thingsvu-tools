@@ -11264,3 +11264,88 @@ async fn the_journal_keeps_calls_under_both_session_names() {
     assert_eq!(&entries[0]["provenance"]["session"], id, "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The demo circuit is in the journal once it is applied, and not when it is only planned. A move
+/// says that it was not judged by DRC, not that DRC failed.
+#[tokio::test]
+async fn live_the_journal_keeps_the_demo_circuit_and_a_move() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-demo-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": dir.join("demo.kicad_sch"), "create": true }),
+        )
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = &opened["result"]["session_id"];
+    let planned = mcp.call("sch_create_demo_circuit", json!({ "session": id })).await;
+    assert_eq!(planned["ok"], true, "{planned}");
+    let journal = dir.join(".thingsvu/journal.jsonl");
+    assert!(!journal.exists());
+    let applied = mcp
+        .call(
+            "sch_create_demo_circuit",
+            json!({ "session": id, "apply": true, "confirm": true, "idempotency_key": "demo-journal-1" }),
+        )
+        .await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    // Closing ends the KiCad started for it, which would otherwise outlive the test.
+    let closed = mcp
+        .call("session_close", json!({ "session": id, "discard_unsaved": true }))
+        .await;
+    assert_eq!(closed["ok"], true, "{closed}");
+
+    let board = dir.join("demo.kicad_pcb");
+    std::fs::write(
+        &board,
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+  (footprint "Demo:R" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111") (at 100 100)
+    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS") (uuid "22222222-2222-4222-8222-222222222222"))
+    (property "Value" "1k" (at 0 0 0) (layer "F.Fab") (uuid "33333333-3333-4333-8333-333333333333"))
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "44444444-4444-4444-8444-444444444444"))))"#,
+    )
+    .unwrap();
+    let opened = mcp.call("pcb_open", json!({ "pcb_path": board })).await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = &opened["result"]["session_id"];
+    let plan = mcp
+        .call(
+            "pcb_move_plan",
+            json!({ "session": id, "moves": [{ "reference": "R1", "dx_mm": 1.0, "dy_mm": 0.0 }] }),
+        )
+        .await;
+    assert_eq!(plan["ok"], true, "{plan}");
+    let plan_id = &plan["result"]["plan_id"];
+    let moved = mcp
+        .call(
+            "pcb_apply_plan",
+            json!({ "session": id, "plan_id": plan_id, "confirm": true, "idempotency_key": "demo-journal-2" }),
+        )
+        .await;
+    assert_eq!(moved["result"]["verified"], true, "{moved}");
+    let closed = mcp
+        .call("pcb_close", json!({ "session": id, "discard_unsaved": true }))
+        .await;
+    assert_eq!(closed["ok"], true, "{closed}");
+
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let entries: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let tools: Vec<_> = entries.iter().map(|e| e["tool"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["sch_create_demo_circuit", "pcb_apply_plan"], "{text}");
+    assert_eq!(entries[0]["verified"], true, "{text}");
+    let objects = entries[0]["objects"].as_array().unwrap();
+    assert!(
+        objects.contains(&json!("R1")) && entries[0]["plan_hash"].is_string(),
+        "{text}"
+    );
+    let why = "DRC before and after: not made for this kind of change";
+    assert_eq!(entries[1]["skipped"], json!([why]), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
