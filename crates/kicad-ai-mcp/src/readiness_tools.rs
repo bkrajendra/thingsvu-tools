@@ -518,6 +518,29 @@ impl KicadAiServer {
             .map(|s| project_dir(s.document_path()))
     }
 
+    /// Remembers a plan as it was shown, for the entry its apply will leave.
+    pub(super) async fn note_plan(&self, tool: &str, body: &Value) {
+        let Some(plan_id) = body.get("plan_id").and_then(Value::as_str) else {
+            return;
+        };
+        let mut objects = BTreeSet::new();
+        objects_in(body, &mut objects);
+        let summary = ["kind", "circuit"]
+            .iter()
+            .find_map(|k| body.get(*k).and_then(Value::as_str))
+            .map(|k| format!("{tool}: {k}"))
+            .unwrap_or_else(|| tool.to_owned());
+        let note = PlanNote {
+            tool: tool.to_owned(),
+            summary,
+            hash: kicad_domain::stamp::fnv64(&body.to_string()),
+            assumed: strs(&body["assumed"]),
+            skipped: strs(&body["skipped"]),
+            objects: objects.into_iter().collect(),
+        };
+        self.state.plan_notes.lock().await.insert(plan_id.to_owned(), note);
+    }
+
     /// After every tool: remember plans as shown, and journal applies and recorded reviews (G2).
     pub(super) async fn after_tool(&self, name: &str, args: &serde_json::Map<String, Value>, result: &CallToolResult) {
         let Some(env) = result.structured_content.as_ref() else {
@@ -525,25 +548,8 @@ impl KicadAiServer {
         };
         let body = env.get("result").cloned().unwrap_or(Value::Null);
         let is_apply = is_apply(name, args);
-        if let Some(plan_id) = body.get("plan_id").and_then(Value::as_str) {
-            if !is_apply {
-                let mut objects = BTreeSet::new();
-                objects_in(&body, &mut objects);
-                let summary = ["kind", "circuit"]
-                    .iter()
-                    .find_map(|k| body.get(*k).and_then(Value::as_str))
-                    .map(|k| format!("{name}: {k}"))
-                    .unwrap_or_else(|| name.to_owned());
-                let note = PlanNote {
-                    tool: name.to_owned(),
-                    summary,
-                    hash: kicad_domain::stamp::fnv64(&body.to_string()),
-                    assumed: strs(&body["assumed"]),
-                    skipped: strs(&body["skipped"]),
-                    objects: objects.into_iter().collect(),
-                };
-                self.state.plan_notes.lock().await.insert(plan_id.to_owned(), note);
-            }
+        if !is_apply {
+            self.note_plan(name, &body).await;
         }
         if self.state.options.no_journal {
             return;
@@ -566,7 +572,13 @@ impl KicadAiServer {
             return;
         }
         let session_id = session_arg(args).unwrap_or_default();
-        let plan_id = args.get("plan_id").and_then(Value::as_str).map(str::to_owned);
+        let mut plan_id = args.get("plan_id").and_then(Value::as_str).map(str::to_owned);
+        if name == "sch_create_demo_circuit" {
+            // Planned and applied in one call, which only its key leads back to.
+            let key = args.get("idempotency_key").and_then(Value::as_str).unwrap_or_default();
+            let plans = self.state.plans.lock().await;
+            plan_id = plans.previous_apply(key).map(|(id, _)| id.clone());
+        }
         let dir = if name == "lib_apply_plan" {
             match &plan_id {
                 Some(p) => self

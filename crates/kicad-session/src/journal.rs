@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use kicad_domain::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
@@ -121,14 +121,20 @@ pub fn file_hashes(project_dir: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// Held while the journal's files are used. Two calls that end together would otherwise both rotate
+/// it, and the second drops the old file; and a reader could look between the two files.
+static IN_USE: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    IN_USE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Appends `entry`, rotating the journal first when it has reached 5 MB. Returns the file.
 pub fn append(project_dir: &Path, entry: &Entry) -> Result<PathBuf, ToolError> {
     let folder = dir(project_dir);
     std::fs::create_dir_all(&folder).map_err(|e| kerr(&folder, e))?;
     let path = folder.join(FILE);
-    // Two calls that end together would otherwise rotate twice, and the second drops the old file.
-    static APPENDING: Mutex<()> = Mutex::new(());
-    let _one_at_a_time = APPENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let _alone = alone();
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= ROTATE_BYTES {
         let old = folder.join(ROTATED);
         let _ = std::fs::remove_file(&old);
@@ -172,10 +178,11 @@ pub fn read(project_dir: &Path, filter: &Filter) -> (Vec<Entry>, usize) {
     let folder = dir(project_dir);
     let mut all = Vec::new();
     let mut bad = 0usize;
-    for name in [ROTATED, FILE] {
-        let Ok(text) = std::fs::read_to_string(folder.join(name)) else {
-            continue;
-        };
+    let texts = {
+        let _alone = alone();
+        [ROTATED, FILE].map(|name| std::fs::read_to_string(folder.join(name)))
+    };
+    for text in texts.into_iter().flatten() {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str::<Entry>(line) {
                 Ok(e) => all.push(e),
@@ -254,11 +261,11 @@ mod tests {
     fn entries_written_together_survive_a_rotation() {
         let dir = std::env::temp_dir().join(format!("thingsvu-journal-together-{}", std::process::id()));
         let folder = dir.join(".thingsvu");
+        let full = "an old entry\n".repeat(ROTATE_BYTES as usize / 13 + 1);
         for _ in 0..50 {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&folder).unwrap();
-            let full = std::fs::File::create(folder.join(FILE)).unwrap();
-            full.set_len(ROTATE_BYTES).unwrap();
+            std::fs::write(folder.join(FILE), &full).unwrap();
             let start = std::sync::Barrier::new(8);
             std::thread::scope(|s| {
                 for _ in 0..8 {
@@ -270,7 +277,8 @@ mod tests {
             });
             let now = std::fs::read_to_string(folder.join(FILE)).unwrap();
             assert_eq!(now.lines().count(), 8);
-            assert_eq!(std::fs::metadata(folder.join(ROTATED)).unwrap().len(), ROTATE_BYTES);
+            let old = std::fs::read_to_string(folder.join(ROTATED)).unwrap();
+            assert!(old == full, "the old journal changed");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

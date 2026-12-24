@@ -6904,13 +6904,13 @@ impl KicadAiServer {
     }
 }
 
-/// DRC error types that have more violations after a change than before.
 /// Whether an edit is judged by DRC before and after. A move the user asked for by name is not: its
 /// plan already shows the overlaps it makes. Attributes change no copper.
 pub(super) fn judged_by_drc(kind: &str) -> bool {
     !matches!(kind, "move" | "attributes")
 }
 
+/// DRC error types that have more violations after a change than before.
 fn drc_worse(before: &kicad_cli_runner::pcb::DrcReport, after: &kicad_cli_runner::pcb::DrcReport) -> Vec<String> {
     let count = |r: &kicad_cli_runner::pcb::DrcReport| {
         let mut m: BTreeMap<String, usize> = BTreeMap::new();

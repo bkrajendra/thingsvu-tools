@@ -11296,6 +11296,11 @@ async fn live_the_journal_keeps_the_demo_circuit_and_a_move() {
         )
         .await;
     assert_eq!(applied["result"]["verified"], true, "{applied}");
+    // Closing ends the KiCad started for it, which would otherwise outlive the test.
+    let closed = mcp
+        .call("session_close", json!({ "session": id, "discard_unsaved": true }))
+        .await;
+    assert_eq!(closed["ok"], true, "{closed}");
 
     let board = dir.join("demo.kicad_pcb");
     std::fs::write(
@@ -11325,12 +11330,21 @@ async fn live_the_journal_keeps_the_demo_circuit_and_a_move() {
         )
         .await;
     assert_eq!(moved["result"]["verified"], true, "{moved}");
+    let closed = mcp
+        .call("pcb_close", json!({ "session": id, "discard_unsaved": true }))
+        .await;
+    assert_eq!(closed["ok"], true, "{closed}");
 
     let text = std::fs::read_to_string(&journal).unwrap();
     let entries: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let tools: Vec<_> = entries.iter().map(|e| e["tool"].as_str().unwrap()).collect();
     assert_eq!(tools, ["sch_create_demo_circuit", "pcb_apply_plan"], "{text}");
     assert_eq!(entries[0]["verified"], true, "{text}");
+    let objects = entries[0]["objects"].as_array().unwrap();
+    assert!(
+        objects.contains(&json!("R1")) && entries[0]["plan_hash"].is_string(),
+        "{text}"
+    );
     let why = "DRC before and after: not made for this kind of change";
     assert_eq!(entries[1]["skipped"], json!([why]), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
