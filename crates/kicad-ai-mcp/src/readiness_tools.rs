@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::pcb_tools::intent_tools::read_intent;
+use super::pcb_tools::judged_by_drc;
 use super::{envelope, KicadAiServer};
 
 /// A plan as it was shown, kept until it is applied so the journal can say what it was.
@@ -43,6 +44,12 @@ const APPLIES: [&str; 6] = [
     "checkpoint_restore",
     "readiness_accept",
 ];
+/// Whether a call changes the design, so that the journal keeps it.
+fn is_apply(tool: &str, args: &serde_json::Map<String, Value>) -> bool {
+    // This one only plans unless it is told to apply.
+    APPLIES.contains(&tool) || (tool == "sch_create_demo_circuit" && args.get("apply") == Some(&Value::Bool(true)))
+}
+
 /// The reviews `record: true` writes into the journal.
 const REVIEWS: [&str; 5] = [
     "sch_review",
@@ -517,8 +524,9 @@ impl KicadAiServer {
             return;
         };
         let body = env.get("result").cloned().unwrap_or(Value::Null);
+        let is_apply = is_apply(name, args);
         if let Some(plan_id) = body.get("plan_id").and_then(Value::as_str) {
-            if !APPLIES.contains(&name) {
+            if !is_apply {
                 let mut objects = BTreeSet::new();
                 objects_in(&body, &mut objects);
                 let summary = ["kind", "circuit"]
@@ -541,7 +549,6 @@ impl KicadAiServer {
             return;
         }
         let record = args.get("record").and_then(Value::as_bool) == Some(true);
-        let is_apply = APPLIES.contains(&name);
         if !is_apply && !(record && REVIEWS.contains(&name)) {
             return;
         }
@@ -656,13 +663,17 @@ impl KicadAiServer {
                 detail: format!("{} new violation(s)", drc["new_violations_total"].as_u64().unwrap_or(0)),
             });
         } else if name == "pcb_apply_plan" && ok && !body["kind"].is_null() && body.get("drc").is_some() {
-            let why = "DRC before and after: could not be run";
+            let why = if judged_by_drc(body["kind"].as_str().unwrap_or_default()) {
+                "could not be run"
+            } else {
+                "not made for this kind of change"
+            };
             entry.checks.push(journal::CheckEntry {
                 name: "DRC before and after".into(),
                 state: "not_run".into(),
-                detail: String::new(),
+                detail: why.into(),
             });
-            entry.skipped.push(why.into());
+            entry.skipped.push(format!("DRC before and after: {why}"));
         }
         if let Some(c) = body.get("checkpoint").filter(|c| !c.is_null()) {
             entry.checkpoint = c["id"].as_str().or(c.as_str()).map(str::to_owned);
@@ -1258,5 +1269,20 @@ recorded reviews and verdicts (record: true) and accepted warnings. Newest first
             vec![],
             vec![],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_circuit_counts_as_a_change_only_when_applied() {
+        let applies = |tool, args: Value| is_apply(tool, args.as_object().unwrap());
+        assert!(applies("sch_create_demo_circuit", json!({ "apply": true })));
+        assert!(!applies("sch_create_demo_circuit", json!({ "apply": false })));
+        assert!(!applies("sch_create_demo_circuit", json!({})));
+        assert!(applies("pcb_apply_plan", json!({})));
+        assert!(!applies("pcb_move_plan", json!({ "apply": true })));
     }
 }

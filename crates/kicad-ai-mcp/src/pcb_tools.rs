@@ -6701,9 +6701,7 @@ impl KicadAiServer {
             } else {
                 Vec::new()
             };
-            // DRC before and after, except for a move the user asked for by name: its plan already
-            // shows the overlaps it makes.
-            let judged_by_drc = !matches!(plan.kind, "move" | "attributes");
+            let judged_by_drc = judged_by_drc(plan.kind);
             let drc_before = if judged_by_drc {
                 self.run_drc(cid, board, false, true).await.ok()
             } else {
@@ -6766,7 +6764,7 @@ impl KicadAiServer {
                 ));
                 Some(cmp)
             }
-            _ if !matches!(plan.kind, "move" | "attributes") => {
+            _ if judged_by_drc(plan.kind) => {
                 problems.push("DRC could not be run before and after; check with pcb_run_drc".to_owned());
                 None
             }
@@ -6907,6 +6905,12 @@ impl KicadAiServer {
 }
 
 /// DRC error types that have more violations after a change than before.
+/// Whether an edit is judged by DRC before and after. A move the user asked for by name is not: its
+/// plan already shows the overlaps it makes. Attributes change no copper.
+pub(super) fn judged_by_drc(kind: &str) -> bool {
+    !matches!(kind, "move" | "attributes")
+}
+
 fn drc_worse(before: &kicad_cli_runner::pcb::DrcReport, after: &kicad_cli_runner::pcb::DrcReport) -> Vec<String> {
     let count = |r: &kicad_cli_runner::pcb::DrcReport| {
         let mut m: BTreeMap<String, usize> = BTreeMap::new();
