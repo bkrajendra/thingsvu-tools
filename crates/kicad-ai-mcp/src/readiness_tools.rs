@@ -56,6 +56,11 @@ fn bad(m: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::InvalidArgument, m)
 }
 
+/// The session a call names: `session`, or `session_id` as it was called before.
+pub(super) fn session_arg(args: &serde_json::Map<String, Value>) -> Option<&str> {
+    ["session", "session_id"].iter().find_map(|k| args.get(*k)?.as_str())
+}
+
 /// The `result` of an envelope.
 pub(super) fn body(r: &CallToolResult) -> Option<&Value> {
     r.structured_content.as_ref()?.get("result")
@@ -553,7 +558,7 @@ impl KicadAiServer {
         {
             return;
         }
-        let session_id = args.get("session_id").and_then(Value::as_str).unwrap_or_default();
+        let session_id = session_arg(args).unwrap_or_default();
         let plan_id = args.get("plan_id").and_then(Value::as_str).map(str::to_owned);
         let dir = if name == "lib_apply_plan" {
             match &plan_id {
@@ -570,9 +575,8 @@ impl KicadAiServer {
         } else if name == "design_readiness" {
             let id = args
                 .get("board_session_id")
-                .or(args.get("session_id"))
                 .and_then(Value::as_str)
-                .unwrap_or_default();
+                .unwrap_or(session_id);
             self.project_dir_of(id).await
         } else {
             self.project_dir_of(session_id).await

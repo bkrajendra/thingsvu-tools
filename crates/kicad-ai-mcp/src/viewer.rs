@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use super::readiness_tools::PlanNote;
+use super::readiness_tools::{session_arg, PlanNote};
 use super::{KicadAiServer, State};
 
 const PROTOCOL: &str = "tamra.viewer.bridge/v1";
@@ -214,7 +214,7 @@ impl KicadAiServer {
             settled: false,
         };
         // Looked up now, because closing a session forgets it.
-        if let Some(id) = ["session", "session_id"].iter().find_map(|k| args.get(*k)?.as_str()) {
+        if let Some(id) = session_arg(args) {
             running.document = self.state.opened(id).await;
         }
         Some(running)
