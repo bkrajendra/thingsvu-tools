@@ -928,6 +928,8 @@ mod tests {
         "THINGSVU_NO_DIALOG",
         "THINGSVU_REGISTRY_DIR",
         "THINGSVU_JOURNAL",
+        "THINGSVU_VIEWER",
+        "TAMRA_VIEWERS_DIR",
         "FEATURE_UNAVAILABLE",
         "SCREAMING_SNAKE_CASE",
         "PWR_FLAG",

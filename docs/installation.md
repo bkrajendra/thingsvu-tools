@@ -136,7 +136,9 @@ Without it, autorouting is simply unavailable and everything else works.
 
 ## Optional: settings
 
-The same `config.json` takes two more settings. `"journal": false` stops the server writing each project's journal (`.thingsvu/journal.jsonl`; also `--no-journal` or `THINGSVU_JOURNAL=off`); it is on by default and meant to be committed with the project. `"derating"` changes how far under their ratings parts must work in `bom_review`: `{"capacitor": 1.5, "capacitor_tantalum": 2.0, "fuse": 1.25, "ferrite": 1.25, "resistor_power": 2.0}` are the defaults. Freerouting runs as a separate process for each plan, with its GUI, API server, and usage reporting turned off, so nothing leaves your machine.
+The same `config.json` takes three more settings. `"journal": false` stops the server writing each project's journal (`.thingsvu/journal.jsonl`; also `--no-journal` or `THINGSVU_JOURNAL=off`); it is on by default and meant to be committed with the project. `"derating"` changes how far under their ratings parts must work in `bom_review`: `{"capacitor": 1.5, "capacitor_tantalum": 2.0, "fuse": 1.25, "ferrite": 1.25, "resistor_power": 2.0}` are the defaults. Freerouting runs as a separate process for each plan, with its GUI, API server, and usage reporting turned off, so nothing leaves your machine.
+
+`"viewer": true` shows every applied change in [Tamra](https://github.com/bkrajendra/Tamra), a separate read-only viewer for KiCad projects, also before it is saved (also `--viewer`, or `THINGSVU_VIEWER=on`). It is off by default. Start Tamra on the project yourself; the server finds it within five seconds. Nothing is sent to another machine, and a viewer that is slow or stopped has no effect on the tools.
 
 ## Updating and removing
 
