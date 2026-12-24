@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use kicad_domain::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,9 @@ pub fn append(project_dir: &Path, entry: &Entry) -> Result<PathBuf, ToolError> {
     let folder = dir(project_dir);
     std::fs::create_dir_all(&folder).map_err(|e| kerr(&folder, e))?;
     let path = folder.join(FILE);
+    // Two calls that end together would otherwise rotate twice, and the second drops the old file.
+    static APPENDING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = APPENDING.lock().unwrap_or_else(|e| e.into_inner());
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= ROTATE_BYTES {
         let old = folder.join(ROTATED);
         let _ = std::fs::remove_file(&old);
@@ -243,6 +247,31 @@ mod tests {
         append(&dir, &e).unwrap();
         assert!(dir.join(".thingsvu").join(ROTATED).is_file());
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_written_together_survive_a_rotation() {
+        let dir = std::env::temp_dir().join(format!("thingsvu-journal-together-{}", std::process::id()));
+        let folder = dir.join(".thingsvu");
+        for _ in 0..50 {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&folder).unwrap();
+            let full = std::fs::File::create(folder.join(FILE)).unwrap();
+            full.set_len(ROTATE_BYTES).unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        start.wait();
+                        append(&dir, &Entry::default()).unwrap();
+                    });
+                }
+            });
+            let now = std::fs::read_to_string(folder.join(FILE)).unwrap();
+            assert_eq!(now.lines().count(), 8);
+            assert_eq!(std::fs::metadata(folder.join(ROTATED)).unwrap().len(), ROTATE_BYTES);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
