@@ -11220,3 +11220,47 @@ async fn a_viewer_is_told_of_changes_and_cannot_delay_them() {
     assert!(mcp.child.try_wait().unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An accepted warning is in the project's journal, whichever name the session is given under.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_journal_keeps_calls_under_both_session_names() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("thingsvu-mcp-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Enough of a kicad-cli to open a file session.
+    let cli = dir.join("kicad-cli");
+    std::fs::write(&cli, "#!/bin/sh\necho 'Version: 11.0.0, release build'\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let board = dir.join("demo.kicad_pcb");
+    std::fs::write(&board, "(kicad_pcb (version 20260206) (generator \"pcbnew\"))").unwrap();
+
+    let mut mcp = Mcp::start_with(&["--no-log-file", "--kicad-cli", cli.to_str().unwrap()]).await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": board, "provider": "file" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = &opened["result"]["session_id"];
+    for (name, code) in [("session", "drc:silk_overlap"), ("session_id", "drc:silk_over_copper")] {
+        let accepted = mcp
+            .call("readiness_accept", json!({ name: id, "code": code, "reason": "test" }))
+            .await;
+        assert_eq!(accepted["ok"], true, "{accepted}");
+    }
+    let recorded = mcp
+        .call("design_readiness", json!({ "board_session_id": id, "record": true }))
+        .await;
+    assert_eq!(recorded["ok"], true, "{recorded}");
+
+    let text = std::fs::read_to_string(dir.join(".thingsvu/journal.jsonl")).unwrap();
+    let entries: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let tools: Vec<_> = entries.iter().map(|e| e["tool"].as_str().unwrap()).collect();
+    assert_eq!(
+        tools,
+        ["readiness_accept", "readiness_accept", "design_readiness"],
+        "{text}"
+    );
+    assert_eq!(&entries[0]["provenance"]["session"], id, "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
