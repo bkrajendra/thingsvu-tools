@@ -165,11 +165,19 @@ jobs:
           PASSWORD: ${{ secrets.UPDATE_KEY_PASSWORD }}
         run: |
           [[ -n $KEY ]] || { echo "::error::the environment 'release' lacks UPDATE_KEY"; exit 1; }
-          sudo apt-get install -y -q minisign > /dev/null
+          # Ubuntu's minisign is too old for the kind of key that minisign 2 makes.
+          file=minisign-2.0.1-linux.tar.gz
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$file" "https://github.com/jedisct1/minisign/releases/download/2.0.1/$file"
+          echo "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d  $RUNNER_TEMP/$file" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP" minisign-linux/x86_64/minisign
+          export PATH="$RUNNER_TEMP/minisign-linux/x86_64:$PATH"
           (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/update.key")
           printf '%s\n' "$PASSWORD" | minisign -S -s "$RUNNER_TEMP/update.key" \
-            -m staged/SHA256SUMS.txt -t "thingsvu-tools ${{ needs.version.outputs.version }}"
+            -m staged/SHA256SUMS.txt -x staged/SHA256SUMS.txt.minisig -t "thingsvu-tools ${{ needs.version.outputs.version }}"
           rm "$RUNNER_TEMP/update.key"
+          # The key that Tamra knows: it would refuse any other.
+          minisign -V -q -P U0yuTi9jvmbkM8+PyZWBFa/N8Wvpl/3HBanU5AvY0gFXZrItyXEV5nyl \
+            -m staged/SHA256SUMS.txt -x staged/SHA256SUMS.txt.minisig
       - name: Release notes
         run: |
           cat > notes.md <<'EOF'

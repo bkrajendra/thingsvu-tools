@@ -1,7 +1,7 @@
 {
   "name": "thingsvu-tools",
   "displayName": "thingsvu-tools for KiCad",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Lets Claude design, review, route, and prepare KiCad schematics and boards for manufacturing. Every change is a plan you confirm; KiCad checks every result.",
   "author": {
     "name": "Rajendra Khope",
