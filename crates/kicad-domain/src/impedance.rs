@@ -107,7 +107,7 @@ impl Stackup {
         while j >= 0 && (j as usize) < self.layers.len() {
             match &self.layers[j as usize] {
                 StackLayer::Copper { .. } => {
-                    return (h > 0.0).then(|| (h, weighted / h));
+                    return (h > 0.0).then_some((h, weighted / h));
                 }
                 StackLayer::Dielectric {
                     thickness_mm,
