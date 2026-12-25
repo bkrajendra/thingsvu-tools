@@ -12,10 +12,12 @@ pub mod export;
 pub mod fab;
 pub mod freerouting;
 pub mod install;
+mod launch;
 pub mod library;
 pub mod netlist;
 pub mod pcb;
 mod run;
 
 pub use install::{discover, InstallSource, KicadInstall, KicadVersion};
+pub use launch::launch_path;
 pub use run::{CliError, CliOutput, LineHandler, RunControl};

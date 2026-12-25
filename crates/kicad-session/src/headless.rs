@@ -26,7 +26,7 @@ impl HeadlessServer {
         start_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<(Self, Client), ToolError> {
-        let mut command = Command::new(cli);
+        let mut command = Command::new(kicad_cli_runner::launch_path(cli));
         command
             .arg("api-server")
             .arg("--socket")

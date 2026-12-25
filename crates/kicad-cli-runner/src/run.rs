@@ -143,7 +143,7 @@ pub(crate) async fn run_controlled(
 /// process it started are ended (a router or exporter that hangs may have helpers of its own); if
 /// the returned future is dropped, the child is killed.
 pub(crate) async fn run(cli: &Path, args: &[OsString], timeout: Duration) -> Result<CliOutput, CliError> {
-    let mut command = tokio::process::Command::new(cli);
+    let mut command = tokio::process::Command::new(crate::launch_path(cli));
     command
         .args(args)
         .stdin(Stdio::null())
