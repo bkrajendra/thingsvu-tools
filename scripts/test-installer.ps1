@@ -152,6 +152,7 @@ try {
         Check ($text -match 'checksum verified') 'and checks it against the published checksums'
         $frConfig = Get-Content "$remote\fr\config.json" -Raw | ConvertFrom-Json
         Check ($frConfig.freerouting -like '*\freerouting\freerouting-cli\freerouting.exe' -and (Test-Path $frConfig.freerouting)) 'config.json names the unpacked executable'
+        Check ($frConfig.freeroutingVersion -eq '9.9.9') 'and its version'
         Check (-not $frConfig.java) 'and no Java, which the native build does not need'
         Check (-not (Test-Path "$remote\fr\bin\kicad-ai-mcp.exe")) '-FreeroutingOnly installs nothing else'
         [IO.File]::WriteAllText((Join-Path $served 'freerouting-cli-9.9.9-checksums.txt'), ('0' * 64) + "  $frZip`n")

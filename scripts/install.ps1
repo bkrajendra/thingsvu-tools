@@ -304,6 +304,7 @@ function Install-Freerouting {
     $configFile = Join-Path $dataDir 'config.json'
     $program = $null
     $java = $null
+    $routerVersion = $null
 
     # 1. A copy the user names.
     if ($FreeroutingPath) {
@@ -407,6 +408,7 @@ function Install-Freerouting {
                 }
                 $program = $jarPath
             }
+            $routerVersion = $release.tag_name -replace '^v', ''
         }
         finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
     }
@@ -420,6 +422,8 @@ function Install-Freerouting {
             foreach ($p in $old.PSObject.Properties) { $settings[$p.Name] = $p.Value }
         } catch { Write-Warning "Replacing an unreadable $configFile" }
     }
+    if ($routerVersion) { $settings['freeroutingVersion'] = $routerVersion }
+    elseif ($settings['freerouting'] -ne $program) { $settings.Remove('freeroutingVersion') }
     $settings['freerouting'] = $program
     if ($java) { $settings['java'] = $java } elseif ($settings.Contains('java')) { $settings.Remove('java') }
     $settings | ConvertTo-Json | Set-Content -Encoding UTF8 $configFile
