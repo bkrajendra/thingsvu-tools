@@ -34,6 +34,11 @@ If a run fails after building but before publishing, re-run it (**Actions > Rele
 | `thingsvu-tools-v<version>-linux-x64.tar.gz`, `…-linux-arm64.tar.gz` | The same for Linux |
 | `install.sh` | The macOS / Linux installer on its own: picks the archive for the machine, checks it against `SHA256SUMS.txt`, installs |
 | `SHA256SUMS.txt` | SHA-256 of every file above |
+| `SHA256SUMS.txt.minisig` | The [minisign](https://jedisct1.github.io/minisign/) signature of the checksums. [Tamra](https://github.com/bkrajendra/Tamra) checks it before it installs these tools |
+
+## The signing key
+
+The release signs `SHA256SUMS.txt` with the same key as Tamra's releases. It comes from the GitHub environment `release` of this repository, which only `main` may use, with the secrets `UPDATE_KEY` (the contents of the minisign secret key file) and `UPDATE_KEY_PASSWORD`. Without them the release stops before it publishes anything.
 
 ## Building the packages locally
 

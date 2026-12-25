@@ -162,6 +162,7 @@ check "it downloads the native command-line build" contains "$TEXT" "Downloading
 check 'and checks it against the published checksums' contains "$TEXT" 'checksum verified'
 FR_PROGRAM=$(json_get "$REMOTE/fr/config.json" freerouting)
 check 'config.json names the unpacked executable' test -x "$FR_PROGRAM"
+check 'and its version' test "$(json_get "$REMOTE/fr/config.json" freeroutingVersion)" = 9.9.9
 check 'and no Java, which the native build does not need' test -z "$(json_get "$REMOTE/fr/config.json" java)"
 check '--freerouting-only installs nothing else' not test -e "$REMOTE/fr/bin/kicad-ai-mcp"
 printf '%064d  %s\n' 0 "$FR_TAR" >"$SERVED/files/freerouting-cli-9.9.9-checksums.txt"

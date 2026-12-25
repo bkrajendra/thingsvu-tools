@@ -232,6 +232,10 @@ elif op == 'remove-server':
         print('absent'); sys.exit(0)
     del servers[args[0]]
 elif op == 'set-router':
+    if args[2]:
+        cfg['freeroutingVersion'] = args[2]
+    elif cfg.get('freerouting') != args[0]:
+        cfg.pop('freeroutingVersion', None)
     cfg['freerouting'] = args[0]
     if len(args) > 1 and args[1]:
         cfg['java'] = args[1]
@@ -265,6 +269,8 @@ function run(argv) {
         if (!servers || !servers.hasOwnProperty(args[0])) return 'absent';
         delete servers[args[0]];
     } else if (op === 'set-router') {
+        if (args[2]) cfg.freeroutingVersion = args[2];
+        else if (cfg.freerouting !== args[0]) delete cfg.freeroutingVersion;
         cfg.freerouting = args[0];
         if (args.length > 1 && args[1]) cfg.java = args[1]; else delete cfg.java;
     }
@@ -528,7 +534,7 @@ existing_freerouting() {
 
 install_freerouting() {
     mkdir -p "$DATA_DIR"
-    local config="$DATA_DIR/config.json" program='' java='' work target listing
+    local config="$DATA_DIR/config.json" program='' java='' version='' work target listing
     target="$DATA_DIR/freerouting"
 
     # 1. A copy the user names.
@@ -648,17 +654,18 @@ EOF
             fi
             program="$target/$jar_name"
         fi
+        version=${rtag#v}
         rm -rf "$work"
     fi
     [ -n "$program" ] || die 'No working Freerouting was found or installed.'
     if [ -n "$java" ]; then say "Using Freerouting: $program (Java: $java)"; else say "Using Freerouting: $program"; fi
 
-    case "$(json_edit "$config" set-router "$program" "$java")" in
+    case "$(json_edit "$config" set-router "$program" "$java" "$version")" in
         ok) ;;
         invalid)
             warn "Replacing an unreadable $config"
             rm -f "$config"
-            json_edit "$config" set-router "$program" "$java" >/dev/null ;;
+            json_edit "$config" set-router "$program" "$java" "$version" >/dev/null ;;
         *) die "Cannot write $config: no python3 found. Install python3, or write {\"freerouting\": \"$program\"} into it yourself." ;;
     esac
     say "Autorouting is on: $config names Freerouting. Restart your assistant to pick it up."

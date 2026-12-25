@@ -147,6 +147,7 @@ jobs:
     name: Tag and publish
     needs: [version, windows, unix]
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -158,6 +159,17 @@ jobs:
           cd staged
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign the checksums
+        env:
+          KEY: ${{ secrets.UPDATE_KEY }}
+          PASSWORD: ${{ secrets.UPDATE_KEY_PASSWORD }}
+        run: |
+          [[ -n $KEY ]] || { echo "::error::the environment 'release' lacks UPDATE_KEY"; exit 1; }
+          sudo apt-get install -y -q minisign > /dev/null
+          (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/update.key")
+          printf '%s\n' "$PASSWORD" | minisign -S -s "$RUNNER_TEMP/update.key" \
+            -m staged/SHA256SUMS.txt -t "thingsvu-tools ${{ needs.version.outputs.version }}"
+          rm "$RUNNER_TEMP/update.key"
       - name: Release notes
         run: |
           cat > notes.md <<'EOF'
@@ -193,6 +205,7 @@ jobs:
           | `install.sh` | The macOS / Linux installer on its own; it downloads and verifies the archive for your system |
           | `thingsvu-kicad-ai-pcm-v${{ needs.version.outputs.version }}.zip` | The KiCad plugin for the Plugin and Content Manager (Install from File), Windows; experimental |
           | `SHA256SUMS.txt` | Checksums of everything above |
+          | `SHA256SUMS.txt.minisig` | The signature of the checksums, which Tamra checks before it installs |
 
           ---
           EOF
