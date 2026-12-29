@@ -6,7 +6,8 @@
 //! orientation: the pads, drawings, and text inside it are sent back with their old places on the
 //! board, and KiCad keeps those. A footprint sent without them loses them. So a move turns and
 //! shifts every item of the footprint here first (the Phase 12 probe), and the read-back checks
-//! every pad.
+//! every pad. The outline of a zone inside a footprint is the exception: it is in the footprint's
+//! own coordinates and is sent back as it came.
 
 use std::time::{Duration, Instant};
 
@@ -453,10 +454,10 @@ impl Rigid {
                 }
                 *item = Any::from_msg(&t).map_err(encode)?;
             } else if url == Zone::type_url() {
+                // Unlike pads, drawings, and text, KiCad 11 sends the outline of a footprint's zone
+                // (an antenna keep-out, say) in the footprint's own coordinates, so it moves with
+                // the anchor; only the filled copper is on the board.
                 let mut z: Zone = item.to_msg().map_err(decode)?;
-                if let Some(o) = z.outline.as_mut() {
-                    self.poly(o);
-                }
                 for fill in &mut z.filled_polygons {
                     if let Some(s) = fill.shapes.as_mut() {
                         self.poly(s);
@@ -2207,4 +2208,70 @@ async fn restore_steps(
     report.footprints_restored = changed.len();
     update(client, header, changed.into_iter().cloned().collect()).await?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kicad_ipc::proto::kiapi::common::types::PolygonWithHoles;
+
+    fn mm(x: f64, y: f64) -> Vector2 {
+        Vector2 {
+            x_nm: (x * 1e6).round() as i64,
+            y_nm: (y * 1e6).round() as i64,
+        }
+    }
+
+    fn area(corners: &[(f64, f64)]) -> PolySet {
+        PolySet {
+            polygons: vec![PolygonWithHoles {
+                outline: Some(PolyLine {
+                    nodes: corners
+                        .iter()
+                        .map(|(x, y)| PolyLineNode {
+                            geometry: Some(poly_line_node::Geometry::Point(mm(*x, *y))),
+                        })
+                        .collect(),
+                    closed: true,
+                }),
+                holes: vec![],
+            }],
+        }
+    }
+
+    /// The ESP32-C3 module whose antenna keep-out was left off the board by a move.
+    #[test]
+    fn a_keep_out_in_a_footprint_stays_in_the_footprints_coordinates() {
+        let keep_out = Zone {
+            name: "antenna keepout".into(),
+            outline: Some(area(&[(6.6, -2.9), (-6.6, -2.9), (-6.6, -8.3), (6.6, -8.3)])),
+            ..Default::default()
+        };
+        let pad = Pad {
+            number: "1".into(),
+            position: Some(mm(14.1, 8.7)),
+            ..Default::default()
+        };
+        let mut module = FootprintInstance {
+            position: Some(mm(20.0, 10.0)),
+            definition: Some(Footprint {
+                items: vec![Any::from_msg(&pad).unwrap(), Any::from_msg(&keep_out).unwrap()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Rigid {
+            from: point(&mm(20.0, 10.0)),
+            to: point(&mm(136.3, 114.0)),
+            deg: -90.0,
+        }
+        .footprint(&mut module, "U1")
+        .unwrap();
+
+        assert_eq!(module.position, Some(mm(136.3, 114.0)));
+        let items = &module.definition.as_ref().unwrap().items;
+        // The pad is on the board: (-5.9, -1.3) from the anchor, turned by -90 degrees.
+        assert_eq!(items[0].to_msg::<Pad>().unwrap().position, Some(mm(137.6, 108.1)));
+        assert_eq!(items[1].to_msg::<Zone>().unwrap(), keep_out);
+    }
 }

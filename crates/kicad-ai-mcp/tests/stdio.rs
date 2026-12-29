@@ -2180,6 +2180,99 @@ fn footprint<'a>(list: &'a Value, reference: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {reference} in {list}"))
 }
 
+/// Where a board's only keep-out is, as `pcb_mechanical_info` has it: left, top, right, bottom.
+async fn keep_out_box(mcp: &mut Mcp, id: &Value) -> [f64; 4] {
+    let info = mcp.call("pcb_mechanical_info", json!({ "session_id": id })).await;
+    let areas = info["result"]["keepouts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no keep-outs in {info}"));
+    assert_eq!(areas.len(), 1, "{info}");
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for p in areas[0]["polygon"].as_array().unwrap() {
+        let (x, y) = (p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    b.map(|v| (v * 1000.0).round() / 1000.0)
+}
+
+/// The keep-out inside a footprint (a module's antenna) goes where the footprint goes: moved,
+/// turned, and flipped.
+#[tokio::test]
+async fn live_a_keep_out_moves_with_its_footprint() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("keep-out", false);
+    let module = r#"(footprint "rf:Module" (layer "F.Cu") (uuid "11111111-2222-4333-8444-555555555555")
+        (transform (translate 60 60) (rotate 0) (scale 1 1))
+        (property "Reference" "U9" (at 0 9 0) (layer "F.SilkS")) (attr smd)
+        (pad "1" smd rect (at -5.9 -1.3) (size 0.8 0.4) (layers "F.Cu" "F.Mask" "F.Paste"))
+        (zone (layers "F.Cu" "B.Cu") (name "antenna") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25)
+          (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed))
+          (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+          (polygon (pts (xy 6.6 -2.9) (xy -6.6 -2.9) (xy -6.6 -8.3) (xy 6.6 -8.3)))))"#;
+    let board = std::fs::read_to_string(&pcb).unwrap();
+    let board = board.trim_end().strip_suffix(')').unwrap();
+    std::fs::write(&pcb, format!("{board}\n{module}\n)\n")).unwrap();
+
+    let mut mcp = Mcp::start().await;
+    let key = |n: &str| format!("keep-out-{n}-{}", std::process::id());
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let id = opened["result"]["session_id"].clone();
+    assert_eq!(keep_out_box(&mut mcp, &id).await, [53.4, 51.7, 66.6, 57.1]);
+
+    for (step, to, want) in [
+        (
+            "move",
+            json!({ "reference": "U9", "x_mm": 100, "y_mm": 80 }),
+            [93.4, 71.7, 106.6, 77.1],
+        ),
+        // The antenna, above the module's middle, is right of it after a turn by -90 degrees.
+        (
+            "turn",
+            json!({ "reference": "U9", "x_mm": 120, "y_mm": 70, "rotation_deg": -90 }),
+            [122.9, 63.4, 128.3, 76.6],
+        ),
+    ] {
+        let plan = mcp
+            .call("pcb_move_plan", json!({ "session_id": id, "moves": [to] }))
+            .await;
+        let applied = apply_board(&mut mcp, &id, &plan, &key(step)).await;
+        assert_eq!(applied["result"]["verified"], true, "{applied}");
+        assert_eq!(keep_out_box(&mut mcp, &id).await, want, "{step}");
+    }
+    // A flip mirrors it with the pads, and a move of the flipped module takes it along.
+    let plan = mcp
+        .call(
+            "pcb_move_plan",
+            json!({ "session_id": id, "moves": [{ "reference": "U9", "side": "back" }] }),
+        )
+        .await;
+    let applied = apply_board(&mut mcp, &id, &plan, &key("flip")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let flipped = keep_out_box(&mut mcp, &id).await;
+    println!("FLIPPED {flipped:?}");
+    let plan = mcp
+        .call(
+            "pcb_move_plan",
+            json!({ "session_id": id, "moves": [{ "reference": "U9", "dx_mm": -20, "dy_mm": 5 }] }),
+        )
+        .await;
+    let applied = apply_board(&mut mcp, &id, &plan, &key("back")).await;
+    assert_eq!(applied["result"]["verified"], true, "{applied}");
+    let [l, t, r, b] = flipped;
+    let moved = keep_out_box(&mut mcp, &id).await;
+    for (now, want) in moved.iter().zip([l - 20.0, t + 5.0, r - 20.0, b + 5.0]) {
+        assert!((now - want).abs() < 0.002, "{flipped:?} {moved:?}");
+    }
+    mcp.call("pcb_close", json!({ "session_id": id, "discard_unsaved": true }))
+        .await;
+}
+
 /// An outline with mounting holes, then footprints moved, turned, flipped, and locked; each plan
 /// applied, read back, saved, and read again from the file.
 #[tokio::test]

@@ -158,7 +158,14 @@ fn footprint(item: &Node, table: &BTreeMap<i64, String>, facts: &mut FabFacts) {
                     facts.holes.push(h);
                 }
             }
-            Some("zone") => facts.keepouts.extend(keepout(child, Some(&reference))),
+            Some("zone") => facts.keepouts.extend(keepout(child, Some(&reference)).map(|mut k| {
+                // KiCad 11 files (with a `transform`) keep a footprint's rule areas in the
+                // footprint's own coordinates; older files have them on the board.
+                if item.child("transform").is_some() {
+                    k.outline = k.outline.into_iter().map(place).collect();
+                }
+                k
+            })),
             Some("property" | "fp_text") if is_silk(&layer_of(child)) && !is_hidden(child) => {
                 let what = match child.head() {
                     Some("property") => format!("{} field", child.arg_text(0).unwrap_or("text")),
@@ -361,7 +368,7 @@ mod tests {
               (pad "1" thru_hole oval (at 1 0) (size 1 2) (drill oval 0.6 1.2) (layers "*.Cu") (net "GND"))
               (fp_line (start 0 0) (end 2 0) (stroke (width 0.1)) (layer "Edge.Cuts"))
               (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (pads allowed)
-                (copperpour not_allowed) (footprints allowed)) (polygon (pts (xy 18 0) (xy 22 0) (xy 22 4)))))
+                (copperpour not_allowed) (footprints allowed)) (polygon (pts (xy -2 -8) (xy 2 -8) (xy 2 -4)))))
             (via (at 1 1) (size 0.6) (drill 0.3) (net "GND"))
             (gr_line (start 0 0) (end 30 0) (layer "Edge.Cuts"))
             (gr_arc (start 30 0) (mid 31 1) (end 30 2) (layer "Edge.Cuts"))
@@ -392,9 +399,20 @@ mod tests {
         let k = &facts.keepouts[0];
         assert_eq!(k.name, "U1 rule area");
         assert_eq!(k.forbids, ["tracks", "vias", "copperpour"]);
-        assert_eq!(k.outline[0], p(18.0, 0.0), "rule areas are in board coordinates");
+        // Placed like the line above: a quarter turn around (20, 10).
+        assert_eq!(k.outline, [p(12.0, 12.0), p(12.0, 8.0), p(16.0, 8.0)]);
         // H1's reference is hidden; U1's and the board text count.
         let silk: Vec<_> = facts.silk.iter().map(|s| (s.owner.clone(), s.what.as_str())).collect();
         assert_eq!(silk, [(Some("U1".into()), "Reference field"), (None, "gr_text")]);
+    }
+    #[test]
+    fn a_footprints_rule_area_in_a_kicad_10_file_is_already_on_the_board() {
+        let text = r#"(kicad_pcb (version 20260206)
+            (footprint "RF:Module" (layer "F.Cu") (at 20 10 90)
+              (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS"))
+              (zone (layers "F.Cu") (keepout (copperpour not_allowed))
+                (polygon (pts (xy 18 0) (xy 22 0) (xy 22 4))))))"#;
+        let facts = read_fab_facts(text).unwrap();
+        assert_eq!(facts.keepouts[0].outline, [p(18.0, 0.0), p(22.0, 0.0), p(22.0, 4.0)]);
     }
 }
