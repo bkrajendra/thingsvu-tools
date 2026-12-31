@@ -13,7 +13,7 @@ Every tool the MCP server offers. For what to ask, see [usage.md](usage.md); for
 | `sch_sheet_plan` | Add sub-sheets (a new file, or another instance of one in use), add or remove their pins, sync pins from the labels inside, move, resize, rename, remove, and connect a sheet pin to a net on the parent |
 | `sch_annotate_plan` | Give every part its own reference across sheets: repeated and unannotated ones by default, or all (`renumber_all`); the page times 100 (R301 on page 3) or the first free number |
 | `sch_plan_changes` | Turn a circuit (parts and nets) into an exact, reviewable plan: parts with their fields, nets, `no_connects` on unused pins, and `power_flags` on nets a power input needs driven. Changes nothing; on a sub-sheet with `sheet`, where nets marked as ports get a hierarchical or global label |
-| `sch_apply_plan` | Apply a plan you confirmed (new circuit or tidy), verify it against KiCad, and report any difference |
+| `sch_apply_plan` | Apply a plan you confirmed (new circuit or tidy), verify it against KiCad, and report any difference. `save: true` then saves it, and `check: true` runs ERC before and after and lists only the violations that are new, see [Apply, save, and check in one call](#apply-save-and-check-in-one-call) |
 | `design_readiness` | Is the design done? One verdict for the whole design and one per stage (schematic, parts, placement, routing, rules, fabrication, safety): **ready** (every check ran, nothing blocks, every warning fixed or accepted), **candidate** (warnings remain or a check could not run), **blocked** (each finding with its stage, the tool that fixes it, and whether retrying helps), or **needs input** (an undeclared mains or battery net, a part with no value). Runs the schematic, BOM, and board reviews, lists every check and whether it ran, and the next three things to do. It covers those checks only, never more. Read-only |
 | `readiness_accept` | Accept a warning you have looked at and decided is fine, with your reason; kept in `.thingsvu/accepted.json` and listed in every verdict, and it lapses when the part or net changes. Blocking findings cannot be accepted, and hazards are declared instead |
 | `journal_list` | The project's journal (`.thingsvu/journal.jsonl`): every applied plan with its checks, DRC before and after, what the server assumed and skipped, the KiCad version, and the files' hashes; recorded reviews and accepted warnings. Filter by tool, kind, date, or part or net |
@@ -46,7 +46,7 @@ Every tool the MCP server offers. For what to ask, see [usage.md](usage.md); for
 | `pcb_list_drawings` | The drawings and text on the board itself (not in footprints): lines, rectangles, circles, arcs, polygons, and text, with layer, points, line width, fill, and lock; narrowed by layers and kinds |
 | `pcb_run_drc` / `pcb_render` | Design rules check (zones refilled first; counts by type, with `summary_only`, `severity`, `types`, and `limit` to keep a big board readable; unrouted connections) and a 3D picture of the board, from any side, isometric, or turned and zoomed as asked |
 | `pcb_review` | What stands out: overlaps, parts outside the outline, no outline, schematic and board that disagree, far connectors and decoupling capacitors, DRC; with a live board also signals over gaps in their ground, sparse stitching and layer changes with no return via, and tracks too narrow for the currents given (IPC-2221); nets and parts that look like mains, high voltage, or a battery and are not declared; and the board's readiness verdict |
-| `pcb_update_from_schematic_plan` / `pcb_apply_plan` | Update the board from its schematic: a dry run first, then apply after you confirm; every footprint and pad net is checked afterwards |
+| `pcb_update_from_schematic_plan` / `pcb_apply_plan` | Update the board from its schematic: a dry run first, then apply after you confirm; every footprint and pad net is checked afterwards. `pcb_apply_plan` takes `save: true` and `check: true` (DRC, new violations only), see [Apply, save, and check in one call](#apply-save-and-check-in-one-call) |
 | `pcb_outline_plan` | A board outline (rectangle, rounded corners) of a given size or fitted around the parts, with mounting holes in the corners or at given places; applied with `pcb_apply_plan` |
 | `pcb_footprint_edit_plan` | Change a placed footprint's pads and text without touching the library: a pad's hole, copper size, zone connection, and the angle of its thermal spokes; the reference or value text's layer, height, stroke, place, turn, and visibility; its 3D models (add, remove, or change the file, offset, turn, scale, and opacity). Refuses nonsense (a hole on a surface-mount pad, a hole as large as the copper), warns about a thin ring or unprintable silkscreen; applied with `pcb_apply_plan`, every pad and text read back, DRC before and after, rolled back if it gets worse |
 | `pcb_footprint_update_plan` | Replace placed footprints from the library: a footprint takes its library copy again (after a hand edit or a library change), or another library footprint, and `mismatched: true` takes every footprint DRC finds different from its library copy. Place, turn, side, lock, reference, value, fields, and attributes stay, and each new pad keeps the net of the old pad of its number; a pad on a net that the new footprint lacks is refused unless allowed. Applied with `pcb_apply_plan`, every pad read back, DRC before and after, rolled back if it gets worse |
@@ -72,12 +72,49 @@ Every tool the MCP server offers. For what to ask, see [usage.md](usage.md); for
 | `job_status` / `job_wait` / `job_cancel` | Follow long work started with `background: true` (`pcb_autoroute_plan`, `pcb_run_drc`, `pcb_export`, `pcb_fab_package`, `pcb_render`): its progress, its result when done (`job_wait` blocks up to 50 s a call), or stop it (the router and every process it started end) |
 | `pcb_autoroute_plan` | Route the board with Freerouting (optional, when configured), all nets or only some (`nets`, `exclude_nets`), keeping what is drawn (`keep_existing`, default) or ripping up the unlocked tracks of the nets it routes (`keep_existing: false`), or only one rectangle (`area`) for the last open connections: nothing outside it changes, and there is no plan unless fewer stay open; net classes give nets their widths; at the time limit the router stops and the plan holds what it had routed, marked `partial`, with the connections left; tracks of the router that break a rule are taken out again on applying and listed: the router's result first (wires narrower than the board's minimum are widened), then KiCad's import, dangling vias removed, checked with DRC before and after |
 | `pcb_export` | Gerbers, drill, positions, STEP, PDF/SVG plots, the mechanical model, IPC-2581, ODB++, and an IPC-D-356 test netlist, into the project, after the pre-export checks; every file read back |
-| `pcb_fab_package` | The files a board house needs (Gerber zip, BOM, CPL; JLCPCB, PCBWay, or generic columns) and one zip with all of them and the checks report |
+| `pcb_fab_package` | The files a board house needs (Gerber zip, BOM, CPL; JLCPCB, PCBWay, or generic columns) and one zip with all of them and the checks report. The finished files are compared with the board first, and the report names the board and sheets they were made from, see [The manufacturing package](#the-manufacturing-package) |
 | `pcb_mechanical_info` | Outline, thickness, mounting holes, keep-outs, connectors and the edge each faces, and part heights, for enclosure design. Read-only |
 | `pcb_place_plan` | Place the footprints inside the outline (main IC central, connectors on edges, decoupling beside its pins, no overlaps), with hints keep, place, near, edge, groups, side, only; measured before and after; applied with `pcb_apply_plan` |
 | `sch_set_field` | Change one part's value or footprint |
 | `sch_save` | Save the schematic |
-| `sch_run_erc` | Electrical rules check |
+| `sch_run_erc` | Electrical rules check, with the project's own libraries |
 | `sch_export_netlist` | Write a KiCad netlist |
 | `sch_render` | A PNG of the schematic or one of its sheets (`sheet`), cropped to the drawing by default (or the whole page), sized by width or zoom; renders a locked file from a read-only session |
 | `sch_create_demo_circuit` | A two-resistor demo for a quick end-to-end check |
+
+## Apply, save, and check in one call
+
+`sch_apply_plan` and `pcb_apply_plan` take two switches, both off by default:
+
+- **`save: true`** writes the change to its file. `saved` gives the file, its SHA-256, and every design file that changed. A board's pours are refilled first.
+- **`check: true`** runs ERC (schematic) or DRC (board) before and after the change. `check.new_errors` and `check.new_warnings` hold only what was not there before. What a design already had is counted, not repeated.
+
+The order is apply, verify, save, check. A change that was taken back or did not verify is not saved, and says so (`not_run`). A new violation does not undo the change: it is listed, and you decide. If the change went in but the save or the check failed, the result is `partial` and names the step. The same call again with the same `idempotency_key` returns the first answer and changes nothing.
+
+## The manufacturing package
+
+`pcb_fab_package` makes every file in a temporary folder, reads them back, and copies them into the project only when they agree with the board and with each other:
+
+| Check | What it wants |
+|---|---|
+| package layers | A complete Gerber for every copper layer, both solder masks, and one outline, all from the same project |
+| package outline | The Gerber outline has the board's corners and size |
+| package holes | The drill files have every hole of the board at its place, with its size and plating, and no others |
+| package parts | The BOM and the placement file name the same parts. Do-not-populate and similar settings explain a difference |
+
+A missing layer, a drill file that does not fit, or the outline of another board is always refused. A difference in parts can be accepted like the other checks before export, and the report says so.
+
+The checks report has a `package` block: when it was made, the SHA-256 of the board, of every sheet, and of each file. If the board has unsaved changes, there is no file that matches, so its hash is `null` with the reason: save first when you want to trace an order back to its design.
+
+## Only some of the tools
+
+`--tools <groups>` serves only the named groups, separated by commas. Other tools are not listed and are refused when called. An unknown name ends the program with an error.
+
+| Group | Tools |
+|---|---|
+| `schematic` | `sch_*`, `sym_*`, `fp_*`, `bom_*`, `parts_*`, `readiness_accept` |
+| `board` | `pcb_*`, `fp_*`, `readiness_accept` |
+| `library` | `lib_*`, `sym_*`, `fp_*`, `parts_*` |
+| `review` | Only tools that read, no plans. Goes with no other group, and always works as with `--read-only` |
+
+The first three also have the session, checkpoint, job, journal, and readiness verdict tools.

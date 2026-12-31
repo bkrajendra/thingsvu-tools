@@ -13,7 +13,7 @@ use crate::geometry::{Nm, Point, Rect};
 /// One drawing on `Edge.Cuts`, on the board or inside a footprint.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum EdgeShape {
-    /// A line or arc, which must meet others end to end.
+    /// A line, arc, or curve, which must meet others end to end.
     Open { start: Point, end: Point },
     /// A rectangle, circle, or polygon: closed by itself.
     Closed { bounds: Rect },
@@ -100,6 +100,8 @@ impl FootprintFacts {
 pub struct FabFacts {
     pub thickness: Option<Nm>,
     pub edges: Vec<EdgeShape>,
+    /// An arc or curve is among the edges, which may reach further than its ends.
+    pub curved_edges: bool,
     pub silk: Vec<SilkItem>,
     pub holes: Vec<Hole>,
     pub keepouts: Vec<Keepout>,

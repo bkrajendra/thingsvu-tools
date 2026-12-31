@@ -6884,8 +6884,53 @@ async fn live_board_is_exported() {
     );
     assert_eq!(m["components"].as_array().unwrap().len(), 11);
 
+    // The package, with the open connections accepted: tied to no file while the board is unsaved,
+    // and to the saved one after.
+    let package = json!({ "session_id": id, "accept_problems": true, "acceptance_note": "test: not routed" });
+    let unsaved = mcp.call("pcb_fab_package", package.clone()).await;
+    println!(
+        "PACKAGE UNSAVED {} {}",
+        unsaved["result"]["verification"], unsaved["result"]["made_from"]
+    );
+    assert_eq!(unsaved["result_state"], "done", "{unsaved}");
+    assert_eq!(
+        unsaved["result"]["made_from"]["board"]["sha256"],
+        Value::Null,
+        "{unsaved}"
+    );
+    assert!(unsaved["warnings"].to_string().contains("pcb_save"), "{unsaved}");
+    mcp.call("pcb_save", json!({ "session_id": id })).await;
+    let saved = mcp.call("pcb_fab_package", package).await;
+    assert_eq!(saved["result_state"], "done", "{saved}");
+    let read_report = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(fab.join("regulator-checks.json")).unwrap()).unwrap()
+    };
+    let made = read_report()["package"].clone();
+    println!("PACKAGE SAVED {made}");
+    assert_eq!(made["made_from"]["board"]["sha256"], sha256_of(&pcb).as_str(), "{made}");
+    assert_eq!(
+        made["made_from"]["sheets"],
+        json!([{ "file": "regulator.kicad_sch", "sha256": sha256_of(&pcb.with_extension("kicad_sch")), "why": null }])
+    );
+    for f in made["files"].as_array().unwrap() {
+        assert_eq!(
+            f["sha256"],
+            sha256_of(&fab.join(f["path"].as_str().unwrap())).as_str(),
+            "{f}"
+        );
+    }
+    let bom = std::fs::read_to_string(fab.join("regulator-bom.csv")).unwrap();
+    println!("PACKAGE BOM {bom}");
+    // A later export of one kind keeps what the package was made from.
+    mcp.call(
+        "pcb_export",
+        json!({ "session_id": id, "outputs": ["mechanical"], "accept_problems": true }),
+    )
+    .await;
+    assert_eq!(read_report()["package"], made);
+
     if !freerouting_configured() {
-        eprintln!("the package part needs Freerouting (install.ps1 -FreeroutingOnly)");
+        eprintln!("the rest needs Freerouting (install.ps1 -FreeroutingOnly)");
         return;
     }
     let plan = mcp
@@ -11047,6 +11092,31 @@ async fn live_imported_regulator_passes_erc() {
         .filter(|v| v["severity"] == "error")
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
+    // The project's own libraries are found, although the checks run on a copy elsewhere.
+    assert!(!erc.to_string().contains("lib_symbol_issues"), "{erc}");
+    let pcb = dir.join("reg.kicad_pcb");
+    let parts = std::fs::read_dir(dir.join("libraries/thingsvu.pretty")).unwrap();
+    let part = parts.flatten().next().unwrap().path();
+    let part = part.file_stem().unwrap().to_string_lossy();
+    std::fs::write(
+        &pcb,
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+  (footprint "thingsvu:TV-LDO33" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111") (at 100 100)
+    (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS") (uuid "22222222-2222-4222-8222-222222222222"))
+    (property "Value" "x" (at 0 0 0) (layer "F.Fab") (uuid "33333333-3333-4333-8333-333333333333"))
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "44444444-4444-4444-8444-444444444444"))))"#
+            .replace("thingsvu:TV-LDO33", &format!("thingsvu:{part}")),
+    )
+    .unwrap();
+    let board = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "file" }))
+        .await;
+    let drc = mcp
+        .call("pcb_run_drc", json!({ "session_id": board["result"]["session_id"] }))
+        .await;
+    println!("P27 regulator DRC {}", drc["result"]["by_type"]);
+    assert_eq!(drc["ok"], true, "{drc}");
+    assert!(!drc.to_string().contains("lib_footprint_issues"), "{drc}");
     mcp.call("session_close", json!({ "session_id": id, "discard_unsaved": true }))
         .await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -11441,4 +11511,273 @@ async fn live_the_journal_keeps_the_demo_circuit_and_a_move() {
     let why = "DRC before and after: not made for this kind of change";
     assert_eq!(entries[1]["skipped"], json!([why]), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sha256_of(path: &std::path::Path) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A plan applied, saved, and checked in one call, on both kinds of schematic session.
+#[tokio::test]
+async fn live_a_schematic_apply_saves_and_checks() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    for provider in ["file", "headless"] {
+        let dir = std::env::temp_dir().join(format!("thingsvu-mcp-apply-save-{provider}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.kicad_sch");
+        let mut mcp = Mcp::start().await;
+        let opened = mcp
+            .call(
+                "session_open",
+                json!({ "schematic_path": file, "create": true, "provider": provider }),
+            )
+            .await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let id = opened["result"]["session_id"].clone();
+        // R1 and R2 share MID; their other ends hang on nets with one pin.
+        let circuit = json!({ "schema_version": 1, "name": "divider",
+            "components": [
+                { "id": "r1", "library_id": "Device:R", "value": "10k", "reference_preference": "R1" },
+                { "id": "r2", "library_id": "Device:R", "value": "10k", "reference_preference": "R2" }],
+            "nets": [
+                { "name": "VIN", "pins": [{ "component_id": "r1", "pin_number": "1" }] },
+                { "name": "MID", "pins": [{ "component_id": "r1", "pin_number": "2" }, { "component_id": "r2", "pin_number": "1" }] },
+                { "name": "LOW", "pins": [{ "component_id": "r2", "pin_number": "2" }] }] });
+        let plan = mcp
+            .call("sch_plan_changes", json!({ "session": id, "circuit": circuit }))
+            .await;
+        assert_eq!(plan["result"]["can_apply"], true, "{plan}");
+        let apply = json!({ "session": id, "plan_id": plan["result"]["plan_id"], "confirm": true,
+            "idempotency_key": "apply-save-1", "save": true, "check": true });
+        let applied = mcp.call("sch_apply_plan", apply.clone()).await;
+        println!(
+            "APPLY SAVE {provider} {} {}",
+            applied["result"]["save"], applied["result"]["check"]
+        );
+        assert_eq!(applied["result_state"], "done", "{applied}");
+        assert_eq!(applied["result"]["save"]["state"], "saved", "{applied}");
+        assert_eq!(
+            applied["result"]["save"]["sha256"],
+            sha256_of(&file).as_str(),
+            "{applied}"
+        );
+        assert!(
+            applied["result"]["save"]["changed"].to_string().contains("a.kicad_sch"),
+            "{applied}"
+        );
+        let check = &applied["result"]["check"];
+        assert_eq!(
+            (&check["state"], &check["known"]),
+            (&json!("done"), &json!(0)),
+            "{applied}"
+        );
+        assert!(
+            check["new_warnings"].as_u64().unwrap() + check["new_errors"].as_u64().unwrap() > 0,
+            "{applied}"
+        );
+
+        // The same key again: the same answer, and the file stays as it is.
+        let before = sha256_of(&file);
+        let again = mcp.call("sch_apply_plan", apply).await;
+        assert!(again["warnings"].to_string().contains("replayed"), "{again}");
+        assert_eq!(again["result"], applied["result"]);
+        assert_eq!(sha256_of(&file), before);
+
+        // A second change that leaves the old findings: they are counted, not listed.
+        let id_ = &id;
+        let fields = mcp
+            .call(
+                "sch_set_fields_plan",
+                json!({ "session": id_, "edits": [{ "reference": "R1", "fields": { "MPN": "RC0603" } }] }),
+            )
+            .await;
+        assert_eq!(fields["ok"], true, "{fields}");
+        let applied = mcp
+            .call(
+                "sch_apply_plan",
+                json!({ "session": id, "plan_id": fields["result"]["plan_id"], "confirm": true,
+                        "idempotency_key": "apply-save-2", "check": true }),
+            )
+            .await;
+        let check = &applied["result"]["check"];
+        assert_eq!(check["new"], json!([]), "{applied}");
+        assert!(check["known"].as_u64().unwrap() > 0, "{applied}");
+        assert!(applied["result"].get("save").is_none(), "{applied}");
+        mcp.call("session_close", json!({ "session": id, "discard_unsaved": true }))
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The same for a board: a move, which has no DRC of its own, an outline, which has, and an
+/// outline that is taken back.
+#[tokio::test]
+async fn live_a_board_apply_saves_and_checks() {
+    if std::env::var("KICAD_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: set KICAD_LIVE=1");
+        return;
+    }
+    let pcb = board_fixture("apply-save", false);
+    let mut mcp = Mcp::start().await;
+    let opened = mcp
+        .call("pcb_open", json!({ "pcb_path": pcb, "provider": "headless" }))
+        .await;
+    let id = opened["result"]["session_id"].clone();
+    let apply = |plan: &Value, key: &str| {
+        json!({ "session": id, "plan_id": plan["result"]["plan_id"], "confirm": true,
+                "idempotency_key": format!("board-apply-save-{key}"), "save": true, "check": true })
+    };
+
+    let plan = mcp
+        .call("pcb_outline_plan", json!({ "session": id, "margin_mm": 8 }))
+        .await;
+    let call = apply(&plan, "outline");
+    let applied = mcp.call("pcb_apply_plan", call.clone()).await;
+    println!(
+        "BOARD OUTLINE {} {}",
+        applied["result"]["save"], applied["result"]["check"]
+    );
+    assert_eq!(applied["result_state"], "done", "{applied}");
+    assert_eq!(
+        applied["result"]["save"]["sha256"],
+        sha256_of(&pcb).as_str(),
+        "{applied}"
+    );
+    assert_eq!(applied["result"]["check"]["state"], "done", "{applied}");
+    assert!(applied["result"]["drc"].get("new_violations").is_none(), "{applied}");
+    assert!(applied["result"]["drc"].get("check").is_none(), "{applied}");
+    assert!(!applied["result"]["next"].to_string().contains("pcb_save"), "{applied}");
+    let again = mcp.call("pcb_apply_plan", call).await;
+    assert_eq!(again["ok"], true, "{again}");
+    assert!(again["warnings"].to_string().contains("replayed"), "{again}");
+    // Another key for a plan that was applied is still refused.
+    let other = mcp.call("pcb_apply_plan", apply(&plan, "other")).await;
+    assert_eq!(other["error"]["code"], "STALE_PLAN", "{other}");
+
+    let plan = mcp
+        .call(
+            "pcb_move_plan",
+            json!({ "session": id, "moves": [{ "reference": "J1", "dx_mm": 0.5, "dy_mm": 0.0 }] }),
+        )
+        .await;
+    let applied = mcp.call("pcb_apply_plan", apply(&plan, "move")).await;
+    println!(
+        "BOARD MOVE {} {}",
+        applied["result"]["save"], applied["result"]["check"]
+    );
+    assert_eq!(applied["result"]["check"]["state"], "done", "{applied}");
+    assert_eq!(
+        applied["result"]["save"]["sha256"],
+        sha256_of(&pcb).as_str(),
+        "{applied}"
+    );
+    // Its journal entry has the DRC that was made for the check.
+    let journal = std::fs::read_to_string(pcb.parent().unwrap().join(".thingsvu/journal.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert!(last["skipped"].as_array().is_none_or(|s| s.is_empty()), "{last}");
+
+    let before = sha256_of(&pcb);
+    let plan = mcp
+        .call(
+            "pcb_outline_plan",
+            json!({ "session": id, "replace": true, "width_mm": 8, "height_mm": 6 }),
+        )
+        .await;
+    let applied = mcp.call("pcb_apply_plan", apply(&plan, "small")).await;
+    assert_eq!(applied["result_state"], "rejected", "{applied}");
+    assert_eq!(applied["result"]["save"]["state"], "not_run", "{applied}");
+    assert_eq!(applied["result"]["check"]["state"], "not_run", "{applied}");
+    assert_eq!(sha256_of(&pcb), before, "a change that was taken back is not saved");
+    mcp.call("pcb_close", json!({ "session": id, "discard_unsaved": true }))
+        .await;
+}
+
+async fn tool_names(mcp: &mut Mcp) -> Vec<String> {
+    let tools = mcp.request("tools/list", json!({})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// `--tools`: what is left out is not run either, and a reviewer can write nothing.
+#[tokio::test]
+async fn groups_of_tools_are_served_alone() {
+    let all = tool_names(&mut Mcp::start().await).await;
+    let mut covered = std::collections::BTreeSet::new();
+    for group in ["schematic", "board", "library"] {
+        let mut mcp = Mcp::start_with(&["--tools", group]).await;
+        assert!(
+            mcp.instructions.starts_with("Only the tools for"),
+            "{}",
+            mcp.instructions
+        );
+        let names = tool_names(&mut mcp).await;
+        assert!(names.len() < all.len(), "{group}");
+        covered.extend(names);
+    }
+    assert_eq!(covered.len(), all.len(), "every tool is in a group");
+
+    let mut mcp = Mcp::start_with(&["--tools", "review"]).await;
+    let names = tool_names(&mut mcp).await;
+    assert_eq!(names.len(), 45, "every name in the group is a tool: {names:?}");
+    for w in [
+        "_plan",
+        "_save",
+        "_export",
+        "_package",
+        "_create",
+        "_restore",
+        "_accept",
+        "_set_field",
+        "_reload",
+    ] {
+        assert!(!names.iter().any(|n| n.ends_with(w)), "{w}: {names:?}");
+    }
+    let named = |w: &&str| ["sch_", "pcb_", "bom_", "session_"].iter().any(|p| w.starts_with(p));
+    let words = mcp.instructions.clone();
+    for w in words
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(named)
+    {
+        assert!(
+            names.iter().any(|n| n == w),
+            "the instructions name {w}, which is not served"
+        );
+    }
+    let refused = mcp
+        .request(
+            "tools/call",
+            json!({ "name": "pcb_save", "arguments": { "session": "x" } }),
+        )
+        .await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    let record = mcp
+        .call("design_readiness", json!({ "session": "x", "record": true }))
+        .await;
+    assert_eq!(record["error"]["code"], "READ_ONLY_MODE", "{record}");
+    let create = mcp
+        .call(
+            "session_open",
+            json!({ "schematic_path": std::env::temp_dir().join("never.kicad_sch"), "create": true }),
+        )
+        .await;
+    assert_eq!(create["ok"], false, "{create}");
+
+    for wrong in ["reviews", "review,board"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kicad-ai-mcp"))
+            .args(["--tools", wrong])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--tools:"), "{wrong}");
+    }
 }

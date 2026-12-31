@@ -20,6 +20,7 @@ pub mod diff_pairs;
 pub mod edits;
 pub mod estimates;
 pub mod fab;
+pub mod fab_package;
 pub mod findings;
 pub mod footprint;
 pub mod footprint_edit;

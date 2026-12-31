@@ -59,6 +59,12 @@ fn text_box(center: Point, text: &str, node: &Node) -> Option<Rect> {
     ])
 }
 
+/// Whether a drawing can reach further than its ends.
+fn is_curved(item: &Node) -> bool {
+    item.head()
+        .is_some_and(|h| h.ends_with("_arc") || h.ends_with("_curve"))
+}
+
 fn edge_shape(item: &Node, place: impl Fn(Point) -> Point) -> Option<EdgeShape> {
     let head = item.head()?;
     if head.ends_with("_line") || head.ends_with("_arc") {
@@ -67,6 +73,13 @@ fn edge_shape(item: &Node, place: impl Fn(Point) -> Point) -> Option<EdgeShape> 
         return Some(EdgeShape::Open { start, end });
     }
     let points: Vec<Point> = shape_points(item).into_iter().map(place).collect();
+    if head.ends_with("_curve") {
+        // Its first and last points are its ends; the two between only pull at it.
+        return Some(EdgeShape::Open {
+            start: *points.first()?,
+            end: *points.last()?,
+        });
+    }
     Some(EdgeShape::Closed {
         bounds: Rect::from_points(points)?,
     })
@@ -188,12 +201,13 @@ fn footprint(item: &Node, table: &BTreeMap<i64, String>, facts: &mut FabFacts) {
                     });
                 }
             }
-            Some(head @ ("fp_line" | "fp_rect" | "fp_arc" | "fp_circle" | "fp_poly")) => {
+            Some(head @ ("fp_line" | "fp_rect" | "fp_arc" | "fp_circle" | "fp_poly" | "fp_curve")) => {
                 let layer = layer_of(child);
                 if layer.ends_with(".CrtYd") {
                     courtyard.extend(shape_points(child));
                 } else if layer == "Edge.Cuts" {
                     facts.edges.extend(edge_shape(child, place));
+                    facts.curved_edges |= is_curved(child);
                 } else if is_silk(&layer) {
                     let points: Vec<Point> = shape_points(child).into_iter().map(place).collect();
                     if let Some(r) = Rect::from_points(points) {
@@ -284,6 +298,7 @@ pub fn read_fab_facts(text: &str) -> Result<FabFacts, BoardError> {
                 let layer = layer_of(item);
                 if layer == "Edge.Cuts" {
                     facts.edges.extend(edge_shape(item, |p| p));
+                    facts.curved_edges |= is_curved(item);
                 } else if is_silk(&layer) {
                     if let Some(r) = Rect::from_points(shape_points(item)) {
                         facts.silk.push(SilkItem {

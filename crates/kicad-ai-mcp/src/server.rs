@@ -20,7 +20,10 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::envelope;
 use crate::plans::{plan_view, stroke_view, PlanStore, StoredPlan};
+use crate::tool_groups::{self, ToolGroup};
 
+#[path = "apply_tools.rs"]
+mod apply_tools;
 #[path = "checkpoint_tools.rs"]
 mod checkpoint_tools;
 #[path = "fab_tools.rs"]
@@ -60,7 +63,8 @@ has open) use the file provider, which edits the file itself and checks the resu
 before replacing it. Every result has ok, result_state, and provenance; a check that could not run \
 is reported as not_run, never as passing. Every change is a plan: a *_plan tool describes it, you \
 show it to the user, then sch_apply_plan or pcb_apply_plan (confirm: true, a fresh idempotency_key) \
-applies it in one step, reads the result back from KiCad, and reports any mismatch; pcb_apply_plan \
+applies it in one step, reads the result back from KiCad, and reports any mismatch, and with save: true and \
+check: true also saves it and lists the ERC or DRC findings that are new, which spares two calls; pcb_apply_plan \
 can take a checkpoint first (checkpoint: label). Do not edit .kicad_* files by hand: there is a tool \
 for each step below. Schematic: sch_plan_changes (circuit as components and nets, with no_connects \
 and power_flags), sch_pin_net_plan (move or swap a pin's net), sch_page_plan (page size and title block), sch_tidy_plan (lays a sheet out \
@@ -102,6 +106,13 @@ sch_set_fields_plan records the answers, bom_export writes the BOM, and pcb_fab_
 house (pcb_export for a single kind of file). Save with sch_save or pcb_save (a file session is \
 saved whenever a plan is applied). Close sessions with session_close or pcb_close when done.";
 
+const REVIEW_INSTRUCTIONS: &str = "KiCad schematic and board tools for a review: they read a design and change \
+nothing. Open the schematic with session_open and the board with pcb_open (provider file reads the files alone). \
+sch_get_netlist, sch_list_symbols, and sch_get_symbol_pins say what is connected to what; sch_render and pcb_render \
+show it; sch_run_erc, sch_review, bom_review, pcb_run_drc, pcb_review, pcb_estimate, and design_readiness say what \
+the rules find. A clean rules check does not show that a circuit works. Close sessions with session_close or \
+pcb_close when done.";
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Explicitly configured kicad-cli paths, tried before automatic discovery.
@@ -109,6 +120,8 @@ pub struct Options {
     pub session: SessionConfig,
     /// Reject every tool that changes a schematic or writes files into a project.
     pub read_only: bool,
+    /// Serve only these groups of tools; empty for all. `review` implies `read_only`.
+    pub tools: std::collections::BTreeSet<ToolGroup>,
     /// The optional external autorouter; none unless configured.
     pub freerouting: Option<kicad_cli_runner::freerouting::Freerouting>,
     /// Do not write the project journal (Y2: it is on unless turned off).
@@ -183,6 +196,10 @@ struct State {
     plan_notes: Mutex<BTreeMap<String, readiness_tools::PlanNote>>,
     /// Repair plans waiting to be applied (Phase 22.4).
     repairs: Mutex<BTreeMap<String, repair_tools::RepairPending>>,
+    /// The plans that were applied, by plan, for a call that is repeated.
+    applied: Mutex<BTreeMap<String, apply_tools::Applied>>,
+    /// One lock for each session that a plan was applied to.
+    apply_turns: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     /// Shows changes in a running viewer; empty when that is off.
     viewer: std::sync::OnceLock<viewer::Viewer>,
 }
@@ -1183,6 +1200,12 @@ pub struct ApplyArgs {
     /// A new value per intended apply (8–128 characters). Repeating a key returns the earlier
     /// result instead of applying twice.
     pub idempotency_key: String,
+    /// Save the schematic when the plan was applied and verified.
+    #[serde(default)]
+    pub save: bool,
+    /// Run ERC before and after, and return the findings that are new.
+    #[serde(default)]
+    pub check: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -1350,9 +1373,11 @@ impl Installs {
 
 impl KicadAiServer {
     /// With `options.viewer`, it must be called within a Tokio runtime.
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        options.read_only |= options.tools.contains(&ToolGroup::Review);
         let show = options.viewer;
-        let server = Self {
+        let tools = options.tools.clone();
+        let mut server = Self {
             state: Arc::new(State {
                 options,
                 installs: Installs::default(),
@@ -1366,6 +1391,8 @@ impl KicadAiServer {
                 jobs: jobs::Jobs::default(),
                 plan_notes: Mutex::new(BTreeMap::new()),
                 repairs: Mutex::new(BTreeMap::new()),
+                applied: Mutex::default(),
+                apply_turns: Mutex::default(),
                 viewer: std::sync::OnceLock::new(),
             }),
             tool_router: Self::tool_router()
@@ -1379,6 +1406,11 @@ impl KicadAiServer {
                 + Self::readiness_router()
                 + Self::repair_router(),
         };
+        for tool in server.tool_router.list_all() {
+            if !tool_groups::serves(&tools, &tool.name) {
+                server.tool_router.remove_route(&tool.name);
+            }
+        }
         if show {
             server.start_viewer();
         }
@@ -1451,6 +1483,25 @@ impl KicadAiServer {
                 "several KiCad editors are registered; pass schematic_path to choose one",
             )),
         }
+    }
+
+    fn instructions(&self) -> String {
+        let groups = &self.state.options.tools;
+        if groups.contains(&ToolGroup::Review) {
+            return REVIEW_INSTRUCTIONS.to_owned();
+        }
+        if groups.is_empty() {
+            return INSTRUCTIONS.to_owned();
+        }
+        let names: Vec<_> = ToolGroup::ALL
+            .iter()
+            .filter(|(_, g)| groups.contains(g))
+            .map(|(n, _)| *n)
+            .collect();
+        format!(
+            "Only the tools for {} are served here; others named below are not available. {INSTRUCTIONS}",
+            names.join(" and ")
+        )
     }
 
     fn refuse_if_read_only(&self) -> Result<(), ToolError> {
@@ -2355,6 +2406,7 @@ changes unless discard_unsaved is true."
                 self.state.sessions.lock().await.remove(&args.session_id);
                 self.state.plans.lock().await.forget_session(&args.session_id);
                 self.state.intended.lock().await.retain(|k, _| k.0 != args.session_id);
+                self.forget_applies(&args.session_id).await;
                 envelope::ok(
                     &cid,
                     serde_json::json!({ "session_id": args.session_id, "closed": true, "discarded_unsaved_changes": discarded }),
@@ -3690,8 +3742,9 @@ uploaded. Returns the path and the number of lines."
 (confirm: true). Refused if the schematic changed since planning. Places or moves symbols, sets values, \
 adds and removes wires, labels, and junctions, then reads connectivity back from KiCad and compares it \
 with the plan's expected nets. On failure the changes are undone where KiCad allows it; in a live editor a \
-partly applied plan is reported with how many undo steps to take. Repeating the same idempotency_key \
-returns the earlier result."
+partly applied plan is reported with how many undo steps to take. save: true also saves a verified change, \
+check: true also runs ERC and returns only what is new since before: use both in place of sch_save and sch_run_erc \
+after each change. Repeating the same idempotency_key returns the earlier result."
     )]
     pub async fn sch_apply_plan(&self, Parameters(args): Parameters<ApplyArgs>) -> CallToolResult {
         let cid = envelope::correlation_id();
@@ -3707,24 +3760,30 @@ returns the earlier result."
                 ),
             );
         }
-        if args.plan_id.starts_with("repairplan-") {
-            if !(8..=128).contains(&args.idempotency_key.len()) {
-                return envelope::error(
-                    &cid,
-                    &ToolError::new(ErrorCode::InvalidArgument, "idempotency_key must be 8–128 characters"),
-                );
-            }
-            return self
-                .apply_repair(&args.session_id, &args.plan_id, &args.idempotency_key, None, false)
-                .await;
+        if !(8..=128).contains(&args.idempotency_key.len()) {
+            return envelope::error(
+                &cid,
+                &ToolError::new(ErrorCode::InvalidArgument, "idempotency_key must be 8–128 characters"),
+            );
         }
-        match self.session(&args.session_id).await {
-            Ok(session) => {
-                self.apply_planned(&cid, &session, &args.plan_id, &args.idempotency_key)
-                    .await
+        let session = match self.session(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let (plan_id, key) = (args.plan_id.as_str(), args.idempotency_key.as_str());
+        let then = apply_tools::Then {
+            save: args.save,
+            check: args.check,
+        };
+        let target = apply_tools::Target::Schematic(session.clone());
+        self.apply_then(&cid, &target, plan_id, key, then, async {
+            if plan_id.starts_with("repairplan-") {
+                self.apply_repair(&args.session_id, plan_id, key, None, false).await
+            } else {
+                self.apply_planned(&cid, &session, plan_id, key).await
             }
-            Err(e) => envelope::error(&cid, &e),
-        }
+        })
+        .await
     }
 
     #[tool(name = "sch_save", description = "Save the session's schematic to its file.")]
@@ -3803,25 +3862,7 @@ not prove the circuit works."
             Ok(s) => s,
             Err(e) => return envelope::error(&cid, &e),
         };
-        let Some(cli) = session.cli().cloned() else {
-            return envelope::error(
-                &cid,
-                &ToolError::new(ErrorCode::ErcUnavailable, "no matching kicad-cli install"),
-            );
-        };
-        let dir = match self.scratch_dir(session.id(), "erc", &cid) {
-            Ok(d) => d,
-            Err(e) => return envelope::error(&cid, &e),
-        };
-        // ERC runs on a snapshot of the in-memory document, so the user's file is not touched.
-        let result = async {
-            let copy = session.save_copy(&dir).await?;
-            kicad_cli_runner::erc::run_erc(&cli, &copy, &dir.join("erc.json"), std::time::Duration::from_secs(180))
-                .await
-                .map_err(|e| ToolError::new(ErrorCode::ErcUnavailable, e.to_string()))
-        }
-        .await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let result = self.run_erc(&cid, &session).await;
         match result {
             Ok(report) => {
                 let violations: Vec<_> = report
@@ -3838,7 +3879,7 @@ not prove the circuit works."
                     .collect();
                 let provenance = vec![Provenance {
                     origin: Origin::KicadCli,
-                    kicad_version: Some(cli.version.full.clone()),
+                    kicad_version: session.cli().map(|c| c.version.full.clone()),
                     provider: None,
                     document: Some(session.document_path().display().to_string()),
                     revision: None,
@@ -4125,6 +4166,12 @@ impl ServerHandler for KicadAiServer {
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let name = request.name.to_string();
         let args = request.arguments.clone().unwrap_or_default();
+        // The reviews only read, apart from this.
+        if args.get("record") == Some(&serde_json::Value::Bool(true)) {
+            if let Err(e) = self.refuse_if_read_only() {
+                return Ok(envelope::error(&envelope::correlation_id(), &e).into());
+            }
+        }
         let running = self.viewer_before(&name, &args).await;
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let response = self.tool_router.call(tcc).await?;
@@ -4140,7 +4187,7 @@ impl ServerHandler for KicadAiServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.instructions())
     }
 }
 

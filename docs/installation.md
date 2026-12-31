@@ -100,7 +100,7 @@ Add to `.vscode/mcp.json` in your workspace (on macOS and Linux, use the path ab
 ```
 </details>
 
-Add `"--read-only"` to the arguments to let the assistant look but never change anything.
+Add `"--read-only"` to the arguments to let the assistant look but never change anything. Add `"--tools", "schematic,board"` to offer only some groups of tools, or `"--tools", "review"` for an assistant that only reviews; the groups are in [tools.md](tools.md#only-some-of-the-tools).
 
 **Claude Code plugin (optional).** The repository is also a Claude Code plugin marketplace. The plugin adds the `kicad-design` skill (how Claude should use these tools: plans first, your OK before anything changes, checks after) and starts the server the installer put on your machine. Install thingsvu-tools first, then in Claude Code:
 
