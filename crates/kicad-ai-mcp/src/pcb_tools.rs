@@ -22,6 +22,7 @@ use rmcp::{tool, tool_router, RoleServer};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::apply_tools::{bring_library_tables, drc_check, Target, Then};
 use super::{envelope, provider_name, round2, KicadAiServer, ProviderArg};
 
 #[path = "intent_tools.rs"]
@@ -272,6 +273,12 @@ pub struct PcbApplyArgs {
     /// change can be taken back with checkpoint_restore. Use it for anything that deletes.
     #[serde(default)]
     pub checkpoint: Option<String>,
+    /// Save the board when the plan was applied and verified, its pours filled first.
+    #[serde(default)]
+    pub save: bool,
+    /// Return the DRC violations that are new, for every kind of plan.
+    #[serde(default)]
+    pub check: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1856,6 +1863,7 @@ impl KicadAiServer {
         match board.close(args.discard_unsaved).await {
             Ok(discarded) => {
                 self.state.boards.lock().await.remove(&args.session_id);
+                self.forget_applies(&args.session_id).await;
                 self.state
                     .pending_updates
                     .lock()
@@ -1908,31 +1916,16 @@ impl KicadAiServer {
             Ok(b) => b,
             Err(e) => return envelope::error(&cid, &e),
         };
-        if args.refill_zones {
-            if let Err(e) = board.refill_zones().await {
-                return envelope::error(&cid, &e);
-            }
-        }
-        match board.save().await {
-            Ok(()) => {
-                let mut warnings = Vec::new();
-                if self.state.rules_unsaved.lock().await.remove(board.id()) {
-                    let recorded = match board.read_rules().await {
-                        Ok(rules) => record_net_classes(&board, &rules),
-                        Err(e) => Err(e),
-                    };
-                    warnings.extend(recorded.err().map(|e| not_recorded(&e)));
-                }
-                envelope::ok(
-                    &cid,
-                    serde_json::json!({
-                        "saved": board.document_path().display().to_string(),
-                        "zones_refilled": args.refill_zones,
-                    }),
-                    board_provenance(&board),
-                    warnings,
-                )
-            }
+        match self.save_board(&board, args.refill_zones).await {
+            Ok(warnings) => envelope::ok(
+                &cid,
+                serde_json::json!({
+                    "saved": board.document_path().display().to_string(),
+                    "zones_refilled": args.refill_zones,
+                }),
+                board_provenance(&board),
+                warnings,
+            ),
             Err(e) => envelope::error(&cid, &e),
         }
     }
@@ -4758,30 +4751,52 @@ layer count. The stackup is read back and compared."
 
     #[tool(
         name = "pcb_apply_plan",
-        description = "Apply a board plan (pcb_update_from_schematic_plan, pcb_outline_plan, pcb_move_plan, pcb_place_plan, \\npcb_footprint_attrs_plan, pcb_route_plan, pcb_zone_plan, pcb_zone_edit_plan, \\npcb_track_edit_plan, pcb_autoroute_plan) \\nafter the user has reviewed it (confirm: true). Refused if the board changed since planning. An update runs \\nthe netlist import, then checks that every footprint of the schematic is there and every pad is on the net \\nthe netlist gives it; an outline, a move, a placement, a route, or a pour is one change (one undo step in the editor) and is read back: \\nthe outline, every footprint's place, turn, side, and lock, every pad's place and net, and DRC before and after (not for a move): \\nthe zones are refilled first, the counts by type are given before and after, and only the violations that are new are listed. A change that fails \\nthese checks is rolled back and the board read again to confirm it is as it was, unless \\nkeep_if_unverified is true. A headless board is not saved (use pcb_save); in the editor the change appears live and can be \\nundone there. Repeating the same idempotency_key returns the earlier result. With checkpoint: a label, the project is kept first (checkpoint_create), so a change that deletes can be taken back."
+        description = "Apply a board plan (pcb_update_from_schematic_plan, pcb_outline_plan, pcb_move_plan, pcb_place_plan, \\npcb_footprint_attrs_plan, pcb_route_plan, pcb_zone_plan, pcb_zone_edit_plan, \\npcb_track_edit_plan, pcb_autoroute_plan) \\nafter the user has reviewed it (confirm: true). Refused if the board changed since planning. An update runs \\nthe netlist import, then checks that every footprint of the schematic is there and every pad is on the net \\nthe netlist gives it; an outline, a move, a placement, a route, or a pour is one change (one undo step in the editor) and is read back: \\nthe outline, every footprint's place, turn, side, and lock, every pad's place and net, and DRC before and after (not for a move): \\nthe zones are refilled first, the counts by type are given before and after, and only the violations that are new are listed. A change that fails \\nthese checks is rolled back and the board read again to confirm it is as it was, unless \\nkeep_if_unverified is true. A headless board is not saved (use pcb_save); in the editor the change appears live and can be \\nundone there. Repeating the same idempotency_key returns the earlier result. save: true also saves a verified change (pours filled first), check: true returns the DRC violations that are new, for a move or an update too: use both in place of pcb_save and pcb_run_drc after each change. With checkpoint: a label, the project is kept first (checkpoint_create), so a change that deletes can be taken back."
     )]
     pub async fn pcb_apply_plan(&self, Parameters(args): Parameters<PcbApplyArgs>) -> CallToolResult {
+        let cid = envelope::correlation_id();
+        if let Err(e) = self.refuse_if_read_only() {
+            return envelope::error(&cid, &e);
+        }
+        if !args.confirm {
+            return envelope::error(
+                &cid,
+                &ToolError::new(
+                    ErrorCode::InvalidArgument,
+                    "confirm must be true; show the plan to the user first",
+                ),
+            );
+        }
+        if !(8..=128).contains(&args.idempotency_key.len()) {
+            return envelope::error(
+                &cid,
+                &ToolError::new(ErrorCode::InvalidArgument, "idempotency_key must be 8-128 characters"),
+            );
+        }
+        let board = match self.board(&args.session_id).await {
+            Ok(b) => b,
+            Err(e) => return envelope::error(&cid, &e),
+        };
+        let (plan_id, key) = (args.plan_id.clone(), args.idempotency_key.clone());
+        let then = Then {
+            save: args.save,
+            check: args.check,
+        };
+        let target = Target::Board(board.clone());
+        self.apply_then(
+            &cid,
+            &target,
+            &plan_id,
+            &key,
+            then,
+            self.apply_with_checkpoint(&cid, &board, args),
+        )
+        .await
+    }
+
+    async fn apply_with_checkpoint(&self, cid: &str, board: &Arc<BoardSession>, args: PcbApplyArgs) -> CallToolResult {
         // A repair plan (Phase 22.4): its steps are planned and applied in turn.
         if args.plan_id.starts_with("repairplan-") {
-            let cid = envelope::correlation_id();
-            if let Err(e) = self.refuse_if_read_only() {
-                return envelope::error(&cid, &e);
-            }
-            if !args.confirm {
-                return envelope::error(
-                    &cid,
-                    &ToolError::new(
-                        ErrorCode::InvalidArgument,
-                        "confirm must be true; show the plan to the user first",
-                    ),
-                );
-            }
-            if !(8..=128).contains(&args.idempotency_key.len()) {
-                return envelope::error(
-                    &cid,
-                    &ToolError::new(ErrorCode::InvalidArgument, "idempotency_key must be 8-128 characters"),
-                );
-            }
             return self
                 .apply_repair(
                     &args.session_id,
@@ -4792,21 +4807,13 @@ layer count. The stackup is read back and compared."
                 )
                 .await;
         }
-        let Some(label) = args.checkpoint.clone().filter(|_| args.confirm) else {
+        let Some(label) = args.checkpoint.clone() else {
             return self.apply_plan_core(args).await;
         };
-        // The way back is made first, once the request is known to be a real one.
-        let cid = envelope::correlation_id();
-        let board = match self.board(&args.session_id).await {
-            Ok(b) => b,
-            Err(e) => return envelope::error(&cid, &e),
-        };
-        if let Err(e) = self.refuse_if_read_only() {
-            return envelope::error(&cid, &e);
-        }
-        let checkpoint = match self.checkpoint_before_apply(&board, &label).await {
+        // The way back is made first.
+        let checkpoint = match self.checkpoint_before_apply(board, &label).await {
             Ok(c) => c,
-            Err(e) => return envelope::error(&cid, &e),
+            Err(e) => return envelope::error(cid, &e),
         };
         let mut result = self.apply_plan_core(args).await;
         if let Some(serde_json::Value::Object(top)) = result.structured_content.as_mut() {
@@ -5159,8 +5166,38 @@ impl KicadAiServer {
         }
     }
 
+    /// Saves a live board, its pours filled first if asked. Returns what went wrong beside it.
+    pub(super) async fn save_board(
+        &self,
+        board: &Arc<BoardSession>,
+        refill_zones: bool,
+    ) -> Result<Vec<String>, ToolError> {
+        if refill_zones {
+            board.refill_zones().await?;
+        }
+        board.save().await?;
+        let mut warnings = Vec::new();
+        if self.state.rules_unsaved.lock().await.remove(board.id()) {
+            let recorded = match board.read_rules().await {
+                Ok(rules) => record_net_classes(board, &rules),
+                Err(e) => Err(e),
+            };
+            warnings.extend(recorded.err().map(|e| not_recorded(&e)));
+        }
+        Ok(warnings)
+    }
+
+    /// Whether applying the plan runs DRC before and after by itself.
+    pub(super) async fn compares_drc_itself(&self, plan_id: &str) -> bool {
+        match self.state.pending_updates.lock().await.get(plan_id).map(|p| &p.work) {
+            Some(PendingWork::Edit(edit)) => judged_by_drc(edit.kind),
+            Some(PendingWork::Update { .. }) | None => false,
+            Some(_) => true,
+        }
+    }
+
     /// DRC on a snapshot of the board.
-    async fn run_drc(
+    pub(super) async fn run_drc(
         &self,
         cid: &str,
         board: &Arc<BoardSession>,
@@ -5174,6 +5211,7 @@ impl KicadAiServer {
         let dir = self.scratch_dir(board.id(), "pcb-drc", cid)?;
         let result = async {
             let copy = board.save_copy(&dir).await?;
+            bring_library_tables(board.document_path(), &dir);
             // The schematic next to the board lets parity checks compare the two.
             if parity {
                 if let Ok(s) = schematic_for(board, None) {
@@ -6050,6 +6088,7 @@ fn drc_comparison(
             None
         },
         "unchanged_violations": after.violations.len() + after.unconnected_items.len() - new.len(),
+        "check": drc_check(before, after),
     })
 }
 

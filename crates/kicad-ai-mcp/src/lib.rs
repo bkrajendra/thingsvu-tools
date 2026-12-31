@@ -5,5 +5,6 @@
 pub mod envelope;
 pub mod plans;
 pub mod server;
+pub mod tool_groups;
 
 pub use server::{KicadAiServer, Options};

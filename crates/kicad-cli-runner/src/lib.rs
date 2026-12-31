@@ -7,6 +7,7 @@
 //! - [`pcb`]: board DRC with the JSON report parsed, and 3D renders.
 //! - [`fab`]: manufacturing outputs (Gerbers, drill, positions, STEP, plots) and Gerber read-back.
 
+pub mod compare;
 pub mod erc;
 pub mod export;
 pub mod fab;

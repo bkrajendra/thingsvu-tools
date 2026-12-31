@@ -457,6 +457,8 @@ impl KicadAiServer {
                         idempotency_key: step_key,
                         keep_if_unverified,
                         checkpoint: None,
+                        save: false,
+                        check: false,
                     })
                     .await
                 } else {

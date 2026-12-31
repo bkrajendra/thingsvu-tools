@@ -94,6 +94,9 @@ pub async fn export_bom(
             args.push(values.join(",").into());
         }
     }
+    // R1,R2,R3 and not R1-R3, which a board house's import does not take apart.
+    args.push("--ref-range-delimiter".into());
+    args.push("".into());
     if settings.exclude_dnp {
         args.push("--exclude-dnp".into());
     }

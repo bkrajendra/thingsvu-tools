@@ -674,6 +674,8 @@ impl KicadAiServer {
                 state: "ran".into(),
                 detail: format!("{} new violation(s)", drc["new_violations_total"].as_u64().unwrap_or(0)),
             });
+        } else if body["check"]["state"] == "done" {
+            // Said below, from the check the caller asked for.
         } else if name == "pcb_apply_plan" && ok && !body["kind"].is_null() && body.get("drc").is_some() {
             let why = if judged_by_drc(body["kind"].as_str().unwrap_or_default()) {
                 "could not be run"
@@ -686,6 +688,25 @@ impl KicadAiServer {
                 detail: why.into(),
             });
             entry.skipped.push(format!("DRC before and after: {why}"));
+        }
+        if let Some(check) = body.get("check").filter(|c| c.is_object() && !drc.is_object()) {
+            let detail = match check["why"].as_str() {
+                Some(why) => why.to_owned(),
+                None => format!(
+                    "{} new error(s), {} new warning(s)",
+                    check["new_errors"], check["new_warnings"]
+                ),
+            };
+            entry.checks.push(journal::CheckEntry {
+                name: if name == "sch_apply_plan" {
+                    "ERC before and after"
+                } else {
+                    "DRC before and after"
+                }
+                .into(),
+                state: if check["state"] == "done" { "ran" } else { "not_run" }.into(),
+                detail,
+            });
         }
         if let Some(c) = body.get("checkpoint").filter(|c| !c.is_null()) {
             entry.checkpoint = c["id"].as_str().or(c.as_str()).map(str::to_owned);

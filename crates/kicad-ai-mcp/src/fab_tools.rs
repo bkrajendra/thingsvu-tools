@@ -7,7 +7,7 @@
 //! into the project; nothing is uploaded.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use kicad_cli_runner::fab::{self, GerberJob, PlotFormat};
 use kicad_cli_runner::KicadInstall;
 use kicad_domain::board::Board;
 use kicad_domain::fab::{blocking, pre_export, DrcSummary, FabCheck, FabFacts};
+use kicad_domain::fab_package::{check_package, PartFlags};
 use kicad_domain::{ErrorCode, ResultState, ToolError};
 use kicad_session::BoardSession;
 use rmcp::handler::server::wrapper::Parameters;
@@ -24,6 +25,7 @@ use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::apply_tools::{bring_library_tables, sha256_hex};
 use super::pcb_tools::{board_provenance, schematic_for};
 use super::{bom_settings, envelope, BomPreset, KicadAiServer};
 
@@ -123,6 +125,9 @@ struct Verified {
     what: String,
     ok: bool,
     detail: String,
+    /// It did not agree, and the user accepted that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    accepted: bool,
 }
 
 impl Verified {
@@ -131,6 +136,7 @@ impl Verified {
             what: what.to_owned(),
             ok,
             detail: detail.into(),
+            accepted: false,
         }
     }
 }
@@ -150,6 +156,24 @@ struct Snapshot {
     cli: KicadInstall,
     /// A KiCad 11-series CLI, which can read Gerbers back.
     reader: Option<KicadInstall>,
+    /// The design's files with their hashes, taken when the snapshot was.
+    made_from: serde_json::Value,
+    /// Why the board that was read is not the one in its file, if it is not.
+    board_differs: Option<&'static str>,
+}
+
+impl Snapshot {
+    /// The design's files, if they are still what they were when the snapshot was taken.
+    fn made_from(&self) -> Result<serde_json::Value, ToolError> {
+        let now = design_files(&self.document, self.schematic.as_deref(), self.board_differs);
+        if now != self.made_from {
+            return Err(ToolError::new(
+                ErrorCode::KicadError,
+                "the board or the schematic was saved while the files were being made, so nothing was written; try again",
+            ));
+        }
+        Ok(now)
+    }
 }
 
 fn kicad_err(e: impl std::fmt::Display) -> ToolError {
@@ -264,13 +288,50 @@ fn zip_files(zip_path: &Path, entries: &[(String, PathBuf)]) -> Result<(), ToolE
     Ok(())
 }
 
-/// The names in a zip, read back.
-fn zip_names(zip_path: &Path) -> Result<Vec<String>, ToolError> {
+/// The files in a zip with their bytes, read back (which also checks each one's checksum).
+fn zip_contents(zip_path: &Path) -> Result<Vec<(String, Vec<u8>)>, ToolError> {
     let file = std::fs::File::open(zip_path).map_err(|e| io_err(zip_path, e))?;
     let mut archive = zip::ZipArchive::new(file).map_err(kicad_err)?;
     (0..archive.len())
-        .map(|i| archive.by_index(i).map(|f| f.name().to_owned()).map_err(kicad_err))
+        .map(|i| {
+            let mut entry = archive.by_index(i).map_err(kicad_err)?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).map_err(|e| io_err(zip_path, e))?;
+            Ok((entry.name().to_owned(), bytes))
+        })
         .collect()
+}
+
+fn text_of(path: &Path) -> Result<String, ToolError> {
+    std::fs::read_to_string(path).map_err(|e| io_err(path, e))
+}
+
+/// The files of the design with their hashes: what an export was made from. A hash is left out,
+/// with the reason in `why`, when the export did not come from the file as it is on disk.
+fn design_files(document: &Path, schematic: Option<&Path>, board_differs: Option<&str>) -> serde_json::Value {
+    let folder = document.parent().unwrap_or(Path::new("."));
+    let entry = |path: &Path, why: Option<&str>| {
+        let hash = match why {
+            Some(_) => None,
+            None => std::fs::read(path).ok().map(|bytes| sha256_hex(&bytes)),
+        };
+        let why = why.or(hash.is_none().then_some("the file could not be read"));
+        serde_json::json!({
+            "file": path.strip_prefix(folder).unwrap_or(path).display().to_string().replace('\\', "/"),
+            "sha256": hash,
+            "why": why,
+        })
+    };
+    let mut sheets: Vec<PathBuf> = schematic
+        .and_then(|s| kicad_sexpr::hierarchy::load(s).ok())
+        .map(|s| s.files.into_values().map(|(path, _)| path).collect())
+        .unwrap_or_default();
+    sheets.sort();
+    sheets.dedup();
+    serde_json::json!({
+        "board": entry(document, board_differs),
+        "sheets": sheets.iter().map(|s| entry(s, None)).collect::<Vec<_>>(),
+    })
 }
 
 /// PCBWay's centroid columns (Designator, Mid X, Mid Y, Layer, Rotation) from KiCad's position
@@ -421,8 +482,20 @@ impl KicadAiServer {
             ),
             None => None,
         };
+        let status = board.status().await;
+        let board_differs = if !board.is_live() {
+            None
+        } else if status.unsaved_changes != Some(false) {
+            Some("the open board had changes that were not saved")
+        } else if status.file_changed_on_disk == Some(true) {
+            Some("the file changed after the session loaded the board")
+        } else {
+            None
+        };
+        let made_from = design_files(board.document_path(), schematic.as_deref(), board_differs);
         let scratch = self.scratch_dir(board.id(), "fab", cid)?;
         let copy = board.save_copy(&scratch).await?;
+        bring_library_tables(board.document_path(), &scratch);
         let text = std::fs::read_to_string(&copy).map_err(|e| io_err(&copy, e))?;
         let parsed = kicad_sexpr::pcb::read_board(&text).map_err(kicad_err)?;
         let facts = kicad_sexpr::fab::read_fab_facts(&text).map_err(kicad_err)?;
@@ -453,6 +526,8 @@ impl KicadAiServer {
             schematic,
             design,
             cli,
+            made_from,
+            board_differs,
         })
     }
 
@@ -473,32 +548,46 @@ impl KicadAiServer {
         )
     }
 
-    /// Writes the checks report beside the outputs; returns its path.
-    fn write_checks_report(
-        out: &Path,
+    /// The checks report for `files`, which lie in `folder`.
+    fn checks_report(
         snap: &Snapshot,
         accepted: Option<&str>,
+        folder: &Path,
         files: &[PathBuf],
         verified: &[Verified],
-    ) -> Result<PathBuf, ToolError> {
-        let report = serde_json::json!({
+    ) -> Result<serde_json::Value, ToolError> {
+        let files = files
+            .iter()
+            .map(|f| {
+                let bytes = std::fs::read(f).map_err(|e| io_err(f, e))?;
+                Ok(serde_json::json!({
+                    "path": f.strip_prefix(folder).unwrap_or(f).display().to_string().replace('\\', "/"),
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(&bytes),
+                }))
+            })
+            .collect::<Result<Vec<_>, ToolError>>()?;
+        Ok(serde_json::json!({
             "created_utc": utc_now(),
             "board": snap.copy.file_name().map(|n| n.to_string_lossy().into_owned()),
             "kicad_cli": snap.cli.version.full,
+            "made_from": snap.made_from()?,
             "checks": snap.checks,
             "accepted_by_user": accepted.map(|note| serde_json::json!({
-                "problems": blocking(&snap.checks).iter().map(|c| format!("{}: {}", c.id, c.message)).collect::<Vec<_>>(),
+                "problems": blocking(&snap.checks).iter().map(|c| format!("{}: {}", c.id, c.message))
+                    .chain(verified.iter().filter(|v| v.accepted).map(|v| format!("{}: {}", v.what, v.detail)))
+                    .collect::<Vec<_>>(),
                 "note": note,
             })),
-            "files": files.iter().map(|f| serde_json::json!({
-                "path": f.strip_prefix(out).unwrap_or(f).display().to_string().replace('\\', "/"),
-                "bytes": std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
-            })).collect::<Vec<_>>(),
+            "files": files,
             "verification": verified,
-        });
-        let path = out.join(format!("{}-checks.json", snap.stem));
+        }))
+    }
+
+    fn write_report(out: &Path, stem: &str, report: &serde_json::Value) -> Result<PathBuf, ToolError> {
+        let path = out.join(format!("{stem}-checks.json"));
         std::fs::create_dir_all(out).map_err(|e| io_err(out, e))?;
-        std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap_or_default())
+        std::fs::write(&path, serde_json::to_string_pretty(report).unwrap_or_default())
             .map_err(|e| io_err(&path, e))?;
         Ok(path)
     }
@@ -708,7 +797,15 @@ Nothing is uploaded."
                     .clone()
                     .unwrap_or_else(|| "accepted (no note given)".into())
             });
-            let report = Self::write_checks_report(&out, &snap, accepted.as_deref(), &files, &verified)?;
+            let mut report = Self::checks_report(&snap, accepted.as_deref(), &out, &files, &verified)?;
+            // What an earlier package was made from stays known: its files are still there.
+            let earlier = std::fs::read_to_string(out.join(format!("{}-checks.json", snap.stem)))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            if let Some(package) = earlier.and_then(|e| e.get("package").cloned()) {
+                report["package"] = package;
+            }
+            let report = Self::write_report(&out, &snap.stem, &report)?;
             Ok::<_, ToolError>(Some((files, verified, notes, Some(report))))
         }
         .await;
@@ -755,7 +852,7 @@ KiCad's; for jlcpcb each part is turned as JLCPCB expects, by its 'JLC Rotation'
 and measured from the middle of its pads: every change is listed in placement, check it in JLCPCB's preview, \
 <board>-cpl-kicad.csv has KiCad's own numbers), and <board>-fab.zip holding all of them with the checks report. The same checks as pcb_export come \
 first, with the same accept_problems rule. The schematic file on disk is used for the BOM (save it first). \
-Every file is read back before it is copied into the project. Nothing is uploaded. Run bom_review first to find parts with no footprint or part number; use pcb_export when only one kind of file is wanted."
+The finished files are read again and compared with the board (every copper, mask, and outline layer, the outline, each hole, and the parts of the BOM against those to place); if they differ nothing is written. The report has the hashes of the board and sheets they were made from, so save the board first (pcb_save). Nothing is uploaded. Run bom_review first to find parts with no footprint or part number; use pcb_export when only one kind of file is wanted."
     )]
     pub async fn pcb_fab_package(&self, Parameters(args): Parameters<PcbFabPackageArgs>) -> CallToolResult {
         if args.background {
@@ -881,58 +978,98 @@ Every file is read back before it is copied into the project. Nothing is uploade
                     ),
                 ));
             }
-            // The Gerber zip, read back.
-            let gerbers: Vec<PathBuf> = {
-                let mut g: Vec<PathBuf> = std::fs::read_dir(stage.join("gerbers"))
-                    .map_err(|e| io_err(&stage, e))?
-                    .flatten()
-                    .map(|e| e.path())
-                    .collect();
-                g.sort();
-                g
-            };
+            let mut gerbers: Vec<PathBuf> = std::fs::read_dir(stage.join("gerbers"))
+                .map_err(|e| io_err(&stage, e))?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            gerbers.sort();
             let gerber_zip = stage.join(format!("{stem}-gerbers.zip"));
             zip_files(
                 &gerber_zip,
                 &gerbers.iter().map(|g| (file_name(g), g.clone())).collect::<Vec<_>>(),
             )?;
-            let names = zip_names(&gerber_zip)?;
-            verified.push(Verified::new(
-                "Gerber zip",
-                names.len() == gerbers.len(),
-                format!("{} files in {}", names.len(), file_name(&gerber_zip)),
-            ));
+            // The finished files, read again and compared with the board.
+            let packed: Vec<(String, String)> = zip_contents(&gerber_zip)?
+                .into_iter()
+                .map(|(name, bytes)| (name, String::from_utf8_lossy(&bytes).into_owned()))
+                .collect();
+            let named = |flag: fn(&kicad_domain::schematic::DesignSymbol) -> bool| {
+                design
+                    .symbols
+                    .iter()
+                    .filter(|s| flag(s))
+                    .map(|s| s.reference.clone())
+                    .collect()
+            };
+            let flags = PartFlags {
+                dnp: named(|s| s.dnp),
+                off_board: named(|s| s.exclude_from_board),
+            };
+            for c in check_package(
+                &packed,
+                &text_of(&bom_csv)?,
+                &text_of(&cpl)?,
+                snap.board.copper_layers.len(),
+                &snap.facts,
+                &flags,
+            ) {
+                let mut v = Verified::new(c.what, c.ok, c.detail);
+                // Which parts are bought and placed is the user's to decide; that the files are
+                // this board's is not.
+                if !v.ok && c.what == "package parts" && args.accept_problems {
+                    (v.ok, v.accepted) = (true, true);
+                }
+                verified.push(v);
+            }
             if verified.iter().any(|v| !v.ok) {
                 return Ok(Some((Vec::new(), verified, notes, None, placement)));
-            }
-            std::fs::create_dir_all(&out).map_err(|e| io_err(&out, e))?;
-            let mut files = Vec::new();
-            for f in [&gerber_zip, &bom_csv, &cpl] {
-                let target = out.join(file_name(f));
-                std::fs::copy(f, &target).map_err(|e| io_err(&target, e))?;
-                files.push(target);
             }
             let accepted = args.accept_problems.then(|| {
                 args.acceptance_note
                     .clone()
                     .unwrap_or_else(|| "accepted (no note given)".into())
             });
-            let report = Self::write_checks_report(&out, &snap, accepted.as_deref(), &files, &verified)?;
-            let package = out.join(format!("{stem}-fab.zip"));
-            let entries: Vec<(String, PathBuf)> = files
+            let staged = [gerber_zip, bom_csv, cpl];
+            let mut report = Self::checks_report(&snap, accepted.as_deref(), &stage, &staged, &verified)?;
+            report["package"] = serde_json::json!({
+                "created_utc": report["created_utc"],
+                "made_from": report["made_from"],
+                "accepted_by_user": report["accepted_by_user"],
+                "files": report["files"],
+            });
+            let staged_report = Self::write_report(&stage, stem, &report)?;
+            let staged_package = stage.join(format!("{stem}-fab.zip"));
+            let entries: Vec<(String, PathBuf)> = staged
                 .iter()
-                .chain([&report])
+                .chain([&staged_report])
                 .map(|f| (file_name(f), f.clone()))
                 .collect();
-            zip_files(&package, &entries)?;
-            if zip_names(&package)?.len() != entries.len() {
+            zip_files(&staged_package, &entries)?;
+            let inside = zip_contents(&staged_package)?;
+            let whole = inside.len() == entries.len()
+                && entries.iter().all(|(name, path)| {
+                    let bytes = std::fs::read(path).ok();
+                    inside.iter().any(|(n, b)| n == name && Some(b) == bytes.as_ref())
+                });
+            if !whole {
                 return Err(ToolError::new(
                     ErrorCode::KicadError,
-                    format!("{} did not read back whole", package.display()),
+                    format!(
+                        "{} did not read back whole; nothing was written",
+                        file_name(&staged_package)
+                    ),
                 ));
             }
-            files.push(report.clone());
-            files.push(package.clone());
+            std::fs::create_dir_all(&out).map_err(|e| io_err(&out, e))?;
+            let mut files = Vec::new();
+            // The report goes last: with it in place, the files it lists are too.
+            for f in staged.iter().chain([&staged_package, &staged_report]) {
+                let target = out.join(file_name(f));
+                std::fs::copy(f, &target).map_err(|e| io_err(&target, e))?;
+                files.push(target);
+            }
+            let package = out.join(file_name(&staged_package));
             // To compare with; not in the zip, so that only the corrected one can be uploaded.
             if let Some(p) = &placement {
                 let raw = out.join(format!("{stem}-cpl-kicad.csv"));
@@ -946,6 +1083,11 @@ Every file is read back before it is copied into the project. Nothing is uploade
         match result {
             Ok(None) => Self::checks_refused(&cid, &board, &snap.checks),
             Ok(Some((files, verified, mut notes, package, placement))) => {
+                if let (Some(_), Some(why)) = (&package, snap.board_differs) {
+                    notes.push(format!(
+                        "{why}, so this package cannot be tied to the board's file: save the board (pcb_save), then make it again"
+                    ));
+                }
                 if let Some(p) = &placement {
                     notes.extend(p.warnings.iter().cloned());
                     if !p.corrections.is_empty() || !p.check_in_preview.is_empty() {
@@ -979,7 +1121,9 @@ Every file is read back before it is copied into the project. Nothing is uploade
                         "placement": placement,
                         "preset": match args.preset { BomPreset::Jlcpcb => "jlcpcb", BomPreset::Pcbway => "pcbway", BomPreset::Generic => "generic" },
                         "checks": snap.checks,
-                        "accepted_problems": args.accept_problems && !blocking(&snap.checks).is_empty(),
+                        "accepted_problems": args.accept_problems
+                            && (!blocking(&snap.checks).is_empty() || verified.iter().any(|v| v.accepted)),
+                        "made_from": snap.made_from,
                         "verification": verified,
                         "message": if state == ResultState::Rejected {
                             Some("The files did not read back as expected (see verification); nothing was copied into the project.")
@@ -1091,7 +1235,12 @@ mod tests {
         std::fs::write(&a, "G04 test*\nM02*\n").unwrap();
         let z = dir.join("t.zip");
         zip_files(&z, &[("a.gtl".into(), a.clone()), ("b/a.gtl".into(), a)]).unwrap();
-        assert_eq!(zip_names(&z).unwrap(), ["a.gtl", "b/a.gtl"]);
+        let back = zip_contents(&z).unwrap();
+        assert_eq!(
+            back.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["a.gtl", "b/a.gtl"]
+        );
+        assert_eq!(back[1].1, b"G04 test*\nM02*\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
